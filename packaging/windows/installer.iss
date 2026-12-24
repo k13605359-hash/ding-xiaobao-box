@@ -1,7 +1,7 @@
 ﻿#define MyAppName "丁小宝盒子"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "DingXiaoBao Box Contributors"
-#define MyAppURL "https://github.com/k13605359-hash/-"
+#define MyAppURL "https://github.com/k13605359-hash/ding-xiaobao-box"
 #define MyAppExeName "ding_xiaobao_box.exe"
 
 [Setup]

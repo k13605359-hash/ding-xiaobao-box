@@ -5,7 +5,7 @@ abstract final class AppMeta {
   static const String appVersion = '0.1.0-m1';
   static const String licenseName = 'MIT License';
   static const String disclaimerPrefsKey = 'disclaimer_v1_accepted';
-  static const String repoUrl = 'https://github.com/k13605359-hash/-';
+  static const String repoUrl = 'https://github.com/k13605359-hash/ding-xiaobao-box';
 
   /// 与 docs/protocol-v1.md 第三节保持一致的开源合规免责声明。
   static const String complianceDisclaimerText =

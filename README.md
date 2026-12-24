@@ -1,6 +1,6 @@
 # 丁小宝盒子（DingXiaoBao Box）
 
-[![Build](https://github.com/k13605359-hash/-/actions/workflows/build.yml/badge.svg)](https://github.com/k13605359-hash/-/actions/workflows/build.yml)
+[![Build](https://github.com/k13605359-hash/ding-xiaobao-box/actions/workflows/build.yml/badge.svg)](https://github.com/k13605359-hash/ding-xiaobao-box/actions/workflows/build.yml)
 
 开源、纯净、跨平台的通用标准协议视频播放器，基于 **Flutter 3.35.7 + `media_kit`** 构建。
 
