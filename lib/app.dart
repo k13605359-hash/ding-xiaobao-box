@@ -1,8 +1,17 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/constants/app_meta.dart';
+import 'data/repositories/source_repository.dart';
+import 'services/app_player_controller.dart';
+import 'services/settings_service.dart';
+import 'services/vod_service.dart';
 import 'ui/shell/adaptive_home_shell.dart';
 
 class DingXiaoBaoApp extends StatefulWidget {
@@ -21,6 +30,28 @@ class DingXiaoBaoApp extends StatefulWidget {
 
 class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
   late bool _disclaimerAccepted = widget.initialDisclaimerAccepted;
+  late final AppSettingsController _settingsController =
+      AppSettingsController();
+  late final SourceRepository _sourceRepository = SourceRepository();
+  late final VodService _vodService = VodService();
+  late final AppPlayerController _playerController = AppPlayerController(
+    enableNativePlayer: widget.enableNativePlayer,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_settingsController.load());
+    unawaited(_sourceRepository.load());
+  }
+
+  @override
+  void dispose() {
+    unawaited(_playerController.disposeOnce());
+    _settingsController.dispose();
+    _sourceRepository.dispose();
+    super.dispose();
+  }
 
   Future<void> _acceptDisclaimer() async {
     final prefs = await SharedPreferences.getInstance();
@@ -66,7 +97,12 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
         ),
       ),
       home: _disclaimerAccepted
-          ? AdaptiveHomeShell(enableNativePlayer: widget.enableNativePlayer)
+          ? AdaptiveHomeShell(
+              sourceRepository: _sourceRepository,
+              settingsController: _settingsController,
+              vodService: _vodService,
+              playerController: _playerController,
+            )
           : DisclaimerGatePage(onAccept: _acceptDisclaimer),
     );
   }
@@ -76,6 +112,15 @@ class DisclaimerGatePage extends StatelessWidget {
   const DisclaimerGatePage({super.key, required this.onAccept});
 
   final Future<void> Function() onAccept;
+
+  Future<void> _exitApplication() async {
+    if (!kIsWeb &&
+        (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
+      await ServicesBinding.instance.exitApplication(AppExitType.required);
+      return;
+    }
+    await SystemNavigator.pop();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -118,7 +163,8 @@ class DisclaimerGatePage extends StatelessWidget {
                               children: [
                                 Text(
                                   AppMeta.appName,
-                                  style: theme.textTheme.headlineSmall?.copyWith(
+                                  style:
+                                      theme.textTheme.headlineSmall?.copyWith(
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
@@ -164,7 +210,7 @@ class DisclaimerGatePage extends StatelessWidget {
                         runSpacing: 10,
                         children: [
                           OutlinedButton(
-                            onPressed: () => SystemNavigator.pop(),
+                            onPressed: _exitApplication,
                             child: const Text('不同意并退出'),
                           ),
                           FilledButton.icon(

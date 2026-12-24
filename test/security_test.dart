@@ -1,0 +1,225 @@
+import 'dart:io';
+
+import 'package:ding_xiaobao_box/core/security/html_sanitizer.dart';
+import 'package:ding_xiaobao_box/core/security/log_sanitizer.dart';
+import 'package:ding_xiaobao_box/core/security/security_guard.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  group('SecurityGuard · docs/m2-prep-brief.md §2.3 全部 13 条攻击/边界用例', () {
+    test('#1 拒绝 file:///etc/passwd', () {
+      final res = SecurityGuard.checkUrl('file:///etc/passwd', allowLan: true);
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.unsupportedScheme);
+    });
+
+    test('#2 拒绝 file:///C:/Windows/win.ini', () {
+      final res =
+          SecurityGuard.checkUrl('file:///C:/Windows/win.ini', allowLan: true);
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.unsupportedScheme);
+    });
+
+    test('#3 拒绝 javascript:alert(1)', () {
+      final res = SecurityGuard.checkUrl('javascript:alert(1)', allowLan: true);
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.unsupportedScheme);
+    });
+
+    test('#4 拒绝 intent://scan/#Intent;end', () {
+      final res =
+          SecurityGuard.checkUrl('intent://scan/#Intent;end', allowLan: true);
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.unsupportedScheme);
+    });
+
+    test('#5 拒绝 cmd://calc', () {
+      final res = SecurityGuard.checkUrl('cmd://calc', allowLan: true);
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.unsupportedScheme);
+    });
+
+    test('#6 拒绝 http://127.0.0.1:8080/a.m3u8（即使开启局域网开关）', () {
+      expect(
+        SecurityGuard.checkUrl('http://127.0.0.1:8080/a.m3u8').allowed,
+        isFalse,
+      );
+      final res = SecurityGuard.checkUrl(
+        'http://127.0.0.1:8080/a.m3u8',
+        allowLan: true,
+      );
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.loopbackAddress);
+    });
+
+    test('#7 拒绝 http://localhost/a.m3u8（即使开启局域网开关）', () {
+      expect(
+        SecurityGuard.checkUrl('http://localhost/a.m3u8').allowed,
+        isFalse,
+      );
+      final res = SecurityGuard.checkUrl(
+        'http://localhost/a.m3u8',
+        allowLan: true,
+      );
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.loopbackAddress);
+    });
+
+    test('#8 192.168.1.1 默认拒绝，开启局域网后放行', () {
+      final blocked = SecurityGuard.checkUrl('http://192.168.1.1/a.m3u8');
+      expect(blocked.allowed, isFalse);
+      expect(blocked.reason, SecurityBlockReason.lanAddressBlocked);
+
+      final allowed = SecurityGuard.checkUrl(
+        'http://192.168.1.1/a.m3u8',
+        allowLan: true,
+      );
+      expect(allowed.allowed, isTrue);
+    });
+
+    test('#9 10.0.0.5 与 172.16.0.5 默认拒绝，开启局域网后放行', () {
+      expect(SecurityGuard.checkUrl('http://10.0.0.5/a.m3u8').allowed, isFalse);
+      expect(
+        SecurityGuard.checkUrl('http://10.0.0.5/a.m3u8', allowLan: true)
+            .allowed,
+        isTrue,
+      );
+
+      expect(
+        SecurityGuard.checkUrl('http://172.16.0.5/a.m3u8').allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://172.16.0.5/a.m3u8', allowLan: true)
+            .allowed,
+        isTrue,
+      );
+    });
+
+    test('#10 拒绝 http://169.254.169.254/latest/meta-data（即使开启局域网开关）', () {
+      final res = SecurityGuard.checkUrl(
+        'http://169.254.169.254/latest/meta-data',
+        allowLan: true,
+      );
+      expect(res.allowed, isFalse);
+      expect(res.reason, SecurityBlockReason.linkLocalAddress);
+    });
+
+    test('#11 带 token 的公网地址放行播放，日志脱敏为 token=***', () {
+      const url = 'https://example.com/api?token=SECRET123&ac=list';
+      expect(SecurityGuard.checkUrl(url).allowed, isTrue);
+      expect(
+        LogSanitizer.sanitize(url),
+        'https://example.com/api?token=***&ac=list',
+      );
+    });
+
+    test('#12 URL userinfo 脱敏为 ***@', () {
+      const url = 'https://user:pass@example.com/a.m3u8';
+      expect(
+        LogSanitizer.sanitize(url),
+        'https://***@example.com/a.m3u8',
+      );
+    });
+
+    test('#13 .html 网页标记为非直链，不送入播放器', () {
+      expect(
+        SecurityGuard.isDirectPlayableStreamUrl(
+          'https://example.com/play/1001.html',
+        ),
+        isFalse,
+      );
+      expect(
+        SecurityGuard.isDirectPlayableStreamUrl(
+          'https://example.com/streams/1001/ep01.m3u8',
+        ),
+        isTrue,
+      );
+    });
+  });
+
+  group('SecurityGuard · IPv6 与混淆 IPv4 加固', () {
+    test('拦截 IPv6 回环 / 链路本地 / 映射回环与 ULA', () {
+      expect(
+        SecurityGuard.checkUrl('http://[::1]:8080/a.m3u8', allowLan: true)
+            .allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://[fe80::1]/a.m3u8', allowLan: true)
+            .allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkIpAddress(
+          InternetAddress('::ffff:127.0.0.1'),
+          allowLan: true,
+        ).allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://[fd00::1]/a.m3u8').allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://[fd00::1]/a.m3u8', allowLan: true)
+            .allowed,
+        isTrue,
+      );
+    });
+
+    test('拦截十进制整数、十六进制、八进制及省略点分回环 IPv4', () {
+      expect(
+        SecurityGuard.checkUrl('http://2130706433/a.m3u8', allowLan: true)
+            .allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://0x7f000001/a.m3u8', allowLan: true)
+            .allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://0177.0.0.1/a.m3u8', allowLan: true)
+            .allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://127.1/a.m3u8', allowLan: true).allowed,
+        isFalse,
+      );
+    });
+
+    test('保留代理软件 Fake-IP 198.18.0.0/15 不误拦', () {
+      expect(
+        SecurityGuard.checkUrl('https://198.18.0.12/a.m3u8').allowed,
+        isTrue,
+      );
+    });
+  });
+
+  group('HtmlSanitizer & LogSanitizer 边界', () {
+    test('剔除 script 与标签后保留纯文本正文', () {
+      expect(
+        HtmlSanitizer.toPlainText('<p><script>alert(1)</script>正文</p>'),
+        '正文',
+      );
+      expect(
+        HtmlSanitizer.toPlainText(
+          '<div><style>.a{color:red}</style>第一行<br/>第二行&amp;测试</div>',
+        ),
+        '第一行\n第二行&测试',
+      );
+    });
+
+    test('脱敏错误文本中的多个敏感参数和 M3U pipe 头', () {
+      const msg =
+          '失败：https://example.com/live?auth=abc&api_key=xyz&pg=1|Cookie=sid123&Referer=https://example.com/';
+      final sanitized = LogSanitizer.sanitize(msg);
+      expect(sanitized, isNot(contains('abc')));
+      expect(sanitized, isNot(contains('xyz')));
+      expect(sanitized, isNot(contains('sid123')));
+      expect(sanitized, contains('pg=1'));
+    });
+  });
+}

@@ -1,0 +1,338 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  final publicIp = [InternetAddress('93.184.216.34')];
+
+  group('SafeHttpClient · 重定向 SSRF 防护与资源限制', () {
+    test('302 重定向到 127.0.0.1 必须被拦截', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          return _FakeHttpResponse(
+            statusCode: 302,
+            headers: {
+              HttpHeaders.locationHeader: ['http://127.0.0.1:8080/x'],
+            },
+          );
+        }),
+      );
+
+      await expectLater(
+        () => client.getText('https://example.com/a', allowLan: true),
+        throwsA(isA<SafeHttpException>()),
+      );
+    });
+
+    test('302 重定向到云元数据地址 169.254.169.254 必须被拦截', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          return _FakeHttpResponse(
+            statusCode: 302,
+            headers: {
+              HttpHeaders.locationHeader: [
+                'http://169.254.169.254/latest/meta-data',
+              ],
+            },
+          );
+        }),
+      );
+
+      await expectLater(
+        () => client.getText('https://example.com/a', allowLan: true),
+        throwsA(isA<SafeHttpException>()),
+      );
+    });
+
+    test('302 重定向到 192.168.1.1：默认拦截，开启局域网开关后放行', () async {
+      SafeHttpClient buildClient() => SafeHttpClient(
+            dnsLookup: (_) async => publicIp,
+            httpClientFactory: () => _FakeHttpClient((uri) {
+              if (uri.host == 'example.com') {
+                return _FakeHttpResponse(
+                  statusCode: 302,
+                  headers: {
+                    HttpHeaders.locationHeader: ['http://192.168.1.1/api'],
+                  },
+                );
+              }
+              return _FakeHttpResponse(
+                statusCode: 200,
+                bodyBytes: utf8.encode('{"code":1,"list":[]}'),
+              );
+            }),
+          );
+
+      await expectLater(
+        () => buildClient().getText('https://example.com/a', allowLan: false),
+        throwsA(isA<SafeHttpException>()),
+      );
+
+      final allowed = await buildClient().getText(
+        'https://example.com/a',
+        allowLan: true,
+      );
+      expect(allowed.statusCode, 200);
+      expect(allowed.body, '{"code":1,"list":[]}');
+    });
+
+    test('超过 3 次重定向时拒绝', () async {
+      var counter = 0;
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          counter += 1;
+          return _FakeHttpResponse(
+            statusCode: 302,
+            headers: {
+              HttpHeaders.locationHeader: ['https://example.com/hop$counter'],
+            },
+          );
+        }),
+      );
+
+      await expectLater(
+        () => client.getText('https://example.com/start'),
+        throwsA(
+          predicate<SafeHttpException>(
+            (e) => e.message.contains('重定向次数超过上限'),
+          ),
+        ),
+      );
+    });
+
+    test('响应体超过 5 MB 时流式中止并报错', () async {
+      final oversized = List<int>.filled(
+        SafeHttpClient.maxResponseBytes + 1024,
+        0x41,
+      );
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((_) {
+          return _FakeHttpResponse(
+            statusCode: 200,
+            bodyBytes: oversized,
+            declareContentLength: false,
+          );
+        }),
+      );
+
+      await expectLater(
+        () => client.getText('https://example.com/huge.json'),
+        throwsA(
+          predicate<SafeHttpException>(
+            (e) => e.message.contains('5 MB'),
+          ),
+        ),
+      );
+    });
+
+    test('请求超时触发 SafeHttpException', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((_) {
+          return _FakeHttpResponse(
+            statusCode: 200,
+            delay: const Duration(milliseconds: 200),
+          );
+        }),
+      );
+
+      await expectLater(
+        () => client.getText(
+          'https://example.com/slow',
+          timeout: const Duration(milliseconds: 40),
+        ),
+        throwsA(
+          predicate<SafeHttpException>((e) => e.message.contains('超时')),
+        ),
+      );
+    });
+
+    test('DNS 解析返回 127.0.0.1 时拦截（防 DNS Rebinding）', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => [InternetAddress('127.0.0.1')],
+        httpClientFactory: () => throw StateError('不应发起实际网络连接'),
+      );
+
+      await expectLater(
+        () => client.getText('https://rebind.example.com/api', allowLan: true),
+        throwsA(isA<SafeHttpException>()),
+      );
+    });
+
+    test('宽松解码 UTF-8 BOM 且不死卡 Content-Type: text/html', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((_) {
+          return _FakeHttpResponse(
+            statusCode: 200,
+            headers: {
+              HttpHeaders.contentTypeHeader: ['text/html; charset=utf-8'],
+            },
+            bodyBytes: utf8.encode('\uFEFF{"code":"1","list":[]}'),
+          );
+        }),
+      );
+
+      final res = await client.getText('https://example.com/api');
+      expect(res.body, '{"code":"1","list":[]}');
+    });
+
+    test('HTTP 报错文本中的 token 必须脱敏', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((_) {
+          return _FakeHttpResponse(statusCode: 500);
+        }),
+      );
+
+      await expectLater(
+        () => client.getText(
+          'https://example.com/api?token=SECRET123&ac=list',
+        ),
+        throwsA(
+          predicate<SafeHttpException>(
+            (e) =>
+                !e.message.contains('SECRET123') &&
+                e.message.contains('token=***'),
+          ),
+        ),
+      );
+    });
+  });
+}
+
+class _FakeHttpClient implements HttpClient {
+  _FakeHttpClient(this._handler);
+
+  final _FakeHttpResponse Function(Uri uri) _handler;
+
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async =>
+      _FakeHttpRequest(url, _handler(url));
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpRequest implements HttpClientRequest {
+  _FakeHttpRequest(this.uri, this._response);
+
+  @override
+  final Uri uri;
+  final _FakeHttpResponse _response;
+
+  @override
+  bool followRedirects = true;
+
+  @override
+  final HttpHeaders headers = _FakeHttpHeaders();
+
+  @override
+  Future<HttpClientResponse> close() async {
+    if (_response.delay != null) {
+      await Future<void>.delayed(_response.delay!);
+    }
+    return _response;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpResponse extends Stream<List<int>>
+    implements HttpClientResponse {
+  _FakeHttpResponse({
+    required this.statusCode,
+    Map<String, List<String>> headers = const {},
+    List<int> bodyBytes = const [],
+    bool declareContentLength = true,
+    this.delay,
+  })  : _headers = _FakeHttpHeaders(headers),
+        _bodyBytes = bodyBytes,
+        _contentLength = declareContentLength ? bodyBytes.length : -1;
+
+  @override
+  final int statusCode;
+  final _FakeHttpHeaders _headers;
+  final List<int> _bodyBytes;
+  final int _contentLength;
+  final Duration? delay;
+
+  @override
+  HttpHeaders get headers => _headers;
+
+  @override
+  int get contentLength => _contentLength;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    if (_bodyBytes.isEmpty) {
+      return const Stream<List<int>>.empty().listen(
+        onData,
+        onError: onError,
+        onDone: onDone,
+        cancelOnError: cancelOnError,
+      );
+    }
+    return Stream<List<int>>.fromIterable([_bodyBytes]).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+
+  @override
+  Future<E> drain<E>([E? futureValue]) async => futureValue as E;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpHeaders implements HttpHeaders {
+  _FakeHttpHeaders([Map<String, List<String>> initial = const {}]) {
+    initial.forEach((key, values) {
+      _map[key.toLowerCase()] = List<String>.from(values);
+    });
+  }
+
+  final Map<String, List<String>> _map = {};
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    _map[name.toLowerCase()] = [value.toString()];
+  }
+
+  @override
+  String? value(String name) {
+    final values = _map[name.toLowerCase()];
+    if (values == null || values.isEmpty) return null;
+    return values.first;
+  }
+
+  @override
+  void forEach(void Function(String name, List<String> values) action) {
+    _map.forEach(action);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}

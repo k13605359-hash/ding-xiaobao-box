@@ -2,9 +2,12 @@
 abstract final class AppMeta {
   static const String appName = '丁小宝盒子';
   static const String appEnglishName = 'DingXiaoBao Box';
-  static const String appVersion = '0.1.0-m1';
+  static const String appVersion = '0.2.0-m2';
   static const String licenseName = 'MIT License';
   static const String disclaimerPrefsKey = 'disclaimer_v1_accepted';
+  static const String allowLanPrefsKey = 'security_allow_lan_sources';
+  static const String sourcesPrefsKey = 'video_sources_v1';
+  static const String activeSourcePrefsKey = 'active_video_source_v1';
   static const String repoUrl = 'https://github.com/k13605359-hash/ding-xiaobao-box';
 
   /// 与 docs/protocol-v1.md 第三节保持一致的开源合规免责声明。
