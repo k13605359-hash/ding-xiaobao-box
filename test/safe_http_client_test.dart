@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ding_xiaobao_box/core/network/cover_image_loader.dart';
 import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -203,6 +204,90 @@ void main() {
                 e.message.contains('token=***'),
           ),
         ),
+      );
+    });
+  });
+
+  group('CoverImageLoader · 封面经 SafeHttpClient 安全拉取与 LRU 缓存', () {
+    test('成功拉取图片字节并命中 LRU 缓存、超出上限自动淘汰最旧条目', () async {
+      var requests = 0;
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          requests += 1;
+          return _FakeHttpResponse(
+            statusCode: 200,
+            headers: {HttpHeaders.contentTypeHeader: ['image/png']},
+            bodyBytes: List<int>.filled(64, uri.path.hashCode & 0xFF),
+          );
+        }),
+      );
+      final loader = CoverImageLoader(httpClient: client, maxCacheBytes: 100);
+
+      final first = await loader.load(
+        'https://example.com/a.png',
+        allowLan: false,
+      );
+      final cached = await loader.load(
+        'https://example.com/a.png',
+        allowLan: false,
+      );
+      expect(first, isNotNull);
+      expect(cached, isNotNull);
+      expect(requests, 1);
+
+      await loader.load('https://example.com/b.png', allowLan: false);
+      expect(loader.cachedCount, 1);
+      expect(loader.peek('https://example.com/a.png', allowLan: false), isNull);
+      expect(
+        loader.peek('https://example.com/b.png', allowLan: false),
+        isNotNull,
+      );
+    });
+
+    test('封面 302 跳转内网、返回 text/html 或超 3 MB 均被安全拦截返回 null', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          if (uri.path == '/ssrf') {
+            return _FakeHttpResponse(
+              statusCode: 302,
+              headers: {
+                HttpHeaders.locationHeader: ['http://127.0.0.1/secret.png'],
+              },
+            );
+          }
+          if (uri.path == '/html') {
+            return _FakeHttpResponse(
+              statusCode: 200,
+              headers: {HttpHeaders.contentTypeHeader: ['text/html']},
+              bodyBytes: utf8.encode('<html>not an image</html>'),
+            );
+          }
+          return _FakeHttpResponse(
+            statusCode: 200,
+            headers: {HttpHeaders.contentTypeHeader: ['image/jpeg']},
+            bodyBytes: List<int>.filled(
+              CoverImageLoader.maxCoverBytes + 100,
+              0xFF,
+            ),
+            declareContentLength: false,
+          );
+        }),
+      );
+      final loader = CoverImageLoader(httpClient: client);
+
+      expect(
+        await loader.load('https://example.com/ssrf', allowLan: true),
+        isNull,
+      );
+      expect(
+        await loader.load('https://example.com/html', allowLan: false),
+        isNull,
+      );
+      expect(
+        await loader.load('https://example.com/huge', allowLan: false),
+        isNull,
       );
     });
   });

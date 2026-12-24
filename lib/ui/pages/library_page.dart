@@ -1,0 +1,600 @@
+import 'package:flutter/material.dart';
+
+import '../../data/models/library_models.dart';
+import '../../data/models/vod_models.dart';
+import '../../data/repositories/library_repository.dart';
+import '../../data/repositories/source_repository.dart';
+import '../../services/app_player_controller.dart';
+import '../../services/settings_service.dart';
+import '../../services/vod_service.dart';
+import '../widgets/player_viewport.dart';
+import '../widgets/safe_cover_image.dart';
+import 'vod_detail_page.dart';
+
+enum _LibraryTab { history, favorites }
+
+/// 片库页：集中管理「观看历史（断点续播）」与「我的收藏」。
+class LibraryPage extends StatefulWidget {
+  const LibraryPage({
+    super.key,
+    required this.sourceRepository,
+    required this.settingsController,
+    required this.vodService,
+    required this.playerController,
+    required this.historyRepository,
+    required this.favoritesRepository,
+  });
+
+  final SourceRepository sourceRepository;
+  final AppSettingsController settingsController;
+  final VodService vodService;
+  final AppPlayerController playerController;
+  final WatchHistoryRepository historyRepository;
+  final FavoritesRepository favoritesRepository;
+
+  @override
+  State<LibraryPage> createState() => _LibraryPageState();
+}
+
+class _LibraryPageState extends State<LibraryPage> {
+  _LibraryTab _tab = _LibraryTab.history;
+
+  void _openItem({
+    required String sourceId,
+    required String sourceName,
+    required VodSummary summary,
+    required bool autoResume,
+  }) {
+    final source = widget.sourceRepository.findById(sourceId);
+    if (source == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('原视频源「$sourceName」已删除或不存在，无法打开。')),
+      );
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => VodDetailPage(
+          source: source,
+          summary: summary,
+          vodService: widget.vodService,
+          playerController: widget.playerController,
+          settingsController: widget.settingsController,
+          historyRepository: widget.historyRepository,
+          favoritesRepository: widget.favoritesRepository,
+          autoResume: autoResume,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmClear({
+    required String title,
+    required String content,
+    required Future<void> Function() onConfirmed,
+  }) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(content),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await onConfirmed();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        widget.historyRepository,
+        widget.favoritesRepository,
+        widget.settingsController,
+      ]),
+      builder: (context, _) {
+        final historyItems = widget.historyRepository.items;
+        final favoriteItems = widget.favoritesRepository.items;
+        final allowLan = widget.settingsController.allowLanSources;
+
+        return Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.spaceBetween,
+                children: [
+                  Text(
+                    '片库',
+                    style: theme.textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  SegmentedButton<_LibraryTab>(
+                    segments: [
+                      ButtonSegment(
+                        value: _LibraryTab.history,
+                        icon: const Icon(Icons.history_rounded, size: 18),
+                        label: Text('观看历史 (${historyItems.length})'),
+                      ),
+                      ButtonSegment(
+                        value: _LibraryTab.favorites,
+                        icon: const Icon(Icons.favorite_rounded, size: 18),
+                        label: Text('我的收藏 (${favoriteItems.length})'),
+                      ),
+                    ],
+                    selected: {_tab},
+                    onSelectionChanged: (sel) =>
+                        setState(() => _tab = sel.first),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_tab == _LibraryTab.history)
+                Expanded(
+                  child: _buildHistoryView(
+                    context,
+                    historyItems,
+                    allowLan,
+                    theme,
+                    colorScheme,
+                  ),
+                )
+              else
+                Expanded(
+                  child: _buildFavoritesView(
+                    context,
+                    favoriteItems,
+                    allowLan,
+                    theme,
+                    colorScheme,
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildHistoryView(
+    BuildContext context,
+    List<WatchHistoryEntry> items,
+    bool allowLan,
+    ThemeData theme,
+    ColorScheme colorScheme,
+  ) {
+    if (items.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.history_rounded,
+              size: 48,
+              color: colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              '暂无观看历史',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '播放影片后会自动记录观看进度，下次点击即可断点续播。',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Text(
+              '点击任意条目可自动定位上次剧集与播放进度',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const Spacer(),
+            TextButton.icon(
+              onPressed: () => _confirmClear(
+                title: '清空观看历史',
+                content: '确定要清空全部 ${items.length} 条观看历史吗？此操作不可撤销。',
+                onConfirmed: widget.historyRepository.clear,
+              ),
+              icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+              label: const Text('清空历史'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: ListView.separated(
+            itemCount: items.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: (context, index) {
+              final entry = items[index];
+              return _HistoryCard(
+                entry: entry,
+                allowLan: allowLan,
+                onTap: () => _openItem(
+                  sourceId: entry.sourceId,
+                  sourceName: entry.sourceName,
+                  summary: entry.toSummary(),
+                  autoResume: true,
+                ),
+                onDelete: () => widget.historyRepository.remove(entry.key),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFavoritesView(
+    BuildContext context,
+    List<FavoriteEntry> items,
+    bool allowLan,
+    ThemeData theme,
+    ColorScheme colorScheme,
+  ) {
+    if (items.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.favorite_border_rounded,
+              size: 48,
+              color: colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              '还没有收藏任何影片',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '在影片详情页点击右上角心形图标，即可将影片加入收藏夹。',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Text(
+              '收藏仅保存在本机，可在“设置”中一键 JSON 备份导出',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const Spacer(),
+            TextButton.icon(
+              onPressed: () => _confirmClear(
+                title: '清空收藏夹',
+                content: '确定要清空全部 ${items.length} 条收藏吗？此操作不可撤销。',
+                onConfirmed: widget.favoritesRepository.clear,
+              ),
+              icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+              label: const Text('清空收藏'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: GridView.builder(
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 210,
+              childAspectRatio: 0.66,
+              crossAxisSpacing: 12,
+              mainAxisSpacing: 12,
+            ),
+            itemCount: items.length,
+            itemBuilder: (context, index) {
+              final fav = items[index];
+              return _FavoriteCard(
+                entry: fav,
+                allowLan: allowLan,
+                onTap: () => _openItem(
+                  sourceId: fav.sourceId,
+                  sourceName: fav.sourceName,
+                  summary: fav.toSummary(),
+                  autoResume: false,
+                ),
+                onRemove: () => widget.favoritesRepository.remove(fav.key),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _HistoryCard extends StatelessWidget {
+  const _HistoryCard({
+    required this.entry,
+    required this.allowLan,
+    required this.onTap,
+    required this.onDelete,
+  });
+
+  final WatchHistoryEntry entry;
+  final bool allowLan;
+  final VoidCallback onTap;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    final String progressLabel;
+    if (entry.isFinished) {
+      progressLabel = '已看完';
+    } else if (entry.durationMs > 0) {
+      progressLabel =
+          '已看 ${formatPlaybackDuration(entry.position)} / ${formatPlaybackDuration(entry.duration)}';
+    } else if (entry.positionMs > 0) {
+      progressLabel = '已看 ${formatPlaybackDuration(entry.position)}';
+    } else {
+      progressLabel = '刚刚开始';
+    }
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      margin: EdgeInsets.zero,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: SafeCoverImage(
+                  url: entry.pic,
+                  allowLan: allowLan,
+                  width: 64,
+                  height: 88,
+                  fit: BoxFit.cover,
+                  fallback: ColoredBox(
+                    color: colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.55),
+                    child: Icon(
+                      Icons.movie_outlined,
+                      color:
+                          colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.vodName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        if (entry.episodeTitle.isNotEmpty)
+                          Text(
+                            entry.episodeTitle,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colorScheme.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        if (entry.sourceName.isNotEmpty)
+                          Text(
+                            entry.sourceName,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      progressLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(3),
+                      child: LinearProgressIndicator(
+                        value: entry.durationMs > 0 ? entry.progress : 0,
+                        minHeight: 4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: '删除此记录',
+                onPressed: onDelete,
+                icon: const Icon(Icons.close_rounded, size: 18),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FavoriteCard extends StatelessWidget {
+  const _FavoriteCard({
+    required this.entry,
+    required this.allowLan,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final FavoriteEntry entry;
+  final bool allowLan;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      margin: EdgeInsets.zero,
+      child: InkWell(
+        onTap: onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  SafeCoverImage(
+                    url: entry.pic,
+                    allowLan: allowLan,
+                    fit: BoxFit.cover,
+                    fallback: ColoredBox(
+                      color: colorScheme.surfaceContainerHighest
+                          .withValues(alpha: 0.55),
+                      child: Icon(
+                        Icons.movie_outlined,
+                        size: 36,
+                        color: colorScheme.onSurfaceVariant
+                            .withValues(alpha: 0.6),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: 6,
+                    right: 6,
+                    child: Material(
+                      color: Colors.black.withValues(alpha: 0.58),
+                      shape: const CircleBorder(),
+                      child: IconButton(
+                        tooltip: '取消收藏',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 18,
+                        onPressed: onRemove,
+                        icon: const Icon(
+                          Icons.favorite_rounded,
+                          color: Colors.redAccent,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (entry.remarks.isNotEmpty)
+                    Positioned(
+                      right: 6,
+                      bottom: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          entry.remarks,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    entry.vodName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  if (entry.sourceName.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      entry.sourceName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

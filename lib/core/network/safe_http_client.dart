@@ -3,8 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../constants/app_meta.dart';
 import '../security/log_sanitizer.dart';
 import '../security/security_guard.dart';
+
+/// DNS 解析函数签名（便于测试注入）。
+typedef HostLookup = Future<List<InternetAddress>> Function(String host);
 
 /// 安全 HTTP 请求异常（消息已脱敏）。
 class SafeHttpException implements Exception {
@@ -37,15 +41,30 @@ class SafeHttpResponse {
   final Map<String, String> headers;
 }
 
+/// 安全 HTTP 字节响应（封面图等二进制资源）。
+class SafeHttpBytesResponse {
+  const SafeHttpBytesResponse({
+    required this.statusCode,
+    required this.finalUri,
+    required this.bytes,
+    required this.headers,
+  });
+
+  final int statusCode;
+  final Uri finalUri;
+  final Uint8List bytes;
+  final Map<String, String> headers;
+}
+
 /// 带严格防线的轻量 HTTP GET 客户端：
 /// - 10 秒总超时（跨重定向共享截止时间）
 /// - 最多 3 次重定向，且**每一跳**都重过 SecurityGuard + DNS 解析 IP 校验（防 302 SSRF 绕过）
-/// - 响应体硬上限 5 MB（流式计数中止）
+/// - 响应体硬上限（文本默认 5 MB，封面图由调用方收紧到 3 MB），流式计数中止
 /// - 宽松按 UTF-8 解码并剥离 BOM（不死卡 Content-Type）
 /// - 全部异常信息经 LogSanitizer 脱敏
 class SafeHttpClient {
   SafeHttpClient({
-    Future<List<InternetAddress>> Function(String host)? dnsLookup,
+    HostLookup? dnsLookup,
     HttpClient Function()? httpClientFactory,
   })  : _dnsLookup = dnsLookup ?? InternetAddress.lookup,
         _httpClientFactory = httpClientFactory ?? HttpClient.new;
@@ -54,8 +73,31 @@ class SafeHttpClient {
   static const int maxRedirects = 3;
   static const int maxResponseBytes = 5 * 1024 * 1024;
 
-  final Future<List<InternetAddress>> Function(String host) _dnsLookup;
+  final HostLookup _dnsLookup;
   final HttpClient Function() _httpClientFactory;
+
+  /// 将字节上限格式化为白话（如 5 MB / 512 KB）。
+  static String formatLimit(int bytes) {
+    const mb = 1024 * 1024;
+    if (bytes % mb == 0) {
+      return '${bytes ~/ mb} MB';
+    }
+    return '${(bytes / 1024).ceil()} KB';
+  }
+
+  /// 校验一组已解析 IP：任意一个落入回环/链路本地/保留（或未授权的局域网）即拦截。
+  static SecurityCheckResult checkResolvedAddresses(
+    List<InternetAddress> addresses, {
+    required bool allowLan,
+  }) {
+    for (final addr in addresses) {
+      final ipCheck = SecurityGuard.checkIpAddress(addr, allowLan: allowLan);
+      if (!ipCheck.allowed) {
+        return ipCheck;
+      }
+    }
+    return SecurityCheckResult.allowIp();
+  }
 
   Future<SafeHttpResponse> getText(
     String rawUrl, {
@@ -63,7 +105,36 @@ class SafeHttpClient {
     Map<String, String> headers = const {},
     Duration timeout = defaultTimeout,
   }) async {
+    final raw = await getBytes(
+      rawUrl,
+      allowLan: allowLan,
+      headers: headers,
+      timeout: timeout,
+      maxBytes: maxResponseBytes,
+      accept: 'application/json, text/plain, */*',
+    );
+    var body = utf8.decode(raw.bytes, allowMalformed: true);
+    if (body.startsWith('\uFEFF')) {
+      body = body.substring(1);
+    }
+    return SafeHttpResponse(
+      statusCode: raw.statusCode,
+      finalUri: raw.finalUri,
+      body: body,
+      headers: raw.headers,
+    );
+  }
+
+  Future<SafeHttpBytesResponse> getBytes(
+    String rawUrl, {
+    bool allowLan = false,
+    Map<String, String> headers = const {},
+    Duration timeout = defaultTimeout,
+    int maxBytes = maxResponseBytes,
+    String accept = '*/*',
+  }) async {
     final deadline = DateTime.now().add(timeout);
+    final limitText = formatLimit(maxBytes);
     var currentUrl = rawUrl.trim();
 
     for (var hop = 0; hop <= maxRedirects; hop++) {
@@ -89,15 +160,12 @@ class SafeHttpClient {
             '域名解析失败：${LogSanitizer.sanitize(uri.host)}（${e.toString()}）',
           );
         }
-        for (final addr in addresses) {
-          final ipCheck =
-              SecurityGuard.checkIpAddress(addr, allowLan: allowLan);
-          if (!ipCheck.allowed) {
-            throw SafeHttpException(
-              ipCheck.message,
-              blockReason: ipCheck.reason,
-            );
-          }
+        final ipCheck = checkResolvedAddresses(addresses, allowLan: allowLan);
+        if (!ipCheck.allowed) {
+          throw SafeHttpException(
+            ipCheck.message,
+            blockReason: ipCheck.reason,
+          );
         }
       }
 
@@ -108,11 +176,11 @@ class SafeHttpClient {
 
         final request = await client.getUrl(uri).timeout(remainingForConn);
         request.followRedirects = false;
-        request.headers.set(HttpHeaders.userAgentHeader, 'DingXiaoBaoBox/0.2');
         request.headers.set(
-          HttpHeaders.acceptHeader,
-          'application/json, text/plain, */*',
+          HttpHeaders.userAgentHeader,
+          'DingXiaoBaoBox/${AppMeta.appVersion}',
         );
+        request.headers.set(HttpHeaders.acceptHeader, accept);
         headers.forEach((key, value) {
           if (key.trim().isNotEmpty && value.isNotEmpty) {
             request.headers.set(key.trim(), value);
@@ -145,23 +213,18 @@ class SafeHttpClient {
           );
         }
 
-        if (response.contentLength > maxResponseBytes) {
-          throw SafeHttpException('响应体超过 5 MB 安全上限，已中止读取。');
+        if (response.contentLength > maxBytes) {
+          throw SafeHttpException('响应体超过 $limitText 安全上限，已中止读取。');
         }
 
         final builder = BytesBuilder(copy: false);
         var totalBytes = 0;
         await for (final chunk in response.timeout(_remainingTime(deadline))) {
           totalBytes += chunk.length;
-          if (totalBytes > maxResponseBytes) {
-            throw SafeHttpException('响应体超过 5 MB 安全上限，已中止读取。');
+          if (totalBytes > maxBytes) {
+            throw SafeHttpException('响应体超过 $limitText 安全上限，已中止读取。');
           }
           builder.add(chunk);
-        }
-
-        var body = utf8.decode(builder.takeBytes(), allowMalformed: true);
-        if (body.startsWith('\uFEFF')) {
-          body = body.substring(1);
         }
 
         final responseHeaders = <String, String>{};
@@ -171,10 +234,10 @@ class SafeHttpClient {
           }
         });
 
-        return SafeHttpResponse(
+        return SafeHttpBytesResponse(
           statusCode: statusCode,
           finalUri: uri,
-          body: body,
+          bytes: builder.takeBytes(),
           headers: Map<String, String>.unmodifiable(responseHeaders),
         );
       } on SafeHttpException {

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../data/models/video_source.dart';
 import '../../data/models/vod_models.dart';
+import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/source_repository.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
@@ -9,7 +10,7 @@ import '../../services/vod_service.dart';
 import '../widgets/vod_poster_card.dart';
 import 'vod_detail_page.dart';
 
-/// 搜索页：支持 JSON 接口关键词检索与 M3U 本地片单关键词过滤。
+/// 搜索页：支持 JSON 接口关键词检索与 M3U 本地片单关键词过滤（带请求序号防竞态）。
 class SearchPage extends StatefulWidget {
   const SearchPage({
     super.key,
@@ -17,12 +18,16 @@ class SearchPage extends StatefulWidget {
     required this.settingsController,
     required this.vodService,
     required this.playerController,
+    required this.historyRepository,
+    required this.favoritesRepository,
   });
 
   final SourceRepository sourceRepository;
   final AppSettingsController settingsController;
   final VodService vodService;
   final AppPlayerController playerController;
+  final WatchHistoryRepository historyRepository;
+  final FavoritesRepository favoritesRepository;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -32,6 +37,8 @@ class _SearchPageState extends State<SearchPage> {
   final TextEditingController _queryController = TextEditingController();
 
   List<VodSummary> _results = const [];
+  String? _resultsSourceId;
+  int _requestSeq = 0;
   int _page = 1;
   int _pageCount = 1;
   bool _searched = false;
@@ -40,9 +47,33 @@ class _SearchPageState extends State<SearchPage> {
   String? _errorMessage;
 
   @override
+  void initState() {
+    super.initState();
+    widget.sourceRepository.addListener(_onSourceChanged);
+    widget.settingsController.addListener(_onSourceChanged);
+  }
+
+  @override
   void dispose() {
+    widget.sourceRepository.removeListener(_onSourceChanged);
+    widget.settingsController.removeListener(_onSourceChanged);
     _queryController.dispose();
     super.dispose();
+  }
+
+  void _onSourceChanged() {
+    final activeId = _activeSource?.id;
+    if (_resultsSourceId != null && _resultsSourceId != activeId) {
+      _requestSeq += 1;
+      setState(() {
+        _results = const [];
+        _resultsSourceId = null;
+        _searched = false;
+        _loading = false;
+        _loadingMore = false;
+        _errorMessage = null;
+      });
+    }
   }
 
   VideoSource? get _activeSource {
@@ -62,8 +93,12 @@ class _SearchPageState extends State<SearchPage> {
       return;
     }
 
+    final requestSeq = ++_requestSeq;
+    final requestSourceId = source.id;
+
     setState(() {
       _searched = true;
+      _resultsSourceId = requestSourceId;
       if (append) {
         _loadingMore = true;
       } else {
@@ -79,16 +114,25 @@ class _SearchPageState extends State<SearchPage> {
         page: page,
         allowLan: widget.settingsController.allowLanSources,
       );
-      if (!mounted) return;
+      if (!mounted ||
+          requestSeq != _requestSeq ||
+          _activeSource?.id != requestSourceId) {
+        return;
+      }
       setState(() {
         _results = append ? [..._results, ...result.items] : result.items;
+        _resultsSourceId = requestSourceId;
         _page = result.page;
         _pageCount = result.pageCount;
         _loading = false;
         _loadingMore = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted ||
+          requestSeq != _requestSeq ||
+          _activeSource?.id != requestSourceId) {
+        return;
+      }
       setState(() {
         _loading = false;
         _loadingMore = false;
@@ -106,6 +150,8 @@ class _SearchPageState extends State<SearchPage> {
           vodService: widget.vodService,
           playerController: widget.playerController,
           settingsController: widget.settingsController,
+          historyRepository: widget.historyRepository,
+          favoritesRepository: widget.favoritesRepository,
         ),
       ),
     );

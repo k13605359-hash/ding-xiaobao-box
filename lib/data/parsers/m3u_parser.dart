@@ -139,7 +139,7 @@ abstract final class M3uParser {
           title: title,
           url: cleanUrl,
           groupTitle: group,
-          logoUrl: pending?.logoUrl ?? '',
+          logoUrl: _resolveLogoUrl(pending?.logoUrl ?? '', sourceUrl),
           tvgId: pending?.tvgId ?? '',
           tvgName: tvgName,
           httpHeaders: extracted.headers,
@@ -185,6 +185,27 @@ abstract final class M3uParser {
       tvgId: attrs['tvg-id'] ?? '',
       tvgName: attrs['tvg-name'] ?? '',
     );
+  }
+
+  /// 按来源 URL 补全相对 tvg-logo（无可用基准时丢弃，避免无效请求）。
+  static String _resolveLogoUrl(String rawLogo, String? sourceUrl) {
+    final logo = rawLogo.trim();
+    if (logo.isEmpty) {
+      return '';
+    }
+    final logoUri = Uri.tryParse(logo);
+    if (logoUri != null && logoUri.hasScheme) {
+      return logo;
+    }
+    final base = Uri.tryParse((sourceUrl ?? '').trim());
+    if (base == null || !base.hasScheme) {
+      return '';
+    }
+    try {
+      return base.resolve(logo).toString();
+    } catch (_) {
+      return '';
+    }
   }
 
   static String? _extractFileStem(String url) {

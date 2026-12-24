@@ -1,18 +1,22 @@
 import 'package:flutter/material.dart';
 
 import '../../core/constants/app_meta.dart';
+import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/source_repository.dart';
 import '../../services/app_player_controller.dart';
+import '../../services/backup_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
-import '../pages/about_page.dart';
 import '../pages/browse_page.dart';
 import '../pages/direct_play_page.dart';
+import '../pages/library_page.dart';
 import '../pages/search_page.dart';
+import '../pages/settings_page.dart';
 import '../pages/sources_page.dart';
 
 /// 响应式跨端外壳：宽屏左侧 NavigationRail、窄屏底部 NavigationBar；
-/// 使用单一 Scaffold + GlobalKey 绑定 IndexedStack，跨 720px 断点缩放/旋转时不断播、不丢状态。
+/// 使用单一 Scaffold + GlobalKey 绑定 IndexedStack（5 个主入口），跨 720px 断点缩放/旋转时不断播、不丢状态；
+/// 顶部/侧边提供一键「直链」播放入口。
 class AdaptiveHomeShell extends StatefulWidget {
   const AdaptiveHomeShell({
     super.key,
@@ -20,12 +24,18 @@ class AdaptiveHomeShell extends StatefulWidget {
     required this.settingsController,
     required this.vodService,
     required this.playerController,
+    required this.historyRepository,
+    required this.favoritesRepository,
+    required this.backupService,
   });
 
   final SourceRepository sourceRepository;
   final AppSettingsController settingsController;
   final VodService vodService;
   final AppPlayerController playerController;
+  final WatchHistoryRepository historyRepository;
+  final FavoritesRepository favoritesRepository;
+  final BackupService backupService;
 
   @override
   State<AdaptiveHomeShell> createState() => _AdaptiveHomeShellState();
@@ -43,25 +53,40 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       settingsController: widget.settingsController,
       vodService: widget.vodService,
       playerController: widget.playerController,
+      historyRepository: widget.historyRepository,
+      favoritesRepository: widget.favoritesRepository,
       onSelectTab: _selectTab,
+      onOpenDirectPlay: _openDirectPlay,
     ),
     SearchPage(
       sourceRepository: widget.sourceRepository,
       settingsController: widget.settingsController,
       vodService: widget.vodService,
       playerController: widget.playerController,
+      historyRepository: widget.historyRepository,
+      favoritesRepository: widget.favoritesRepository,
+    ),
+    LibraryPage(
+      sourceRepository: widget.sourceRepository,
+      settingsController: widget.settingsController,
+      vodService: widget.vodService,
+      playerController: widget.playerController,
+      historyRepository: widget.historyRepository,
+      favoritesRepository: widget.favoritesRepository,
     ),
     SourcesPage(
       sourceRepository: widget.sourceRepository,
       settingsController: widget.settingsController,
       vodService: widget.vodService,
     ),
-    DirectPlayPage(
+    SettingsPage(
+      settingsController: widget.settingsController,
+      sourceRepository: widget.sourceRepository,
+      favoritesRepository: widget.favoritesRepository,
+      historyRepository: widget.historyRepository,
+      backupService: widget.backupService,
       playerController: widget.playerController,
-      settingsController: widget.settingsController,
-    ),
-    AboutPage(
-      settingsController: widget.settingsController,
+      onOpenDirectPlay: _openDirectPlay,
     ),
   ];
 
@@ -70,6 +95,18 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       return;
     }
     setState(() => _selectedIndex = index);
+  }
+
+  void _openDirectPlay() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DirectPlayPage(
+          playerController: widget.playerController,
+          settingsController: widget.settingsController,
+          asStandalonePage: true,
+        ),
+      ),
+    );
   }
 
   @override
@@ -86,19 +123,19 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
         selectedIcon: Icons.search_rounded,
       ),
       (
+        label: '片库',
+        icon: Icons.bookmarks_outlined,
+        selectedIcon: Icons.bookmarks_rounded,
+      ),
+      (
         label: '源管理',
         icon: Icons.subscriptions_outlined,
         selectedIcon: Icons.subscriptions_rounded,
       ),
       (
-        label: '直链',
-        icon: Icons.play_arrow_outlined,
-        selectedIcon: Icons.play_arrow_rounded,
-      ),
-      (
-        label: '关于',
-        icon: Icons.info_outline_rounded,
-        selectedIcon: Icons.info_rounded,
+        label: '设置',
+        icon: Icons.settings_outlined,
+        selectedIcon: Icons.settings_rounded,
       ),
     ];
 
@@ -113,6 +150,13 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               : AppBar(
                   title: const Text(AppMeta.appName),
                   centerTitle: false,
+                  actions: [
+                    TextButton.icon(
+                      onPressed: _openDirectPlay,
+                      icon: const Icon(Icons.link_rounded, size: 18),
+                      label: const Text('直链'),
+                    ),
+                  ],
                 ),
           body: Row(
             children: [
@@ -146,6 +190,19 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                   ),
                         ),
                       ],
+                    ),
+                  ),
+                  trailing: Expanded(
+                    child: Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 16),
+                        child: IconButton.filledTonal(
+                          tooltip: '直链播放',
+                          onPressed: _openDirectPlay,
+                          icon: const Icon(Icons.link_rounded),
+                        ),
+                      ),
                     ),
                   ),
                   destinations: [

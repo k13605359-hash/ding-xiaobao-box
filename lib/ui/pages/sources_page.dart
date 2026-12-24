@@ -241,7 +241,7 @@ class _SourceCard extends StatelessWidget {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(
-          color: isActive ? colorScheme.primary : const Color(0xFF243041),
+          color: isActive ? colorScheme.primary : colorScheme.outlineVariant,
           width: isActive ? 1.5 : 1,
         ),
       ),

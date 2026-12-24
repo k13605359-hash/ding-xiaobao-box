@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 
-import '../../core/security/security_guard.dart';
 import '../../data/models/vod_models.dart';
+import 'safe_cover_image.dart';
 
-/// 影片/频道海报卡片（封面网络请求严格经过 SecurityGuard 校验，防恶意 vod_pic 触发 SSRF）。
+/// 影片/频道海报卡片（封面网络请求统一走 SafeCoverImage -> SafeHttpClient，禁直连 Image.network）。
 class VodPosterCard extends StatelessWidget {
   const VodPosterCard({
     super.key,
@@ -20,8 +20,6 @@ class VodPosterCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final canLoadCover = item.pic.trim().isNotEmpty &&
-        SecurityGuard.checkUrl(item.pic.trim(), allowLan: allowLan).allowed;
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -35,16 +33,12 @@ class VodPosterCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (canLoadCover)
-                    Image.network(
-                      item.pic.trim(),
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) => _CoverFallback(
-                        colorScheme: colorScheme,
-                      ),
-                    )
-                  else
-                    _CoverFallback(colorScheme: colorScheme),
+                  SafeCoverImage(
+                    url: item.pic,
+                    allowLan: allowLan,
+                    fit: BoxFit.cover,
+                    fallback: _CoverFallback(colorScheme: colorScheme),
+                  ),
                   if (item.remarks.isNotEmpty)
                     Positioned(
                       right: 6,

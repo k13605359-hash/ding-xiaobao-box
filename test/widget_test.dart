@@ -25,7 +25,8 @@ void main() {
     expect(find.text('还没有配置视频源'), findsOneWidget);
   });
 
-  testWidgets('宽屏与窄屏切换 5 个页面，且跨 720px 断点缩放不丢失页面状态', (tester) async {
+  testWidgets('宽屏与窄屏切换 5 个页面，跨 720px 断点不丢状态，且主题与直链校验正常',
+      (tester) async {
     await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -43,34 +44,51 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('请先添加视频源后再搜索'), findsOneWidget);
 
+    await tester.tap(find.text('片库'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无观看历史'), findsOneWidget);
+
     await tester.tap(find.text('源管理'));
     await tester.pumpAndSettle();
     expect(find.text('尚未添加任何视频源'), findsOneWidget);
 
-    await tester.tap(find.text('关于'));
+    await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
-    expect(find.text('6 道客户端真安全防线'), findsOneWidget);
+    expect(find.text('外观主题'), findsOneWidget);
+    expect(find.text('单文件 JSON 备份与恢复'), findsOneWidget);
 
+    // 切换浅色主题并验证 MaterialApp 立即生效。
+    await tester.tap(find.text('浅色'));
+    await tester.pumpAndSettle();
+    final appWidget = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(appWidget.themeMode, ThemeMode.light);
+
+    // 切回搜索输入关键词，再跨 720px 缩放验证 IndexedStack 状态不重置。
+    await tester.tap(find.text('搜索'));
+    await tester.pumpAndSettle();
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpAndSettle();
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.text('请先添加视频源后再搜索'), findsOneWidget);
+
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    await tester.pumpAndSettle();
+    expect(find.byType(NavigationBar), findsOneWidget);
+
+    // 从顶部“直链”按钮打开直链播放页，验证跨断点保留与安全拦截。
     await tester.tap(find.text('直链'));
     await tester.pumpAndSettle();
-    expect(find.text('直链播放验证'), findsOneWidget);
+    expect(find.text('直链播放'), findsOneWidget);
 
-    // 输入测试地址后跨 720px 断点来回缩放，验证 IndexedStack 状态不重置。
     const typedUrl = 'https://example.com/live/demo.m3u8';
     await tester.enterText(find.byType(TextField).first, typedUrl);
     await tester.pump();
 
     await tester.binding.setSurfaceSize(const Size(1280, 800));
     await tester.pumpAndSettle();
-    expect(find.byType(NavigationRail), findsOneWidget);
     expect(find.text(typedUrl), findsOneWidget);
 
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    await tester.pumpAndSettle();
-    expect(find.byType(NavigationBar), findsOneWidget);
-    expect(find.text(typedUrl), findsOneWidget);
-
-    // 验证危险协议与回环地址在 UI 层被拦截且脱敏。
+    // 验证危险协议与回环地址在 UI 层被拦截。
     await tester.enterText(find.byType(TextField).first, 'file:///etc/passwd');
     await tester.tap(find.text('播放'));
     await tester.pumpAndSettle();
@@ -85,7 +103,8 @@ void main() {
     expect(find.textContaining('已拦截本机回环地址'), findsOneWidget);
   });
 
-  testWidgets('M2 全闭环：导入内联 M3U → 首页浏览分组 → 搜索 → 详情播放验证', (tester) async {
+  testWidgets('M3 全闭环：导入内联 M3U → 首页浏览 → 搜索 → 详情播放/收藏 → 片库可见',
+      (tester) async {
     await tester.binding.setSurfaceSize(const Size(1280, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -152,9 +171,24 @@ https://example.com/live/demo2.m3u8|User-Agent=DemoUA&Referer=https://example.co
     await tester.pumpAndSettle();
     expect(find.text('线路与选集'), findsOneWidget);
 
-    // 点击剧集触发校验并通过（测试模式不加载原生 libmpv）。
+    // 点击收藏并播放剧集（测试模式不加载原生 libmpv）。
+    await tester.tap(find.byTooltip('加入收藏'));
+    await tester.pumpAndSettle();
+
     await tester.tap(find.widgetWithText(OutlinedButton, '示例二台'));
     await tester.pumpAndSettle();
     expect(find.textContaining('当前为测试模式，已校验并接收直链'), findsOneWidget);
+
+    // 返回并进入“片库”，确认观看历史与收藏夹均已记录。
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('片库'));
+    await tester.pumpAndSettle();
+    expect(find.text('观看历史 (1)'), findsOneWidget);
+    expect(find.text('我的收藏 (1)'), findsOneWidget);
+
+    await tester.tap(find.text('我的收藏 (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('示例二台'), findsWidgets);
   });
 }

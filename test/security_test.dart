@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:ding_xiaobao_box/core/security/html_sanitizer.dart';
 import 'package:ding_xiaobao_box/core/security/log_sanitizer.dart';
 import 'package:ding_xiaobao_box/core/security/security_guard.dart';
+import 'package:ding_xiaobao_box/services/app_player_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -190,6 +192,38 @@ void main() {
       );
     });
 
+    test('拦截 IPv4-compatible IPv6 (::7f00:1) 与 NAT64 (64:ff9b::7f00:1)', () {
+      expect(
+        SecurityGuard.checkUrl('http://[::7f00:1]/a.m3u8', allowLan: true)
+            .allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkIpAddress(
+          InternetAddress('::7f00:1'),
+          allowLan: true,
+        ).allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://[::c0a8:101]/a.m3u8', allowLan: false)
+            .allowed,
+        isFalse,
+      );
+      expect(
+        SecurityGuard.checkUrl('http://[::c0a8:101]/a.m3u8', allowLan: true)
+            .allowed,
+        isTrue,
+      );
+      expect(
+        SecurityGuard.checkUrl(
+          'http://[64:ff9b::7f00:1]/a.m3u8',
+          allowLan: true,
+        ).allowed,
+        isFalse,
+      );
+    });
+
     test('保留代理软件 Fake-IP 198.18.0.0/15 不误拦', () {
       expect(
         SecurityGuard.checkUrl('https://198.18.0.12/a.m3u8').allowed,
@@ -220,6 +254,80 @@ void main() {
       expect(sanitized, isNot(contains('xyz')));
       expect(sanitized, isNot(contains('sid123')));
       expect(sanitized, contains('pg=1'));
+    });
+  });
+
+  group('AppPlayerController · M3 安全加固（播放前 DNS 校验与代次防竞态）', () {
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+    });
+
+    test('播放直链域名解析为 127.0.0.1 时立即拦截（即使开启局域网开关）', () async {
+      final controller = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+      );
+      addTearDown(controller.disposeOnce);
+
+      final ok = await controller.openRemoteStream(
+        'https://rebind.example.com/live.m3u8',
+        allowLan: true,
+      );
+      expect(ok, isFalse);
+      expect(controller.statusText, contains('回环地址'));
+    });
+
+    test('播放直链域名解析为 192.168.1.50：默认拦截，开启局域网后放行', () async {
+      final controller = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => [InternetAddress('192.168.1.50')],
+      );
+      addTearDown(controller.disposeOnce);
+
+      final blocked = await controller.openRemoteStream(
+        'https://nas.example.com/live.m3u8',
+        allowLan: false,
+      );
+      expect(blocked, isFalse);
+      expect(controller.statusText, contains('局域网地址'));
+
+      final allowed = await controller.openRemoteStream(
+        'https://nas.example.com/live.m3u8',
+        allowLan: true,
+      );
+      expect(allowed, isTrue);
+    });
+
+    test('快速连续切集时，旧请求解析慢于新请求不会覆盖当前播放项', () async {
+      final slowCompleter = Completer<List<InternetAddress>>();
+      final controller = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (host) {
+          if (host == 'slow.example.com') {
+            return slowCompleter.future;
+          }
+          return Future.value([InternetAddress('93.184.216.34')]);
+        },
+      );
+      addTearDown(controller.disposeOnce);
+
+      final firstFuture = controller.openRemoteStream(
+        'https://slow.example.com/ep1.m3u8',
+        title: '第1集',
+        allowLan: false,
+      );
+      final secondOk = await controller.openRemoteStream(
+        'https://fast.example.com/ep2.m3u8',
+        title: '第2集',
+        allowLan: false,
+      );
+      slowCompleter.complete([InternetAddress('93.184.216.34')]);
+      final firstOk = await firstFuture;
+
+      expect(secondOk, isTrue);
+      expect(firstOk, isFalse);
+      expect(controller.currentTitle, '第2集');
+      expect(controller.currentUrlSanitized, contains('ep2.m3u8'));
     });
   });
 }

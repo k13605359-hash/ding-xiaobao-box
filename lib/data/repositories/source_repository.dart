@@ -73,6 +73,23 @@ class SourceRepository extends ChangeNotifier {
     await _persist();
   }
 
+  /// 备份合并导入：同 ID 的本地源保持不变（绝不静默覆盖），返回新增数量。
+  Future<int> mergeSources(List<VideoSource> incoming) async {
+    var added = 0;
+    for (final source in incoming) {
+      if (source.id.isEmpty || findById(source.id) != null) {
+        continue;
+      }
+      _sources.add(source);
+      added += 1;
+    }
+    if (added > 0) {
+      notifyListeners();
+      await _persist();
+    }
+    return added;
+  }
+
   Future<void> _persist() async {
     final prefs = await SharedPreferences.getInstance();
     final encoded = jsonEncode(_sources.map((s) => s.toJson()).toList());

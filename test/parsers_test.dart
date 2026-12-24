@@ -166,5 +166,25 @@ seg1.ts
         'https://example.com/hls/movie/seg0.ts',
       );
     });
+
+    test('③ 相对 tvg-logo 按 sourceUrl 正确补全，无基准时安全置空', () {
+      const playlist = '''
+#EXTM3U
+#EXTINF:-1 tvg-logo="logos/ch1.png" group-title="测试",频道一
+https://example.com/live/1.m3u8
+''';
+
+      final withBase = M3uParser.parse(
+        playlist,
+        sourceUrl: 'https://example.com/iptv/list.m3u',
+      );
+      expect(
+        withBase.channels.single.logoUrl,
+        'https://example.com/iptv/logos/ch1.png',
+      );
+
+      final withoutBase = M3uParser.parse(playlist);
+      expect(withoutBase.channels.single.logoUrl, isEmpty);
+    });
   });
 }

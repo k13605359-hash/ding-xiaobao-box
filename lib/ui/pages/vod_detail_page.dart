@@ -1,14 +1,22 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
-import '../../core/security/security_guard.dart';
+import '../../data/models/library_models.dart';
 import '../../data/models/video_source.dart';
 import '../../data/models/vod_models.dart';
+import '../../data/repositories/library_repository.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
+import '../widgets/player_viewport.dart';
+import '../widgets/safe_cover_image.dart';
 
-/// 详情与多线路选集播放页：复用全局单一 AppPlayerController，退出时仅 pause 绝不 dispose。
+/// 详情与多线路选集播放页：
+/// - 复用全局单一 AppPlayerController，退出时仅 pause 绝不 dispose
+/// - `GlobalKey<VideoState>` 保活 Video，跨 960px 断点缩放不重建渲染面
+/// - 支持观看历史落盘、断点续播、自然播完自动连播下一集、收藏夹与全套快捷键/倍速/手势
 class VodDetailPage extends StatefulWidget {
   const VodDetailPage({
     super.key,
@@ -17,6 +25,9 @@ class VodDetailPage extends StatefulWidget {
     required this.vodService,
     required this.playerController,
     required this.settingsController,
+    required this.historyRepository,
+    required this.favoritesRepository,
+    this.autoResume = false,
   });
 
   final VideoSource source;
@@ -24,34 +35,67 @@ class VodDetailPage extends StatefulWidget {
   final VodService vodService;
   final AppPlayerController playerController;
   final AppSettingsController settingsController;
+  final WatchHistoryRepository historyRepository;
+  final FavoritesRepository favoritesRepository;
+  final bool autoResume;
 
   @override
   State<VodDetailPage> createState() => _VodDetailPageState();
 }
 
 class _VodDetailPageState extends State<VodDetailPage> {
+  final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
+
   VodDetail? _detail;
   bool _loading = true;
   String? _errorMessage;
 
+  int _detailLoadSeq = 0;
   int _selectedLineIndex = 0;
   int? _selectedEpisodeIndex;
   String? _episodeHint;
+  WatchHistoryEntry? _savedHistory;
+  bool _hasPlayedInSession = false;
 
   @override
   void initState() {
     super.initState();
-    _loadDetail();
+    _savedHistory = widget.historyRepository.findFor(
+      widget.source.id,
+      widget.summary.id,
+    );
+    unawaited(_loadDetail());
   }
 
   @override
   void dispose() {
-    // 返回列表时暂停当前播放，但不销毁共享 Player 实例。
-    widget.playerController.pause();
+    // 返回列表时暂停当前播放（控制器内部会先刷一次进度），绝不销毁共享 Player 实例。
+    unawaited(widget.playerController.pause());
     super.dispose();
   }
 
+  int _resolveInitialLineIndex(VodDetail detail, WatchHistoryEntry? history) {
+    if (detail.playSources.isEmpty) return 0;
+    if (history != null) {
+      if (history.lineName.isNotEmpty) {
+        final byName = detail.playSources.indexWhere(
+          (line) => line.name == history.lineName && line.hasPlayableEpisodes,
+        );
+        if (byName >= 0) return byName;
+      }
+      if (history.lineIndex >= 0 &&
+          history.lineIndex < detail.playSources.length &&
+          detail.playSources[history.lineIndex].hasPlayableEpisodes) {
+        return history.lineIndex;
+      }
+    }
+    final firstPlayable =
+        detail.playSources.indexWhere((line) => line.hasPlayableEpisodes);
+    return firstPlayable >= 0 ? firstPlayable : 0;
+  }
+
   Future<void> _loadDetail() async {
+    final loadSeq = ++_detailLoadSeq;
     setState(() {
       _loading = true;
       _errorMessage = null;
@@ -63,16 +107,41 @@ class _VodDetailPageState extends State<VodDetailPage> {
         widget.summary,
         allowLan: widget.settingsController.allowLanSources,
       );
-      if (!mounted) return;
-      final firstPlayable =
-          detail.playSources.indexWhere((line) => line.hasPlayableEpisodes);
+      if (!mounted || loadSeq != _detailLoadSeq) return;
+      final saved = widget.historyRepository.findFor(
+        widget.source.id,
+        detail.id,
+      );
+      final initialLine = _resolveInitialLineIndex(detail, saved);
       setState(() {
         _detail = detail;
-        _selectedLineIndex = firstPlayable >= 0 ? firstPlayable : 0;
+        _savedHistory = saved;
+        _selectedLineIndex = initialLine;
         _loading = false;
       });
+
+      if (widget.autoResume && saved != null && detail.playSources.isNotEmpty) {
+        final line = detail.playSources[initialLine];
+        if (saved.episodeIndex >= 0 &&
+            saved.episodeIndex < line.episodes.length) {
+          final ep = line.episodes[saved.episodeIndex];
+          if (ep.isDirectStream) {
+            final resumePos =
+                widget.settingsController.resumePlayback && saved.canResume
+                    ? saved.position
+                    : null;
+            unawaited(
+              _selectEpisode(
+                saved.episodeIndex,
+                ep,
+                startPosition: resumePos,
+              ),
+            );
+          }
+        }
+      }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || loadSeq != _detailLoadSeq) return;
       setState(() {
         _loading = false;
         _errorMessage = e.toString();
@@ -80,7 +149,94 @@ class _VodDetailPageState extends State<VodDetailPage> {
     }
   }
 
-  Future<void> _selectEpisode(int epIndex, PlayEpisode episode) async {
+  int? _findAdjacentPlayableEpisode(int lineIndex, int currentEp, int step) {
+    final detail = _detail;
+    if (detail == null ||
+        lineIndex < 0 ||
+        lineIndex >= detail.playSources.length) {
+      return null;
+    }
+    final episodes = detail.playSources[lineIndex].episodes;
+    var idx = currentEp + step;
+    while (idx >= 0 && idx < episodes.length) {
+      if (episodes[idx].isDirectStream) {
+        return idx;
+      }
+      idx += step;
+    }
+    return null;
+  }
+
+  void _playAdjacent(int step) {
+    final detail = _detail;
+    final currentEp = _selectedEpisodeIndex;
+    if (detail == null || currentEp == null) return;
+    final targetIdx =
+        _findAdjacentPlayableEpisode(_selectedLineIndex, currentEp, step);
+    if (targetIdx == null) return;
+    final targetEp = detail.playSources[_selectedLineIndex].episodes[targetIdx];
+    unawaited(_selectEpisode(targetIdx, targetEp, forceFromStart: true));
+  }
+
+  void _handleEpisodeCompleted(int lineIndex, int epIndex) {
+    if (!mounted || !widget.settingsController.autoPlayNext) return;
+    if (_selectedLineIndex != lineIndex || _selectedEpisodeIndex != epIndex) {
+      return;
+    }
+    final detail = _detail;
+    if (detail == null) return;
+    final nextIdx = _findAdjacentPlayableEpisode(lineIndex, epIndex, 1);
+    if (nextIdx == null) {
+      setState(() => _episodeHint = '已播完当前线路最后一集。');
+      return;
+    }
+    final nextEp = detail.playSources[lineIndex].episodes[nextIdx];
+    unawaited(
+      _selectEpisode(
+        nextIdx,
+        nextEp,
+        forceFromStart: true,
+        hintOverride: '自动连播下一集：${nextEp.title}',
+      ),
+    );
+  }
+
+  void _persistHistory({
+    required int lineIndex,
+    required PlaySource line,
+    required int epIndex,
+    required PlayEpisode episode,
+    required Duration position,
+    required Duration duration,
+  }) {
+    final detail = _detail;
+    final entry = WatchHistoryEntry(
+      sourceId: widget.source.id,
+      sourceName: widget.source.name,
+      vodId: detail?.id ?? widget.summary.id,
+      vodName: detail?.name ?? widget.summary.name,
+      pic: (detail?.pic.isNotEmpty ?? false) ? detail!.pic : widget.summary.pic,
+      typeId: detail?.typeId ?? widget.summary.typeId,
+      typeName: detail?.typeName ?? widget.summary.typeName,
+      lineIndex: lineIndex,
+      lineName: line.name,
+      episodeIndex: epIndex,
+      episodeTitle: episode.title,
+      positionMs: position.inMilliseconds,
+      durationMs: duration.inMilliseconds,
+      updatedAt: DateTime.now(),
+    );
+    _savedHistory = entry;
+    unawaited(widget.historyRepository.upsert(entry));
+  }
+
+  Future<void> _selectEpisode(
+    int epIndex,
+    PlayEpisode episode, {
+    Duration? startPosition,
+    bool forceFromStart = false,
+    String? hintOverride,
+  }) async {
     if (!episode.isDirectStream) {
       setState(() {
         _episodeHint = episode.blockReason ?? '非标准直链，暂不支持播放';
@@ -88,16 +244,91 @@ class _VodDetailPageState extends State<VodDetailPage> {
       return;
     }
 
+    final detail = _detail;
+    if (detail == null || detail.playSources.isEmpty) return;
+    final lineIndex = _selectedLineIndex.clamp(0, detail.playSources.length - 1);
+    final activeLine = detail.playSources[lineIndex];
+
+    // 未指定起点且尚未在本次页面播放过时，若点击的正是上次未看完的集数，自动断点续播。
+    var effectiveStart = startPosition;
+    if (!forceFromStart &&
+        effectiveStart == null &&
+        !_hasPlayedInSession &&
+        widget.settingsController.resumePlayback) {
+      final saved = _savedHistory;
+      if (saved != null &&
+          saved.canResume &&
+          saved.episodeIndex == epIndex &&
+          (saved.lineName == activeLine.name || saved.lineIndex == lineIndex)) {
+        effectiveStart = saved.position;
+      }
+    }
+
+    final resumeHint = hintOverride ??
+        ((effectiveStart != null && effectiveStart > Duration.zero)
+            ? '已从 ${formatPlaybackDuration(effectiveStart)} 续播：${episode.title}'
+            : null);
+
     setState(() {
       _selectedEpisodeIndex = epIndex;
-      _episodeHint = null;
+      _hasPlayedInSession = true;
+      _episodeHint = resumeHint;
     });
 
-    await widget.playerController.openRemoteStream(
+    final ok = await widget.playerController.openRemoteStream(
       episode.url,
-      title: '${_detail?.name ?? widget.summary.name} · ${episode.title}',
+      title: '${detail.name} · ${episode.title}',
       httpHeaders: episode.httpHeaders,
       allowLan: widget.settingsController.allowLanSources,
+      startPosition: effectiveStart,
+      rate: widget.settingsController.playbackSpeed,
+      onProgress: (pos, dur) => _persistHistory(
+        lineIndex: lineIndex,
+        line: activeLine,
+        epIndex: epIndex,
+        episode: episode,
+        position: pos,
+        duration: dur,
+      ),
+      onCompleted: () => _handleEpisodeCompleted(lineIndex, epIndex),
+    );
+
+    if (ok && mounted) {
+      _persistHistory(
+        lineIndex: lineIndex,
+        line: activeLine,
+        epIndex: epIndex,
+        episode: episode,
+        position: effectiveStart ?? Duration.zero,
+        duration: _savedHistory != null &&
+                _savedHistory!.episodeIndex == epIndex &&
+                _savedHistory!.lineIndex == lineIndex
+            ? _savedHistory!.duration
+            : Duration.zero,
+      );
+    }
+  }
+
+  Future<void> _toggleFavorite() async {
+    final detail = _detail;
+    final entry = FavoriteEntry(
+      sourceId: widget.source.id,
+      sourceName: widget.source.name,
+      vodId: detail?.id ?? widget.summary.id,
+      vodName: detail?.name ?? widget.summary.name,
+      pic: (detail?.pic.isNotEmpty ?? false) ? detail!.pic : widget.summary.pic,
+      typeId: detail?.typeId ?? widget.summary.typeId,
+      typeName: detail?.typeName ?? widget.summary.typeName,
+      remarks: detail?.remarks ?? widget.summary.remarks,
+      addedAt: DateTime.now(),
+    );
+    final added = await widget.favoritesRepository.toggle(entry);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(added ? '已加入收藏夹' : '已取消收藏'),
+        duration: const Duration(milliseconds: 1400),
+      ),
     );
   }
 
@@ -105,173 +336,230 @@ class _VodDetailPageState extends State<VodDetailPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final vodId = _detail?.id ?? widget.summary.id;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(_detail?.name ?? widget.summary.name),
-      ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _errorMessage != null
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          _errorMessage!,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: colorScheme.error),
-                        ),
-                        const SizedBox(height: 12),
-                        FilledButton.icon(
-                          onPressed: _loadDetail,
-                          icon: const Icon(Icons.refresh_rounded),
-                          label: const Text('重试'),
-                        ),
-                      ],
-                    ),
+    final hasPrev = _selectedEpisodeIndex != null &&
+        _findAdjacentPlayableEpisode(
+                _selectedLineIndex, _selectedEpisodeIndex!, -1) !=
+            null;
+    final hasNext = _selectedEpisodeIndex != null &&
+        _findAdjacentPlayableEpisode(
+                _selectedLineIndex, _selectedEpisodeIndex!, 1) !=
+            null;
+
+    return PlayerKeyboardScope(
+      videoKey: _videoKey,
+      playerController: widget.playerController,
+      settingsController: widget.settingsController,
+      onPreviousEpisode: hasPrev ? () => _playAdjacent(-1) : null,
+      onNextEpisode: hasNext ? () => _playAdjacent(1) : null,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(_detail?.name ?? widget.summary.name),
+          actions: [
+            ListenableBuilder(
+              listenable: widget.favoritesRepository,
+              builder: (context, _) {
+                final fav = widget.favoritesRepository
+                    .isFavorite(widget.source.id, vodId);
+                return IconButton(
+                  tooltip: fav ? '取消收藏' : '加入收藏',
+                  onPressed: _toggleFavorite,
+                  icon: Icon(
+                    fav
+                        ? Icons.favorite_rounded
+                        : Icons.favorite_border_rounded,
+                    color: fav ? colorScheme.error : null,
                   ),
-                )
-              : LayoutBuilder(
-                  builder: (context, constraints) {
-                    final detail = _detail!;
-                    final isWide = constraints.maxWidth >= 960;
-                    final playerPanel = _buildPlayerPanel(theme, colorScheme);
-                    final selectorPanel =
-                        _buildLineAndEpisodePanel(detail, theme, colorScheme);
-                    final metaPanel =
-                        _buildMetadataPanel(detail, theme, colorScheme);
-
-                    if (isWide) {
-                      return SingleChildScrollView(
-                        padding: const EdgeInsets.all(20),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              flex: 3,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  playerPanel,
-                                  const SizedBox(height: 16),
-                                  metaPanel,
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 16),
-                            Expanded(
-                              flex: 2,
-                              child: selectorPanel,
-                            ),
-                          ],
-                        ),
-                      );
-                    }
-
-                    return SingleChildScrollView(
-                      padding: const EdgeInsets.all(16),
+                );
+              },
+            ),
+          ],
+        ),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : _errorMessage != null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          playerPanel,
-                          const SizedBox(height: 14),
-                          selectorPanel,
-                          const SizedBox(height: 14),
-                          metaPanel,
+                          Text(
+                            _errorMessage!,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: colorScheme.error),
+                          ),
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            onPressed: _loadDetail,
+                            icon: const Icon(Icons.refresh_rounded),
+                            label: const Text('重试'),
+                          ),
                         ],
                       ),
-                    );
-                  },
-                ),
-    );
-  }
-
-  Widget _buildPlayerPanel(ThemeData theme, ColorScheme colorScheme) {
-    return ListenableBuilder(
-      listenable: widget.playerController,
-      builder: (context, _) {
-        final controller = widget.playerController.videoController;
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: AspectRatio(
-                aspectRatio: 16 / 9,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Colors.black,
-                    border: Border.all(
-                      color: colorScheme.outlineVariant.withValues(alpha: 0.4),
                     ),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: controller != null
-                      ? Video(controller: controller)
-                      : Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
+                  )
+                : LayoutBuilder(
+                    builder: (context, constraints) {
+                      final detail = _detail!;
+                      final isWide = constraints.maxWidth >= 960;
+                      final playerPanel = PlayerViewport(
+                        videoKey: _videoKey,
+                        playerController: widget.playerController,
+                        settingsController: widget.settingsController,
+                        statusOverride: _episodeHint,
+                        onPreviousEpisode:
+                            hasPrev ? () => _playAdjacent(-1) : null,
+                        onNextEpisode: hasNext ? () => _playAdjacent(1) : null,
+                      );
+                      final resumeBanner =
+                          _buildResumeBanner(detail, theme, colorScheme);
+                      final selectorPanel =
+                          _buildLineAndEpisodePanel(detail, theme, colorScheme);
+                      final metaPanel =
+                          _buildMetadataPanel(detail, theme, colorScheme);
+
+                      if (isWide) {
+                        return SingleChildScrollView(
+                          padding: const EdgeInsets.all(20),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Icon(
-                                Icons.play_circle_outline_rounded,
-                                size: 52,
-                                color: Colors.white.withValues(alpha: 0.55),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                '请选择右侧/下方剧集开始播放',
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: Colors.white.withValues(alpha: 0.7),
+                              Expanded(
+                                flex: 3,
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    playerPanel,
+                                    if (resumeBanner != null) ...[
+                                      const SizedBox(height: 12),
+                                      resumeBanner,
+                                    ],
+                                    const SizedBox(height: 16),
+                                    metaPanel,
+                                  ],
                                 ),
+                              ),
+                              const SizedBox(width: 16),
+                              Expanded(
+                                flex: 2,
+                                child: selectorPanel,
                               ),
                             ],
                           ),
+                        );
+                      }
+
+                      return SingleChildScrollView(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            playerPanel,
+                            if (resumeBanner != null) ...[
+                              const SizedBox(height: 12),
+                              resumeBanner,
+                            ],
+                            const SizedBox(height: 14),
+                            selectorPanel,
+                            const SizedBox(height: 14),
+                            metaPanel,
+                          ],
                         ),
+                      );
+                    },
+                  ),
+      ),
+    );
+  }
+
+  Widget? _buildResumeBanner(
+    VodDetail detail,
+    ThemeData theme,
+    ColorScheme colorScheme,
+  ) {
+    final saved = _savedHistory;
+    if (saved == null || _hasPlayedInSession || detail.playSources.isEmpty) {
+      return null;
+    }
+    final safeLineIdx = _resolveInitialLineIndex(detail, saved);
+    final line = detail.playSources[safeLineIdx];
+    if (saved.episodeIndex < 0 || saved.episodeIndex >= line.episodes.length) {
+      return null;
+    }
+    final ep = line.episodes[saved.episodeIndex];
+    if (!ep.isDirectStream) return null;
+
+    final progressText = saved.canResume
+        ? '上次看到：${ep.title} · ${formatPlaybackDuration(saved.position)}'
+        : '上次观看：${ep.title}';
+
+    return Card(
+      color: colorScheme.secondaryContainer.withValues(alpha: 0.45),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.history_rounded,
+                    size: 18, color: colorScheme.primary),
+                const SizedBox(width: 8),
+                Text(
+                  progressText,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
+              ],
             ),
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.4,
-                ),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _episodeHint ?? widget.playerController.statusText,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
+            Wrap(
+              spacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: () {
+                    setState(() => _selectedLineIndex = safeLineIdx);
+                    unawaited(
+                      _selectEpisode(
+                        saved.episodeIndex,
+                        ep,
+                        startPosition:
+                            widget.settingsController.resumePlayback &&
+                                    saved.canResume
+                                ? saved.position
+                                : null,
                       ),
-                    ),
+                    );
+                  },
+                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: Text(saved.canResume ? '继续播放' : '继续看此集'),
+                ),
+                if (saved.canResume)
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _selectedLineIndex = safeLineIdx);
+                      unawaited(
+                        _selectEpisode(
+                          saved.episodeIndex,
+                          ep,
+                          forceFromStart: true,
+                        ),
+                      );
+                    },
+                    child: const Text('从头播放'),
                   ),
-                  IconButton(
-                    tooltip: '暂停/继续',
-                    onPressed: widget.playerController.playOrPause,
-                    icon: Icon(
-                      widget.playerController.isPlaying
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '停止',
-                    onPressed: widget.playerController.stop,
-                    icon: const Icon(Icons.stop_rounded),
-                  ),
-                ],
-              ),
+              ],
             ),
           ],
-        );
-      },
+        ),
+      ),
     );
   }
 
@@ -303,11 +591,30 @@ class _VodDetailPageState extends State<VodDetailPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              '线路与选集',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '线路与选集',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                ListenableBuilder(
+                  listenable: widget.settingsController,
+                  builder: (context, _) {
+                    final autoNext = widget.settingsController.autoPlayNext;
+                    return FilterChip(
+                      label: const Text('自动连播'),
+                      selected: autoNext,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (v) =>
+                          unawaited(widget.settingsController.setAutoPlayNext(v)),
+                    );
+                  },
+                ),
+              ],
             ),
             if (!detail.hasAnyPlayableSource) ...[
               const SizedBox(height: 8),
@@ -368,8 +675,6 @@ class _VodDetailPageState extends State<VodDetailPage> {
     ColorScheme colorScheme,
   ) {
     final allowLan = widget.settingsController.allowLanSources;
-    final canLoadCover = detail.pic.trim().isNotEmpty &&
-        SecurityGuard.checkUrl(detail.pic.trim(), allowLan: allowLan).allowed;
     final synopsis = detail.content.isNotEmpty ? detail.content : detail.blurb;
 
     return Card(
@@ -378,15 +683,24 @@ class _VodDetailPageState extends State<VodDetailPage> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (canLoadCover) ...[
+            if (detail.pic.trim().isNotEmpty) ...[
               ClipRRect(
                 borderRadius: BorderRadius.circular(10),
-                child: Image.network(
-                  detail.pic.trim(),
+                child: SafeCoverImage(
+                  url: detail.pic,
+                  allowLan: allowLan,
                   width: 96,
                   height: 132,
                   fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  fallback: ColoredBox(
+                    color: colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.55),
+                    child: Icon(
+                      Icons.movie_outlined,
+                      color:
+                          colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(width: 14),

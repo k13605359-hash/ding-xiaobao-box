@@ -1,15 +1,19 @@
 import 'package:flutter/material.dart';
 
+import '../../data/models/library_models.dart';
 import '../../data/models/video_source.dart';
 import '../../data/models/vod_models.dart';
+import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/source_repository.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
+import '../widgets/player_viewport.dart';
+import '../widgets/safe_cover_image.dart';
 import '../widgets/vod_poster_card.dart';
 import 'vod_detail_page.dart';
 
-/// 首页：当前激活视频源的分类筛选、海报网格与分页浏览。
+/// 首页：顶部继续观看快捷条 + 当前激活视频源分类筛选、海报网格与分页浏览。
 class BrowsePage extends StatefulWidget {
   const BrowsePage({
     super.key,
@@ -17,14 +21,20 @@ class BrowsePage extends StatefulWidget {
     required this.settingsController,
     required this.vodService,
     required this.playerController,
+    required this.historyRepository,
+    required this.favoritesRepository,
     required this.onSelectTab,
+    required this.onOpenDirectPlay,
   });
 
   final SourceRepository sourceRepository;
   final AppSettingsController settingsController;
   final VodService vodService;
   final AppPlayerController playerController;
+  final WatchHistoryRepository historyRepository;
+  final FavoritesRepository favoritesRepository;
   final ValueChanged<int> onSelectTab;
+  final VoidCallback onOpenDirectPlay;
 
   @override
   State<BrowsePage> createState() => _BrowsePageState();
@@ -34,6 +44,7 @@ class _BrowsePageState extends State<BrowsePage> {
   String? _loadedSourceId;
   bool? _loadedAllowLan;
   String? _selectedTypeId;
+  int _requestSeq = 0;
 
   List<VodCategory> _categories = const [];
   List<VodSummary> _items = const [];
@@ -77,6 +88,7 @@ class _BrowsePageState extends State<BrowsePage> {
     final allowLan = widget.settingsController.allowLanSources;
     if (active == null) {
       if (_loadedSourceId != null || _items.isNotEmpty) {
+        _requestSeq += 1;
         setState(() {
           _loadedSourceId = null;
           _loadedAllowLan = allowLan;
@@ -87,6 +99,7 @@ class _BrowsePageState extends State<BrowsePage> {
           _pageCount = 1;
           _errorMessage = null;
           _loading = false;
+          _loadingMore = false;
         });
       }
       return;
@@ -106,6 +119,9 @@ class _BrowsePageState extends State<BrowsePage> {
     required bool append,
     required bool forceRefresh,
   }) async {
+    final requestSeq = ++_requestSeq;
+    final requestTypeId = _selectedTypeId;
+
     setState(() {
       if (append) {
         _loadingMore = true;
@@ -118,12 +134,15 @@ class _BrowsePageState extends State<BrowsePage> {
     try {
       final result = await widget.vodService.fetchPage(
         source,
-        typeId: _selectedTypeId,
+        typeId: requestTypeId,
         page: page,
         allowLan: widget.settingsController.allowLanSources,
         forceRefresh: forceRefresh,
       );
-      if (!mounted || _activeSource?.id != source.id) {
+      if (!mounted ||
+          requestSeq != _requestSeq ||
+          _activeSource?.id != source.id ||
+          _selectedTypeId != requestTypeId) {
         return;
       }
       setState(() {
@@ -138,7 +157,10 @@ class _BrowsePageState extends State<BrowsePage> {
         _errorMessage = null;
       });
     } catch (e) {
-      if (!mounted || _activeSource?.id != source.id) {
+      if (!mounted ||
+          requestSeq != _requestSeq ||
+          _activeSource?.id != source.id ||
+          _selectedTypeId != requestTypeId) {
         return;
       }
       setState(() {
@@ -149,7 +171,11 @@ class _BrowsePageState extends State<BrowsePage> {
     }
   }
 
-  void _openDetail(VideoSource source, VodSummary summary) {
+  void _openDetail(
+    VideoSource source,
+    VodSummary summary, {
+    bool autoResume = false,
+  }) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => VodDetailPage(
@@ -158,8 +184,78 @@ class _BrowsePageState extends State<BrowsePage> {
           vodService: widget.vodService,
           playerController: widget.playerController,
           settingsController: widget.settingsController,
+          historyRepository: widget.historyRepository,
+          favoritesRepository: widget.favoritesRepository,
+          autoResume: autoResume,
         ),
       ),
+    );
+  }
+
+  void _resumeFromHistory(WatchHistoryEntry entry) {
+    final source = widget.sourceRepository.findById(entry.sourceId);
+    if (source == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('原视频源「${entry.sourceName}」已删除，无法继续播放。')),
+      );
+      return;
+    }
+    _openDetail(source, entry.toSummary(), autoResume: true);
+  }
+
+  Widget _buildContinueWatchingStrip(
+    ThemeData theme,
+    ColorScheme colorScheme,
+    bool allowLan,
+  ) {
+    return ListenableBuilder(
+      listenable: widget.historyRepository,
+      builder: (context, _) {
+        final recent = widget.historyRepository.items.take(8).toList();
+        if (recent.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.history_rounded,
+                    size: 18, color: colorScheme.primary),
+                const SizedBox(width: 6),
+                Text(
+                  '继续观看',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: () => widget.onSelectTab(2),
+                  child: const Text('全部历史'),
+                ),
+              ],
+            ),
+            SizedBox(
+              height: 82,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: recent.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 10),
+                itemBuilder: (context, index) {
+                  final entry = recent[index];
+                  return _ContinueCard(
+                    entry: entry,
+                    allowLan: allowLan,
+                    onTap: () => _resumeFromHistory(entry),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+        );
+      },
     );
   }
 
@@ -196,7 +292,7 @@ class _BrowsePageState extends State<BrowsePage> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      '丁小宝盒子不内置任何视频源或媒体内容。请先前往“源管理”添加标准 JSON 接口或导入 M3U / M3U8 列表，或直接使用“直链”页播放验证。',
+                      '丁小宝盒子不内置任何视频源或媒体内容。请先前往“源管理”添加标准 JSON 接口或导入 M3U / M3U8 列表，或直接使用“直链播放”验证。',
                       textAlign: TextAlign.center,
                       style: theme.textTheme.bodyMedium?.copyWith(
                         color: colorScheme.onSurfaceVariant,
@@ -210,12 +306,12 @@ class _BrowsePageState extends State<BrowsePage> {
                       runSpacing: 10,
                       children: [
                         FilledButton.icon(
-                          onPressed: () => widget.onSelectTab(2),
+                          onPressed: () => widget.onSelectTab(3),
                           icon: const Icon(Icons.add_link_rounded),
                           label: const Text('去添加视频源'),
                         ),
                         OutlinedButton.icon(
-                          onPressed: () => widget.onSelectTab(3),
+                          onPressed: widget.onOpenDirectPlay,
                           icon: const Icon(Icons.play_arrow_rounded),
                           label: const Text('直链播放验证'),
                         ),
@@ -235,6 +331,11 @@ class _BrowsePageState extends State<BrowsePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          _buildContinueWatchingStrip(
+            theme,
+            colorScheme,
+            widget.settingsController.allowLanSources,
+          ),
           Row(
             children: [
               Expanded(
@@ -411,6 +512,94 @@ class _BrowsePageState extends State<BrowsePage> {
                           ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _ContinueCard extends StatelessWidget {
+  const _ContinueCard({
+    required this.entry,
+    required this.allowLan,
+    required this.onTap,
+  });
+
+  final WatchHistoryEntry entry;
+  final bool allowLan;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final sub = entry.positionMs > 0
+        ? '${entry.episodeTitle} · ${formatPlaybackDuration(entry.position)}'
+        : entry.episodeTitle;
+
+    return SizedBox(
+      width: 240,
+      child: Card(
+        clipBehavior: Clip.antiAlias,
+        margin: EdgeInsets.zero,
+        child: InkWell(
+          onTap: onTap,
+          child: Row(
+            children: [
+              SizedBox(
+                width: 60,
+                height: 82,
+                child: SafeCoverImage(
+                  url: entry.pic,
+                  allowLan: allowLan,
+                  fit: BoxFit.cover,
+                  fallback: ColoredBox(
+                    color: colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.55),
+                    child: Icon(
+                      Icons.play_arrow_rounded,
+                      color: colorScheme.primary,
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.vodName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        sub.isNotEmpty ? sub : entry.sourceName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const Spacer(),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(3),
+                        child: LinearProgressIndicator(
+                          value: entry.durationMs > 0 ? entry.progress : 0,
+                          minHeight: 4,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

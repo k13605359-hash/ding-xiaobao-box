@@ -8,8 +8,10 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/constants/app_meta.dart';
+import 'data/repositories/library_repository.dart';
 import 'data/repositories/source_repository.dart';
 import 'services/app_player_controller.dart';
+import 'services/backup_service.dart';
 import 'services/settings_service.dart';
 import 'services/vod_service.dart';
 import 'ui/shell/adaptive_home_shell.dart';
@@ -33,16 +35,34 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
   late final AppSettingsController _settingsController =
       AppSettingsController();
   late final SourceRepository _sourceRepository = SourceRepository();
+  late final WatchHistoryRepository _historyRepository =
+      WatchHistoryRepository();
+  late final FavoritesRepository _favoritesRepository = FavoritesRepository();
   late final VodService _vodService = VodService();
   late final AppPlayerController _playerController = AppPlayerController(
     enableNativePlayer: widget.enableNativePlayer,
+  );
+  late final BackupService _backupService = BackupService(
+    sourceRepository: _sourceRepository,
+    favorites: _favoritesRepository,
+    history: _historyRepository,
+    settings: _settingsController,
   );
 
   @override
   void initState() {
     super.initState();
-    unawaited(_settingsController.load());
-    unawaited(_sourceRepository.load());
+    unawaited(_loadInitialState());
+  }
+
+  Future<void> _loadInitialState() async {
+    await Future.wait([
+      _settingsController.load(),
+      _sourceRepository.load(),
+      _historyRepository.load(),
+      _favoritesRepository.load(),
+    ]);
+    await _playerController.setRate(_settingsController.playbackSpeed);
   }
 
   @override
@@ -50,6 +70,8 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
     unawaited(_playerController.disposeOnce());
     _settingsController.dispose();
     _sourceRepository.dispose();
+    _historyRepository.dispose();
+    _favoritesRepository.dispose();
     super.dispose();
   }
 
@@ -76,34 +98,53 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       brightness: Brightness.light,
     );
 
-    return MaterialApp(
-      title: AppMeta.appName,
-      debugShowCheckedModeBanner: false,
-      themeMode: ThemeMode.dark,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: lightScheme,
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: darkScheme,
-        scaffoldBackgroundColor: const Color(0xFF0E131B),
-        cardTheme: CardThemeData(
-          color: const Color(0xFF151C26),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: const BorderSide(color: Color(0xFF243041)),
+    return ListenableBuilder(
+      listenable: _settingsController,
+      builder: (context, _) {
+        return MaterialApp(
+          title: AppMeta.appName,
+          debugShowCheckedModeBanner: false,
+          themeMode: _settingsController.themeMode,
+          theme: ThemeData(
+            useMaterial3: true,
+            colorScheme: lightScheme,
+            scaffoldBackgroundColor: const Color(0xFFF5F7FB),
+            cardTheme: CardThemeData(
+              color: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(
+                  color: lightScheme.outlineVariant.withValues(alpha: 0.7),
+                ),
+              ),
+            ),
           ),
-        ),
-      ),
-      home: _disclaimerAccepted
-          ? AdaptiveHomeShell(
-              sourceRepository: _sourceRepository,
-              settingsController: _settingsController,
-              vodService: _vodService,
-              playerController: _playerController,
-            )
-          : DisclaimerGatePage(onAccept: _acceptDisclaimer),
+          darkTheme: ThemeData(
+            useMaterial3: true,
+            colorScheme: darkScheme,
+            scaffoldBackgroundColor: const Color(0xFF0E131B),
+            cardTheme: CardThemeData(
+              color: const Color(0xFF151C26),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: const BorderSide(color: Color(0xFF243041)),
+              ),
+            ),
+          ),
+          home: _disclaimerAccepted
+              ? AdaptiveHomeShell(
+                  sourceRepository: _sourceRepository,
+                  settingsController: _settingsController,
+                  vodService: _vodService,
+                  playerController: _playerController,
+                  historyRepository: _historyRepository,
+                  favoritesRepository: _favoritesRepository,
+                  backupService: _backupService,
+                )
+              : DisclaimerGatePage(onAccept: _acceptDisclaimer),
+        );
+      },
     );
   }
 }

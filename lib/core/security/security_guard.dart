@@ -312,6 +312,21 @@ abstract final class SecurityGuard {
         );
       }
 
+      // IPv4-compatible IPv6（::x.x.x.x，如 ::7f00:1 = ::127.0.0.1）：
+      // 已废弃但部分系统仍按内嵌 IPv4 路由，统一还原后交给 IPv4 规则校验。
+      if (raw.sublist(0, 12).every((byte) => byte == 0)) {
+        return _checkIpv4Bytes(raw.sublist(12, 16), allowLan: allowLan);
+      }
+
+      // NAT64 知名前缀 64:ff9b::/96 内嵌 IPv4，同样还原校验。
+      if (raw[0] == 0x00 &&
+          raw[1] == 0x64 &&
+          raw[2] == 0xFF &&
+          raw[3] == 0x9B &&
+          raw.sublist(4, 12).every((byte) => byte == 0)) {
+        return _checkIpv4Bytes(raw.sublist(12, 16), allowLan: allowLan);
+      }
+
       // fe80::/10 链路本地地址永远拦截。
       if (raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80) {
         return SecurityCheckResult.block(
