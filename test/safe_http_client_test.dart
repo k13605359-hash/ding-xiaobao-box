@@ -209,7 +209,15 @@ void main() {
   });
 
   group('CoverImageLoader · 封面经 SafeHttpClient 安全拉取与 LRU 缓存', () {
-    test('成功拉取图片字节并命中 LRU 缓存、超出上限自动淘汰最旧条目', () async {
+    List<int> fakePngBytes(int size, int fillByte) {
+      const header = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+      return <int>[
+        ...header,
+        ...List<int>.filled(size - header.length, fillByte & 0xFF),
+      ];
+    }
+
+    test('成功拉取合法魔数图片字节并命中 LRU 缓存、超出上限自动淘汰最旧条目', () async {
       var requests = 0;
       final client = SafeHttpClient(
         dnsLookup: (_) async => publicIp,
@@ -218,7 +226,7 @@ void main() {
           return _FakeHttpResponse(
             statusCode: 200,
             headers: {HttpHeaders.contentTypeHeader: ['image/png']},
-            bodyBytes: List<int>.filled(64, uri.path.hashCode & 0xFF),
+            bodyBytes: fakePngBytes(64, uri.path.hashCode),
           );
         }),
       );
@@ -242,6 +250,96 @@ void main() {
       expect(
         loader.peek('https://example.com/b.png', allowLan: false),
         isNotNull,
+      );
+    });
+
+    test('伪装 image/png 但魔数非法（如 EXE/随机二进制）被拦截，合法 JPEG/WEBP/GIF/BMP 放行', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          if (uri.path == '/fake.png') {
+            return _FakeHttpResponse(
+              statusCode: 200,
+              headers: {HttpHeaders.contentTypeHeader: ['image/png']},
+              bodyBytes: const <int>[0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00],
+            );
+          }
+          return _FakeHttpResponse(
+            statusCode: 200,
+            headers: {HttpHeaders.contentTypeHeader: ['image/jpeg']},
+            bodyBytes: const <int>[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46],
+          );
+        }),
+      );
+      final loader = CoverImageLoader(httpClient: client);
+
+      expect(
+        await loader.load('https://example.com/fake.png', allowLan: false),
+        isNull,
+      );
+      expect(loader.cachedCount, 0);
+
+      expect(
+        await loader.load('https://example.com/real.jpg', allowLan: false),
+        isNotNull,
+      );
+      expect(loader.cachedCount, 1);
+    });
+
+    test('失败负缓存 90 秒内免重复请求，超过 90 秒 TTL 后自动允许重试恢复', () async {
+      var now = DateTime.utc(2026, 12, 24, 12, 0, 0);
+      var attempts = 0;
+      var shouldFail = true;
+
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((_) {
+          attempts += 1;
+          if (shouldFail) {
+            return _FakeHttpResponse(statusCode: 503);
+          }
+          return _FakeHttpResponse(
+            statusCode: 200,
+            headers: {HttpHeaders.contentTypeHeader: ['image/png']},
+            bodyBytes: fakePngBytes(48, 0x77),
+          );
+        }),
+      );
+      final loader = CoverImageLoader(
+        httpClient: client,
+        clock: () => now,
+      );
+
+      expect(
+        await loader.load('https://example.com/retry.png', allowLan: false),
+        isNull,
+      );
+      expect(attempts, 1);
+      expect(
+        loader.hasFailed('https://example.com/retry.png', allowLan: false),
+        isTrue,
+      );
+
+      // 30 秒后仍在 90s TTL 内，直接短路返回 null 不发起网络请求。
+      shouldFail = false;
+      now = now.add(const Duration(seconds: 30));
+      expect(
+        await loader.load('https://example.com/retry.png', allowLan: false),
+        isNull,
+      );
+      expect(attempts, 1);
+
+      // 推进至 91 秒后负缓存过期，自动重拉并成功缓存。
+      now = now.add(const Duration(seconds: 61));
+      final recovered = await loader.load(
+        'https://example.com/retry.png',
+        allowLan: false,
+      );
+      expect(recovered, isNotNull);
+      expect(attempts, 2);
+      expect(
+        loader.hasFailed('https://example.com/retry.png', allowLan: false),
+        isFalse,
       );
     });
 

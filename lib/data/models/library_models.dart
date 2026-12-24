@@ -1,3 +1,4 @@
+import '../../core/security/security_guard.dart';
 import 'vod_models.dart';
 
 /// 历史/收藏条目的统一主键（源 ID + 影片 ID）。
@@ -112,7 +113,7 @@ class WatchHistoryEntry {
         'sourceName': sourceName,
         'vodId': vodId,
         'vodName': vodName,
-        'pic': pic,
+        'pic': SecurityGuard.sanitizeHttpImageUrl(pic),
         'typeId': typeId,
         'typeName': typeName,
         'lineIndex': lineIndex,
@@ -128,14 +129,13 @@ class WatchHistoryEntry {
     final sourceId = _str(json['sourceId'], maxLength: 128);
     final vodId = _str(json['vodId'], maxLength: 256);
     if (sourceId.isEmpty || vodId.isEmpty) return null;
+    final name = _str(json['vodName'], maxLength: 300);
     return WatchHistoryEntry(
       sourceId: sourceId,
       sourceName: _str(json['sourceName'], maxLength: 200),
       vodId: vodId,
-      vodName: _str(json['vodName'], maxLength: 300).isEmpty
-          ? '未命名影片'
-          : _str(json['vodName'], maxLength: 300),
-      pic: _str(json['pic']),
+      vodName: name.isEmpty ? '未命名影片' : name,
+      pic: SecurityGuard.sanitizeHttpImageUrl(_str(json['pic'])),
       typeId: _str(json['typeId'], maxLength: 128),
       typeName: _str(json['typeName'], maxLength: 200),
       lineIndex: _int(json['lineIndex']),
@@ -189,7 +189,7 @@ class FavoriteEntry {
         'sourceName': sourceName,
         'vodId': vodId,
         'vodName': vodName,
-        'pic': pic,
+        'pic': SecurityGuard.sanitizeHttpImageUrl(pic),
         'typeId': typeId,
         'typeName': typeName,
         'remarks': remarks,
@@ -206,7 +206,7 @@ class FavoriteEntry {
       sourceName: _str(json['sourceName'], maxLength: 200),
       vodId: vodId,
       vodName: name.isEmpty ? '未命名影片' : name,
-      pic: _str(json['pic']),
+      pic: SecurityGuard.sanitizeHttpImageUrl(_str(json['pic'])),
       typeId: _str(json['typeId'], maxLength: 128),
       typeName: _str(json['typeName'], maxLength: 200),
       remarks: _str(json['remarks'], maxLength: 200),

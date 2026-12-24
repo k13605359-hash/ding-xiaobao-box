@@ -11,8 +11,8 @@ import '../core/network/safe_http_client.dart';
 import '../core/security/log_sanitizer.dart';
 import '../core/security/security_guard.dart';
 
-/// 播放进度回调（用于观看历史与断点续播）。
-typedef PlaybackProgressCallback = void Function(
+/// 播放进度回调（用于观看历史与断点续播，支持异步落盘等待）。
+typedef PlaybackProgressCallback = FutureOr<void> Function(
   Duration position,
   Duration duration,
 );
@@ -52,6 +52,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool _retrying = false;
   int _retryCount = 0;
   int _openGeneration = 0;
+  int _activeGeneration = 0;
+  int _completedGeneration = -1;
 
   bool _isPlaying = false;
   bool _isBuffering = false;
@@ -70,6 +72,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   PlaybackProgressCallback? _onProgress;
   VoidCallback? _onCompleted;
+  Object? _callbackOwner;
+  Future<void>? _pendingProgressFlush;
+  Zone? _pendingFlushZone;
   DateTime _lastProgressReport = DateTime.fromMillisecondsSinceEpoch(0);
 
   VideoController? get videoController => _videoController;
@@ -118,7 +123,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         if (_disposed) return;
         _isPlaying = playing;
         if (!playing) {
-          _reportProgress(force: true);
+          unawaited(_reportProgress(force: true));
         }
         notifyListeners();
       }),
@@ -130,7 +135,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       player.stream.position.listen((pos) {
         if (_disposed) return;
         _position = pos;
-        _reportProgress();
+        unawaited(_reportProgress());
       }),
       player.stream.duration.listen((dur) {
         if (_disposed) return;
@@ -174,6 +179,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     double? rate,
     PlaybackProgressCallback? onProgress,
     VoidCallback? onCompleted,
+    Object? callbackOwner,
   }) async {
     if (_disposed) {
       return false;
@@ -201,16 +207,20 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
 
-    // DNS 前置校验：域名解析到回环/链路本地/保留（或未授权局域网）地址时拦截。
+    // DNS 前置校验（Fail-Closed）：域名解析失败/超时或解析到回环/链路本地/保留（及未授权局域网）地址时一律拦截。
     // 测试模式下仅在显式注入 hostLookup 时执行，避免离线单测依赖外网 DNS。
     final host = securityCheck.normalizedUri!.host;
     if ((enableNativePlayer || _customHostLookup) &&
         !SecurityGuard.isIpLiteral(host)) {
-      final dnsCheck = await _checkHostResolution(host, allowLan: allowLan);
+      final dnsCheck = await _checkHostResolution(
+        host,
+        allowLan: allowLan,
+        announceChecking: true,
+      );
       if (_disposed || generation != _openGeneration) {
         return false;
       }
-      if (dnsCheck != null && !dnsCheck.allowed) {
+      if (!dnsCheck.allowed) {
         _statusText = dnsCheck.message;
         notifyListeners();
         return false;
@@ -223,10 +233,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     });
     final sanitized = LogSanitizer.sanitize(cleanUrl);
 
-    // 切换前先把上一段播放的进度落盘，再挂接新回调。
-    _reportProgress(force: true);
+    // 切换前先把上一段播放的进度落盘，再挂接新回调与活跃代次。
+    await _reportProgress(force: true);
+    if (_disposed || generation != _openGeneration) {
+      return false;
+    }
     _onProgress = onProgress;
     _onCompleted = onCompleted;
+    _callbackOwner = callbackOwner;
+    _activeGeneration = generation;
     _lastProgressReport = DateTime.fromMillisecondsSinceEpoch(0);
 
     _activeCleanUrl = cleanUrl;
@@ -283,26 +298,57 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// 返回 null 表示 DNS 不可用/超时（交由内核自行解析，攻击者亦无法借此指向内网）。
-  Future<SecurityCheckResult?> _checkHostResolution(
+  /// DNS 前置与重连安全校验（Fail-Closed：超时、异常或空解析结果均拒绝放行，防慢速 DNS / Rebinding 绕过）。
+  Future<SecurityCheckResult> _checkHostResolution(
     String host, {
     required bool allowLan,
+    required bool announceChecking,
   }) async {
-    _statusText = '正在校验地址安全…';
-    notifyListeners();
+    if (announceChecking) {
+      _statusText = '正在校验地址安全…';
+      notifyListeners();
+    }
     try {
       final addresses = await _hostLookup(host).timeout(dnsCheckTimeout);
-      if (addresses.isEmpty) return null;
       return SafeHttpClient.checkResolvedAddresses(
         addresses,
         allowLan: allowLan,
       );
+    } on TimeoutException {
+      return SecurityCheckResult.block(
+        SecurityBlockReason.invalidUrl,
+        '域名安全解析超时（${LogSanitizer.sanitize(host)}），已中止播放，请检查网络后重试。',
+      );
     } catch (_) {
-      return null;
+      return SecurityCheckResult.block(
+        SecurityBlockReason.invalidUrl,
+        '无法解析播放域名（${LogSanitizer.sanitize(host)}），已中止播放。',
+      );
     }
   }
 
-  void _reportProgress({bool force = false}) {
+  /// 重连前复检目标 URL 与最新 DNS 解析结果，防止 TTL=0 的 DNS Rebinding 在断流重连时指向内网。
+  Future<SecurityCheckResult> _verifyReconnectSafety(
+    String targetUrl, {
+    required bool allowLan,
+  }) async {
+    final urlCheck = SecurityGuard.checkUrl(targetUrl, allowLan: allowLan);
+    if (!urlCheck.allowed || urlCheck.normalizedUri == null) {
+      return urlCheck;
+    }
+    final host = urlCheck.normalizedUri!.host;
+    if ((enableNativePlayer || _customHostLookup) &&
+        !SecurityGuard.isIpLiteral(host)) {
+      return _checkHostResolution(
+        host,
+        allowLan: allowLan,
+        announceChecking: false,
+      );
+    }
+    return urlCheck;
+  }
+
+  Future<void> _reportProgress({bool force = false}) async {
     final callback = _onProgress;
     if (callback == null || _position <= Duration.zero) {
       return;
@@ -312,17 +358,66 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     _lastProgressReport = now;
-    callback(_position, _duration);
+    final zone = Zone.current;
+    final future = Future<void>.sync(() => callback(_position, _duration));
+    _pendingProgressFlush = future;
+    _pendingFlushZone = zone;
+    try {
+      await future;
+    } catch (_) {
+    } finally {
+      if (identical(_pendingProgressFlush, future)) {
+        _pendingProgressFlush = null;
+        _pendingFlushZone = null;
+      }
+    }
+  }
+
+  /// 立即同步触发最后一次进度保存、解绑页面回调（防页面退出后残留引用或误连播），并等待落盘完成。
+  Future<void> flushAndClearCallbacks({Object? owner}) async {
+    if (owner != null && _callbackOwner != owner) {
+      return;
+    }
+    final pendingBefore = _pendingProgressFlush;
+    final pendingZoneBefore = _pendingFlushZone;
+    final flushFuture = _reportProgress(force: true);
+    _onProgress = null;
+    _onCompleted = null;
+    _callbackOwner = null;
+    await flushFuture;
+    if (pendingBefore != null && identical(pendingZoneBefore, Zone.current)) {
+      try {
+        await pendingBefore;
+      } catch (_) {}
+    }
   }
 
   void _handleCompleted() {
+    if (_disposed || _manualStop || _retrying) {
+      return;
+    }
+    if (_activeGeneration == 0 ||
+        _activeGeneration != _openGeneration ||
+        _completedGeneration == _openGeneration) {
+      return;
+    }
+    _completedGeneration = _openGeneration;
     if (_duration > Duration.zero) {
       _position = _duration;
     }
-    _reportProgress(force: true);
+    unawaited(_reportProgress(force: true));
     final onCompleted = _onCompleted;
+    final expectedGeneration = _openGeneration;
     if (onCompleted != null) {
-      scheduleMicrotask(onCompleted);
+      scheduleMicrotask(() {
+        if (!_disposed &&
+            !_manualStop &&
+            !_retrying &&
+            _activeGeneration == expectedGeneration &&
+            _openGeneration == expectedGeneration) {
+          onCompleted();
+        }
+      });
     }
   }
 
@@ -331,12 +426,35 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   void debugEmitProgress(Duration position, Duration duration) {
     _position = position;
     _duration = duration;
-    _reportProgress(force: true);
+    unawaited(_reportProgress(force: true));
   }
 
   /// 测试辅助：模拟当前集自然播完。
   @visibleForTesting
   void debugEmitCompleted() => _handleCompleted();
+
+  /// 测试辅助：模拟处于断流自动重连状态。
+  @visibleForTesting
+  set debugRetrying(bool value) => _retrying = value;
+
+  /// 测试辅助：校验当前活跃流重连前的 DNS / URL 安全性（覆盖无原生内核环境下的 Rebinding 单测）。
+  @visibleForTesting
+  Future<bool> debugVerifyActiveReconnectSafety() async {
+    final activeUrl = _activeCleanUrl;
+    if (activeUrl == null) {
+      return false;
+    }
+    final res = await _verifyReconnectSafety(
+      activeUrl,
+      allowLan: _activeAllowLan,
+    );
+    if (!res.allowed) {
+      _statusText = '重连已拦截：${res.message}';
+      notifyListeners();
+      return false;
+    }
+    return true;
+  }
 
   Future<void> _maybeRetryAfterError(String safeError) async {
     final activeUrl = _activeCleanUrl;
@@ -365,6 +483,23 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _manualStop ||
           generation != _openGeneration ||
           _activeCleanUrl != activeUrl) {
+        return;
+      }
+      final safety = await _verifyReconnectSafety(
+        activeUrl,
+        allowLan: _activeAllowLan,
+      );
+      if (_disposed ||
+          _manualStop ||
+          generation != _openGeneration ||
+          _activeCleanUrl != activeUrl) {
+        return;
+      }
+      if (!safety.allowed) {
+        _retryCount = 3;
+        _statusText = '重连已拦截：${safety.message}';
+        notifyListeners();
+        await player.stop();
         return;
       }
       await player.open(Media(activeUrl, httpHeaders: _activeHeaders));
@@ -434,9 +569,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> stop() async {
-    _reportProgress(force: true);
     _manualStop = true;
+    _activeGeneration = 0;
     _openGeneration += 1;
+    await flushAndClearCallbacks();
     final player = _player;
     if (player != null) {
       await player.stop();
@@ -455,7 +591,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (state == AppLifecycleState.paused) {
       _wasPlayingBeforePause = _isPlaying;
-      _reportProgress(force: true);
+      unawaited(_reportProgress(force: true));
       unawaited(player.pause());
     } else if (state == AppLifecycleState.resumed && _wasPlayingBeforePause) {
       _wasPlayingBeforePause = false;
@@ -472,6 +608,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             allowLan: _activeAllowLan,
             onProgress: _onProgress,
             onCompleted: _onCompleted,
+            callbackOwner: _callbackOwner,
           ),
         );
       }
@@ -484,16 +621,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     return AppExitResponse.exit;
   }
 
-  /// 幂等释放（退出前先 stop 再 dispose，避免 Windows #1449 重复 dispose）。
+  /// 幂等释放（退出前先等待进度刷盘与 stop 再 dispose，避免 Windows #1449 重复 dispose）。
   Future<void> disposeOnce() async {
     if (_disposed) {
       return;
     }
-    _reportProgress(force: true);
+    final flushFuture = flushAndClearCallbacks();
     _disposed = true;
-    _onProgress = null;
-    _onCompleted = null;
+    _activeGeneration = 0;
     WidgetsBinding.instance.removeObserver(this);
+    await flushFuture;
 
     for (final sub in _subscriptions) {
       await sub.cancel();

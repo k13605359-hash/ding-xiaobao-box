@@ -1,5 +1,5 @@
 ﻿#define MyAppName "丁小宝盒子"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.0.0"
 #define MyAppPublisher "DingXiaoBao Box Contributors"
 #define MyAppURL "https://github.com/k13605359-hash/ding-xiaobao-box"
 #define MyAppExeName "ding_xiaobao_box.exe"
@@ -15,8 +15,10 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\DingXiaoBaoBox
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
+SetupIconFile=..\..\windows\runner\resources\app_icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 OutputDir=..\..\dist\windows
-OutputBaseFilename=DingXiaoBaoBox-v0.1.0-windows-x64-setup
+OutputBaseFilename=DingXiaoBaoBox-v{#MyAppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

@@ -2,7 +2,7 @@
 abstract final class AppMeta {
   static const String appName = '丁小宝盒子';
   static const String appEnglishName = 'DingXiaoBao Box';
-  static const String appVersion = '0.3.0-m3';
+  static const String appVersion = '1.0.0';
   static const String licenseName = 'MIT License';
   static const String disclaimerPrefsKey = 'disclaimer_v1_accepted';
   static const String allowLanPrefsKey = 'security_allow_lan_sources';

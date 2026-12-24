@@ -3,6 +3,7 @@ import 'dart:io';
 
 import '../core/network/safe_http_client.dart';
 import '../core/security/log_sanitizer.dart';
+import '../core/security/security_guard.dart';
 import '../data/models/m3u_models.dart';
 import '../data/models/video_source.dart';
 import '../data/models/vod_models.dart';
@@ -363,6 +364,11 @@ class VodService {
         final path = (source.localFilePath ?? '').trim();
         if (path.isEmpty) {
           throw const VodParseException('本地 M3U / M3U8 文件路径为空。');
+        }
+        if (SecurityGuard.isUncOrDevicePath(path)) {
+          throw const VodParseException(
+            '出于安全考虑，已拦截网络共享（UNC）或设备路径，请使用本机磁盘上的 .m3u / .m3u8 文件。',
+          );
         }
         final lower = path.toLowerCase();
         if (!lower.endsWith('.m3u') && !lower.endsWith('.m3u8')) {

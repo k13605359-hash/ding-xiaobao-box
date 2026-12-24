@@ -329,5 +329,147 @@ void main() {
       expect(controller.currentTitle, '第2集');
       expect(controller.currentUrlSanitized, contains('ep2.m3u8'));
     });
+
+    test('M4 P1：播放前 DNS 超时、报错或返回空列表时必须 Fail-Closed 拦截', () async {
+      final emptyDnsController = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => const <InternetAddress>[],
+      );
+      addTearDown(emptyDnsController.disposeOnce);
+      expect(
+        await emptyDnsController.openRemoteStream(
+          'https://empty.example.com/live.m3u8',
+          allowLan: true,
+        ),
+        isFalse,
+      );
+
+      final errorDnsController = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => throw const SocketException('NXDOMAIN'),
+      );
+      addTearDown(errorDnsController.disposeOnce);
+      expect(
+        await errorDnsController.openRemoteStream(
+          'https://nxdomain.example.com/live.m3u8',
+          allowLan: true,
+        ),
+        isFalse,
+      );
+      expect(errorDnsController.statusText, contains('无法解析播放域名'));
+
+      final timeoutDnsController = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) => Future<List<InternetAddress>>.error(
+          TimeoutException('slow dns'),
+        ),
+      );
+      addTearDown(timeoutDnsController.disposeOnce);
+      expect(
+        await timeoutDnsController.openRemoteStream(
+          'https://slowdns.example.com/live.m3u8',
+          allowLan: true,
+        ),
+        isFalse,
+      );
+      expect(timeoutDnsController.statusText, contains('超时'));
+    });
+
+    test('M4 P1：断流重连前复检 DNS，拦截 TTL=0 DNS Rebinding 切往 127.0.0.1', () async {
+      var lookupCount = 0;
+      final controller = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async {
+          lookupCount += 1;
+          if (lookupCount == 1) {
+            return [InternetAddress('93.184.216.34')];
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+      );
+      addTearDown(controller.disposeOnce);
+
+      final initialOk = await controller.openRemoteStream(
+        'https://rebinding.example.com/live.m3u8',
+        allowLan: true,
+      );
+      expect(initialOk, isTrue);
+
+      final reconnectOk = await controller.debugVerifyActiveReconnectSafety();
+      expect(reconnectOk, isFalse);
+      expect(controller.statusText, contains('重连已拦截'));
+      expect(controller.statusText, contains('回环地址'));
+    });
+
+    test('M4 P1：_handleCompleted 按代次去重，且在 stop() 或重连中绝不误触发连播', () async {
+      final controller = AppPlayerController(enableNativePlayer: false);
+      addTearDown(controller.disposeOnce);
+
+      var completedCalls = 0;
+      await controller.openRemoteStream(
+        'https://example.com/ep1.m3u8',
+        allowLan: false,
+        onCompleted: () => completedCalls += 1,
+      );
+
+      // 模拟重连期间收到异常 completed 事件 -> 必须忽略。
+      controller.debugRetrying = true;
+      controller.debugEmitCompleted();
+      await Future<void>.delayed(Duration.zero);
+      expect(completedCalls, 0);
+
+      // 恢复正常状态后连续两次 completed -> 同代次仅触发 1 次。
+      controller.debugRetrying = false;
+      controller.debugEmitCompleted();
+      controller.debugEmitCompleted();
+      await Future<void>.delayed(Duration.zero);
+      expect(completedCalls, 1);
+
+      // 重新打开新流后主动 stop()，随后收到残留 completed -> 绝不触发。
+      await controller.openRemoteStream(
+        'https://example.com/ep2.m3u8',
+        allowLan: false,
+        onCompleted: () => completedCalls += 1,
+      );
+      await controller.stop();
+      controller.debugEmitCompleted();
+      await Future<void>.delayed(Duration.zero);
+      expect(completedCalls, 1);
+    });
+
+    test('M4 P1：SecurityGuard.isUncOrDevicePath 精准拦截 Windows UNC 与设备路径', () {
+      expect(
+        SecurityGuard.isUncOrDevicePath(r'\\attacker\share\evil.m3u'),
+        isTrue,
+      );
+      expect(
+        SecurityGuard.isUncOrDevicePath('//attacker/share/evil.m3u8'),
+        isTrue,
+      );
+      expect(
+        SecurityGuard.isUncOrDevicePath(r'\/attacker\share\evil.m3u'),
+        isTrue,
+      );
+      expect(
+        SecurityGuard.isUncOrDevicePath(r'\\?\UNC\attacker\share\evil.m3u'),
+        isTrue,
+      );
+      expect(
+        SecurityGuard.isUncOrDevicePath(r'\\.\PhysicalDrive0'),
+        isTrue,
+      );
+      expect(
+        SecurityGuard.isUncOrDevicePath('file:///C:/videos/list.m3u'),
+        isTrue,
+      );
+      expect(
+        SecurityGuard.isUncOrDevicePath(r'D:\videos\playlist.m3u8'),
+        isFalse,
+      );
+      expect(
+        SecurityGuard.isUncOrDevicePath('/storage/emulated/0/Download/tv.m3u'),
+        isFalse,
+      );
+    });
   });
 }

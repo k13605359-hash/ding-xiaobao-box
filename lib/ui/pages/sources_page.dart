@@ -422,6 +422,13 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
         );
       case M3uInputMode.localFile:
         final path = _filePathController.text.trim();
+        if (SecurityGuard.isUncOrDevicePath(path)) {
+          setState(
+            () => _validationError =
+                '出于安全考虑，不支持网络共享（UNC）或设备路径，请选择本机磁盘上的 .m3u 或 .m3u8 文件。',
+          );
+          return null;
+        }
         final lower = path.toLowerCase();
         if (path.isEmpty ||
             (!lower.endsWith('.m3u') && !lower.endsWith('.m3u8'))) {

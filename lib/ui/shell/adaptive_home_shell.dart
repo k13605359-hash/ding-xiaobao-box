@@ -148,7 +148,25 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           appBar: isWide
               ? null
               : AppBar(
-                  title: const Text(AppMeta.appName),
+                  title: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(7),
+                        child: Image.asset(
+                          'assets/icon/app_icon.png',
+                          width: 28,
+                          height: 28,
+                          errorBuilder: (_, __, ___) => const Icon(
+                            Icons.play_circle_fill_rounded,
+                            size: 24,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      const Text(AppMeta.appName),
+                    ],
+                  ),
                   centerTitle: false,
                   actions: [
                     TextButton.icon(
@@ -169,16 +187,24 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                     padding: const EdgeInsets.only(top: 12, bottom: 20),
                     child: Column(
                       children: [
-                        Container(
-                          width: 40,
-                          height: 40,
-                          decoration: BoxDecoration(
-                            color: colorScheme.primaryContainer,
-                            borderRadius: BorderRadius.circular(11),
-                          ),
-                          child: Icon(
-                            Icons.play_circle_fill_rounded,
-                            color: colorScheme.onPrimaryContainer,
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(11),
+                          child: Image.asset(
+                            'assets/icon/app_icon.png',
+                            width: 40,
+                            height: 40,
+                            errorBuilder: (_, __, ___) => Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                color: colorScheme.primaryContainer,
+                                borderRadius: BorderRadius.circular(11),
+                              ),
+                              child: Icon(
+                                Icons.play_circle_fill_rounded,
+                                color: colorScheme.onPrimaryContainer,
+                              ),
+                            ),
                           ),
                         ),
                         const SizedBox(height: 6),

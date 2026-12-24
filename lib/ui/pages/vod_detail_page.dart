@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../../core/security/security_guard.dart';
 import '../../data/models/library_models.dart';
 import '../../data/models/video_source.dart';
 import '../../data/models/vod_models.dart';
@@ -45,6 +46,7 @@ class VodDetailPage extends StatefulWidget {
 
 class _VodDetailPageState extends State<VodDetailPage> {
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
+  final Object _callbackOwner = Object();
 
   VodDetail? _detail;
   bool _loading = true;
@@ -69,8 +71,12 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
   @override
   void dispose() {
-    // 返回列表时暂停当前播放（控制器内部会先刷一次进度），绝不销毁共享 Player 实例。
-    unawaited(widget.playerController.pause());
+    // 先同步刷入最后一次观看进度并立即解绑当前页回调（防止内存泄漏与后台误连播），再暂停共享 Player 实例。
+    final flushFuture =
+        widget.playerController.flushAndClearCallbacks(owner: _callbackOwner);
+    unawaited(
+      flushFuture.whenComplete(() => widget.playerController.pause()),
+    );
     super.dispose();
   }
 
@@ -201,7 +207,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
     );
   }
 
-  void _persistHistory({
+  Future<void> _persistHistory({
     required int lineIndex,
     required PlaySource line,
     required int epIndex,
@@ -210,12 +216,14 @@ class _VodDetailPageState extends State<VodDetailPage> {
     required Duration duration,
   }) {
     final detail = _detail;
+    final rawPic =
+        (detail?.pic.isNotEmpty ?? false) ? detail!.pic : widget.summary.pic;
     final entry = WatchHistoryEntry(
       sourceId: widget.source.id,
       sourceName: widget.source.name,
       vodId: detail?.id ?? widget.summary.id,
       vodName: detail?.name ?? widget.summary.name,
-      pic: (detail?.pic.isNotEmpty ?? false) ? detail!.pic : widget.summary.pic,
+      pic: SecurityGuard.sanitizeHttpImageUrl(rawPic),
       typeId: detail?.typeId ?? widget.summary.typeId,
       typeName: detail?.typeName ?? widget.summary.typeName,
       lineIndex: lineIndex,
@@ -227,7 +235,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       updatedAt: DateTime.now(),
     );
     _savedHistory = entry;
-    unawaited(widget.historyRepository.upsert(entry));
+    return widget.historyRepository.upsert(entry);
   }
 
   Future<void> _selectEpisode(
@@ -282,6 +290,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       allowLan: widget.settingsController.allowLanSources,
       startPosition: effectiveStart,
       rate: widget.settingsController.playbackSpeed,
+      callbackOwner: _callbackOwner,
       onProgress: (pos, dur) => _persistHistory(
         lineIndex: lineIndex,
         line: activeLine,
@@ -294,7 +303,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
     );
 
     if (ok && mounted) {
-      _persistHistory(
+      await _persistHistory(
         lineIndex: lineIndex,
         line: activeLine,
         epIndex: epIndex,
@@ -311,12 +320,14 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
   Future<void> _toggleFavorite() async {
     final detail = _detail;
+    final rawPic =
+        (detail?.pic.isNotEmpty ?? false) ? detail!.pic : widget.summary.pic;
     final entry = FavoriteEntry(
       sourceId: widget.source.id,
       sourceName: widget.source.name,
       vodId: detail?.id ?? widget.summary.id,
       vodName: detail?.name ?? widget.summary.name,
-      pic: (detail?.pic.isNotEmpty ?? false) ? detail!.pic : widget.summary.pic,
+      pic: SecurityGuard.sanitizeHttpImageUrl(rawPic),
       typeId: detail?.typeId ?? widget.summary.typeId,
       typeName: detail?.typeName ?? widget.summary.typeName,
       remarks: detail?.remarks ?? widget.summary.remarks,

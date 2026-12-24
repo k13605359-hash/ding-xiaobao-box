@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:ding_xiaobao_box/data/models/library_models.dart';
 import 'package:ding_xiaobao_box/data/models/video_source.dart';
 import 'package:ding_xiaobao_box/data/models/vod_models.dart';
+import 'package:ding_xiaobao_box/data/parsers/standard_vod_parser.dart';
 import 'package:ding_xiaobao_box/data/repositories/library_repository.dart';
 import 'package:ding_xiaobao_box/data/repositories/source_repository.dart';
 import 'package:ding_xiaobao_box/services/app_player_controller.dart';
@@ -11,8 +12,11 @@ import 'package:ding_xiaobao_box/services/backup_service.dart';
 import 'package:ding_xiaobao_box/services/settings_service.dart';
 import 'package:ding_xiaobao_box/services/vod_service.dart';
 import 'package:ding_xiaobao_box/ui/pages/vod_detail_page.dart';
+import 'package:ding_xiaobao_box/ui/widgets/player_viewport.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -361,6 +365,198 @@ void main() {
       await tester.tap(find.text('继续播放'));
       await tester.pumpAndSettle();
       expect(player.position, const Duration(minutes: 3, seconds: 30));
+
+      // M4 P2：销毁详情页时同步刷入最新进度并解绑回调，后续 completed 事件不会触发已销毁页面连播。
+      player.debugEmitProgress(
+        const Duration(minutes: 4, seconds: 15),
+        const Duration(minutes: 20),
+      );
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pumpAndSettle();
+      expect(history.findFor('src_demo', 'v1')?.positionMs, 255000);
+
+      final titleBefore = player.currentTitle;
+      player.debugEmitCompleted();
+      await tester.pump();
+      expect(player.currentTitle, titleBefore);
+    });
+  });
+
+  group('M4 专项回归 · UNC/localFile 阻断、封面协议清洗与快捷键修饰键过滤', () {
+    test('备份导出剔除 localFile 源与路径，导入严禁接受 localFile / Windows UNC 源', () async {
+      final srcA = SourceRepository();
+      final favA = FavoritesRepository();
+      final histA = WatchHistoryRepository();
+      final setA = AppSettingsController();
+      await Future.wait([srcA.load(), favA.load(), histA.load(), setA.load()]);
+
+      await srcA.addSource(
+        VideoSource(
+          id: 'online_m3u',
+          name: '在线列表',
+          type: VideoSourceType.m3uPlaylist,
+          m3uInputMode: M3uInputMode.url,
+          url: 'https://example.com/list.m3u8',
+          localFilePath: r'C:\Users\secret_user\leak.m3u',
+          createdAt: DateTime.utc(2026, 12, 24),
+        ),
+      );
+      await srcA.addSource(
+        VideoSource(
+          id: 'local_only',
+          name: '本地文件源',
+          type: VideoSourceType.m3uPlaylist,
+          m3uInputMode: M3uInputMode.localFile,
+          localFilePath: r'D:\movies\local.m3u',
+          createdAt: DateTime.utc(2026, 12, 24),
+        ),
+      );
+
+      final backupA = BackupService(
+        sourceRepository: srcA,
+        favorites: favA,
+        history: histA,
+        settings: setA,
+      );
+      final exportedText = backupA.exportJson();
+      expect(exportedText, isNot(contains('secret_user')));
+      expect(exportedText, isNot(contains('local.m3u')));
+      expect(exportedText, isNot(contains('localFilePath')));
+
+      final payload = jsonDecode(exportedText) as Map<String, dynamic>;
+      (payload['sources'] as List).addAll([
+        {
+          'id': 'unc_attack',
+          'name': 'SMB哈希窃取源',
+          'type': 'm3uPlaylist',
+          'm3uInputMode': 'localFile',
+          'localFilePath': r'\\attacker.example.com\share\evil.m3u',
+          'createdAt': '2026-12-24T00:00:00.000Z',
+        },
+        {
+          'id': 'local_inject',
+          'name': '伪造本地源',
+          'type': 'm3uPlaylist',
+          'm3uInputMode': 'localFile',
+          'localFilePath': r'D:\videos\a.m3u8',
+          'createdAt': '2026-12-24T00:00:00.000Z',
+        },
+      ]);
+
+      SharedPreferences.setMockInitialValues({});
+      final srcB = SourceRepository();
+      final favB = FavoritesRepository();
+      final histB = WatchHistoryRepository();
+      final setB = AppSettingsController();
+      await Future.wait([srcB.load(), favB.load(), histB.load(), setB.load()]);
+
+      final backupB = BackupService(
+        sourceRepository: srcB,
+        favorites: favB,
+        history: histB,
+        settings: setB,
+      );
+      final report = await backupB.importJson(jsonEncode(payload));
+      expect(report.sourcesAdded, 1);
+      expect(report.sourcesSkipped, 2);
+      expect(srcB.sources.single.id, 'online_m3u');
+      expect(srcB.sources.single.localFilePath, isNull);
+    });
+
+    test('VodService 直接拦截 Windows UNC 本地 M3U 路径，绝不触发 SMB 读取', () async {
+      final service = VodService();
+      final uncSource = VideoSource(
+        id: 'unc_1',
+        name: 'UNC 路径测试',
+        type: VideoSourceType.m3uPlaylist,
+        m3uInputMode: M3uInputMode.localFile,
+        localFilePath: r'\\192.0.2.99\share\steal.m3u',
+        createdAt: DateTime.utc(2026, 12, 24),
+      );
+
+      await expectLater(
+        () => service.fetchPage(uncSource, allowLan: true),
+        throwsA(
+          predicate<VodParseException>((e) => e.message.contains('UNC')),
+        ),
+      );
+    });
+
+    test('WatchHistoryEntry 与 FavoriteEntry 反序列化与落盘均剥离非 http(s) 封面', () {
+      final hist = WatchHistoryEntry.tryFromJson({
+        'sourceId': 's1',
+        'vodId': 'v1',
+        'vodName': '测试',
+        'pic': r'\\attacker\share\cover.png',
+        'lineIndex': 0,
+        'episodeIndex': 0,
+      });
+      final fav = FavoriteEntry.tryFromJson({
+        'sourceId': 's1',
+        'vodId': 'v1',
+        'vodName': '测试',
+        'pic': 'file:///etc/passwd',
+      });
+      final validFav = FavoriteEntry.tryFromJson({
+        'sourceId': 's1',
+        'vodId': 'v2',
+        'vodName': '合法封面',
+        'pic': 'https://example.com/poster.jpg',
+      });
+
+      expect(hist?.pic, isEmpty);
+      expect(fav?.pic, isEmpty);
+      expect(validFav?.pic, 'https://example.com/poster.jpg');
+    });
+
+    testWidgets('PlayerKeyboardScope 过滤 Ctrl / Alt / Meta 组合键，防 Ctrl+P / Alt+N 误触',
+        (tester) async {
+      final player = AppPlayerController(enableNativePlayer: false);
+      final settings = AppSettingsController();
+      await settings.load();
+      addTearDown(() async {
+        await player.disposeOnce();
+        settings.dispose();
+      });
+
+      var prevCalls = 0;
+      var nextCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PlayerKeyboardScope(
+            videoKey: GlobalKey<VideoState>(),
+            playerController: player,
+            settingsController: settings,
+            onPreviousEpisode: () => prevCalls += 1,
+            onNextEpisode: () => nextCalls += 1,
+            child: const Scaffold(body: SizedBox.expand()),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Ctrl + P 不应触发上一集。
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyP);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyP);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expect(prevCalls, 0);
+
+      // Alt + N 不应触发下一集。
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyN);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyN);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      expect(nextCalls, 0);
+
+      // 无修饰键单按 P / N 正常触发。
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyP);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyP);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyN);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyN);
+      expect(prevCalls, 1);
+      expect(nextCalls, 1);
     });
   });
 }

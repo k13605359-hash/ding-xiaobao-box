@@ -186,5 +186,41 @@ https://example.com/live/1.m3u8
       final withoutBase = M3uParser.parse(playlist);
       expect(withoutBase.channels.single.logoUrl, isEmpty);
     });
+
+    test('④ M4 P2：M3uParser 与 StandardVodParser 仅保留 http/https 封面与台标', () {
+      const evilLogoM3u = '''
+#EXTM3U
+#EXTINF:-1 tvg-logo="file:///C:/Windows/win.ini" group-title="测试",频道A
+https://example.com/live/a.m3u8
+#EXTINF:-1 tvg-logo="javascript:alert(1)" group-title="测试",频道B
+https://example.com/live/b.m3u8
+#EXTINF:-1 tvg-logo="logos/c.png" group-title="测试",频道C
+https://example.com/live/c.m3u8
+''';
+      final parsedFromFileBase = M3uParser.parse(
+        evilLogoM3u,
+        sourceUrl: 'file:///C:/iptv/list.m3u',
+      );
+      expect(parsedFromFileBase.channels[0].logoUrl, isEmpty);
+      expect(parsedFromFileBase.channels[1].logoUrl, isEmpty);
+      expect(parsedFromFileBase.channels[2].logoUrl, isEmpty);
+
+      const evilPicJson = '''
+{
+  "code": 1,
+  "page": 1,
+  "pagecount": 1,
+  "limit": 20,
+  "total": 2,
+  "list": [
+    {"vod_id": "1", "vod_name": "危险封面", "vod_pic": "file:///etc/passwd"},
+    {"vod_id": "2", "vod_name": "正常封面", "vod_pic": "https://example.com/ok.webp"}
+  ]
+}
+''';
+      final vodRes = StandardVodParser.parseResponse(evilPicJson);
+      expect(vodRes.items[0].pic, isEmpty);
+      expect(vodRes.items[1].pic, 'https://example.com/ok.webp');
+    });
   });
 }

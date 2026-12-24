@@ -35,6 +35,11 @@ class VideoSource {
   final String? localFilePath;
   final DateTime createdAt;
 
+  /// 是否为绑定本机磁盘路径的 M3U 本地文件源（不可跨设备备份导出/导入）。
+  bool get isLocalFileSource =>
+      type == VideoSourceType.m3uPlaylist &&
+      m3uInputMode == M3uInputMode.localFile;
+
   String get displayLocation {
     if (type == VideoSourceType.standardJson) {
       return LogSanitizer.sanitize(url);
@@ -81,6 +86,19 @@ class VideoSource {
       'url': url,
       if (inlineContent != null) 'inlineContent': inlineContent,
       if (localFilePath != null) 'localFilePath': localFilePath,
+      'createdAt': createdAt.toIso8601String(),
+    };
+  }
+
+  /// 导出备份专用序列化：强制剥离 `localFilePath`，防止泄漏本机用户名/目录结构。
+  Map<String, dynamic> toBackupJson() {
+    return {
+      'id': id,
+      'name': name,
+      'type': type.name,
+      'm3uInputMode': m3uInputMode.name,
+      'url': url,
+      if (inlineContent != null) 'inlineContent': inlineContent,
       'createdAt': createdAt.toIso8601String(),
     };
   }

@@ -85,11 +85,17 @@ class SafeHttpClient {
     return '${(bytes / 1024).ceil()} KB';
   }
 
-  /// 校验一组已解析 IP：任意一个落入回环/链路本地/保留（或未授权的局域网）即拦截。
+  /// 校验一组已解析 IP：空列表或任意一个落入回环/链路本地/保留（或未授权的局域网）即拦截（Fail-Closed）。
   static SecurityCheckResult checkResolvedAddresses(
     List<InternetAddress> addresses, {
     required bool allowLan,
   }) {
+    if (addresses.isEmpty) {
+      return SecurityCheckResult.block(
+        SecurityBlockReason.invalidUrl,
+        '域名未返回任何有效 IP 地址，已中止连接。',
+      );
+    }
     for (final addr in addresses) {
       final ipCheck = SecurityGuard.checkIpAddress(addr, allowLan: allowLan);
       if (!ipCheck.allowed) {

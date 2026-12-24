@@ -77,7 +77,10 @@ class BackupService {
         'schemaVersion': schemaVersion,
         'appVersion': AppMeta.appVersion,
         'exportedAt': (now ?? DateTime.now()).toIso8601String(),
-        'sources': sourceRepository.sources.map((s) => s.toJson()).toList(),
+        'sources': sourceRepository.sources
+            .where((s) => !s.isLocalFileSource)
+            .map((s) => s.toBackupJson())
+            .toList(),
         'favorites': favorites.toJsonList(),
         'history': history.toJsonList(),
         'settings': settings.toBackupJson(),
@@ -246,12 +249,24 @@ class BackupService {
             return null;
           }
         case M3uInputMode.localFile:
-          final path = (source.localFilePath ?? '').trim().toLowerCase();
-          if (!path.endsWith('.m3u') && !path.endsWith('.m3u8')) return null;
+          // 安全红线：备份导入严禁接受 localFile 源，阻断恶意备份注入 Windows UNC 路径触发 SMB 外连泄漏哈希。
+          return null;
         case M3uInputMode.url:
-          break;
+          if (url.isEmpty) return null;
       }
     }
-    return source;
+    return VideoSource(
+      id: source.id.trim(),
+      name: name,
+      type: source.type,
+      m3uInputMode: source.type == VideoSourceType.standardJson
+          ? M3uInputMode.url
+          : source.m3uInputMode,
+      url: url,
+      inlineContent: source.m3uInputMode == M3uInputMode.inlineText
+          ? source.inlineContent
+          : null,
+      createdAt: source.createdAt,
+    );
   }
 }

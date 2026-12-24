@@ -97,7 +97,9 @@ abstract final class StandardVodParser {
 
         final typeId = m['type_id']?.toString().trim() ?? '';
         final typeName = m['type_name']?.toString().trim() ?? '';
-        final pic = m['vod_pic']?.toString().trim() ?? '';
+        final pic = SecurityGuard.sanitizeHttpImageUrl(
+          m['vod_pic']?.toString(),
+        );
         final remarks = m['vod_remarks']?.toString().trim() ?? '';
         final time = m['vod_time']?.toString().trim() ?? '';
         final playFrom = m['vod_play_from']?.toString() ?? '';

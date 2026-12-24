@@ -187,22 +187,23 @@ abstract final class M3uParser {
     );
   }
 
-  /// 按来源 URL 补全相对 tvg-logo（无可用基准时丢弃，避免无效请求）。
+  /// 按来源 URL 补全相对 tvg-logo，且仅保留合法的 http/https 台标地址（无可用 http(s) 基准或非 http(s) 协议一律置空）。
   static String _resolveLogoUrl(String rawLogo, String? sourceUrl) {
     final logo = rawLogo.trim();
-    if (logo.isEmpty) {
+    if (logo.isEmpty || RegExp(r'[\r\n\0]').hasMatch(logo)) {
       return '';
     }
     final logoUri = Uri.tryParse(logo);
     if (logoUri != null && logoUri.hasScheme) {
-      return logo;
+      return SecurityGuard.sanitizeHttpImageUrl(logo);
     }
-    final base = Uri.tryParse((sourceUrl ?? '').trim());
-    if (base == null || !base.hasScheme) {
+    final cleanBase = SecurityGuard.sanitizeHttpImageUrl(sourceUrl);
+    if (cleanBase.isEmpty) {
       return '';
     }
     try {
-      return base.resolve(logo).toString();
+      final resolved = Uri.parse(cleanBase).resolve(logo).toString();
+      return SecurityGuard.sanitizeHttpImageUrl(resolved);
     } catch (_) {
       return '';
     }

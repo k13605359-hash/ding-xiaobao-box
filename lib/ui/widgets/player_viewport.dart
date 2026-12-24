@@ -443,8 +443,15 @@ class PlayerKeyboardScope extends StatelessWidget {
       return KeyEventResult.ignored;
     }
 
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isControlPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed) {
+      return KeyEventResult.ignored;
+    }
+
     final key = event.logicalKey;
-    final shift = HardwareKeyboard.instance.isShiftPressed;
+    final shift = keyboard.isShiftPressed;
 
     if (key == LogicalKeyboardKey.space && event is KeyDownEvent) {
       unawaited(playerController.playOrPause());

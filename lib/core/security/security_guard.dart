@@ -357,6 +357,49 @@ abstract final class SecurityGuard {
     return SecurityCheckResult.allowIp();
   }
 
+  /// 判断本地文件路径是否为 Windows UNC 网络共享、Win32 设备命名空间或伪装 URI。
+  ///
+  /// Windows Win32 路径规范化会将任意两个前导斜杠（`\\`、`//`、`\/`、`/\`）识别为 UNC/设备路径
+  /// （如 `\\attacker\share\a.m3u`、`\\?\UNC\...`、`\\.\...`），直接读取可触发 SMB 外连泄漏 Net-NTLMv2 哈希。
+  static bool isUncOrDevicePath(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) {
+      return false;
+    }
+    if (_controlCharsRegex.hasMatch(trimmed)) {
+      return true;
+    }
+    if (RegExp(r'^[\\/]{2}').hasMatch(trimmed)) {
+      return true;
+    }
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('file:')) {
+      return true;
+    }
+    // 拦截形如 scheme:// 的远程协议伪装为本地路径（单字母盘符如 C:\ 不受影响）。
+    if (RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]+:').hasMatch(trimmed)) {
+      return true;
+    }
+    return false;
+  }
+
+  /// 清洗封面/台标地址：仅保留格式合法且含主机名的 `http://` 或 `https://` URL，其余一律置空。
+  static String sanitizeHttpImageUrl(String? rawUrl) {
+    final trimmed = (rawUrl ?? '').trim();
+    if (trimmed.isEmpty || _controlCharsRegex.hasMatch(trimmed)) {
+      return '';
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return '';
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      return '';
+    }
+    return trimmed;
+  }
+
   /// 校验是否为可直接交给播放内核的媒体直链（剔除网页 `.html` 等非直链）。
   static bool isDirectPlayableStreamUrl(String rawUrl) {
     final extracted = StreamUrlExtractor.extract(rawUrl);
