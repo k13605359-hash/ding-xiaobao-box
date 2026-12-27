@@ -75,7 +75,26 @@ class _SourcesPageState extends State<SourcesPage> {
     if (result == null) return;
     if (existing != null) {
       widget.vodService.clearCache(existing.id);
-      await widget.sourceRepository.updateSource(result);
+      final urlChanged = VideoSource.normalizedUrlKey(existing.url) !=
+          VideoSource.normalizedUrlKey(result.url);
+      if (urlChanged) {
+        // 真实更换接口站点时分配新源身份，避免旧站点的收藏与历史进度串片到新站点。
+        var newId = 'src_${DateTime.now().microsecondsSinceEpoch}';
+        if (newId == existing.id ||
+            widget.sourceRepository.findById(newId) != null) {
+          newId = '${newId}_1';
+        }
+        final isolated = result.copyWith(
+          id: newId,
+          createdAt: DateTime.now(),
+        );
+        await widget.sourceRepository.replaceSource(existing.id, isolated);
+        if (widget.settingsController.activeSourceId == existing.id) {
+          await widget.settingsController.setActiveSourceId(isolated.id);
+        }
+      } else {
+        await widget.sourceRepository.updateSource(result);
+      }
     } else {
       await widget.sourceRepository.addSource(result);
       if (widget.settingsController.activeSourceId == null ||
@@ -464,6 +483,13 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       setState(() => _validationError = '请填写视频源名称。');
       return null;
     }
+    if (name.characters.length > VideoSource.maxNameLength) {
+      setState(
+        () => _validationError =
+            '视频源名称最多 ${VideoSource.maxNameLength} 个字符。',
+      );
+      return null;
+    }
     final url = _urlController.text.trim();
     final check = SecurityGuard.checkUrl(url, allowLan: widget.allowLan);
     if (!check.allowed) {
@@ -523,6 +549,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
             children: [
               TextField(
                 controller: _nameController,
+                maxLength: VideoSource.maxNameLength,
                 decoration: const InputDecoration(
                   labelText: '源名称',
                   hintText: '例如：公开测试目录',

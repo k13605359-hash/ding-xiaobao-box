@@ -55,6 +55,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
   String? _errorMessage;
 
   int _detailLoadSeq = 0;
+  int _selectSeq = 0;
   int _selectedLineIndex = 0;
   int? _playingLineIndex;
   int? _playingEpisodeIndex;
@@ -99,7 +100,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
     return firstPlayable >= 0 ? firstPlayable : 0;
   }
 
-  /// 优先用稳定 `episodeId`（防剧集重排错位），其次回退到有效 `episodeIndex`。
+  /// 新版历史携带稳定 `episodeId` 时严格按唯一标识匹配（防剧集删改重排后串进度）；
+  /// 仅对早期未记录 `episodeId` 的旧版历史保留下标兼容。
   int? _resolveHistoryEpisodeIndex(PlaySource line, WatchHistoryEntry history) {
     if (history.episodeId.isNotEmpty) {
       final matches = <int>[];
@@ -111,6 +113,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       if (matches.length == 1 && line.episodes[matches.first].isDirectStream) {
         return matches.first;
       }
+      return null;
     }
     if (history.episodeIndex >= 0 &&
         history.episodeIndex < line.episodes.length &&
@@ -298,6 +301,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
     if (detail == null || detail.playSources.isEmpty) return;
     final safeLine = lineIndex.clamp(0, detail.playSources.length - 1);
     final activeLine = detail.playSources[safeLine];
+    final selectSeq = ++_selectSeq;
 
     var effectiveStart = startPosition;
     if (!forceFromStart &&
@@ -306,11 +310,15 @@ class _VodDetailPageState extends State<VodDetailPage> {
         widget.settingsController.resumePlayback) {
       final saved = _savedHistory;
       if (saved != null && saved.canResume) {
-        final sameById =
-            saved.episodeId.isNotEmpty && saved.episodeId == episode.resumeId;
-        final sameByIndex = saved.episodeIndex == epIndex &&
-            (saved.lineName == activeLine.name || saved.lineIndex == safeLine);
-        if (sameById || sameByIndex) {
+        final bool matchedSaved;
+        if (saved.episodeId.isNotEmpty) {
+          matchedSaved = saved.episodeId == episode.resumeId;
+        } else {
+          matchedSaved = saved.episodeIndex == epIndex &&
+              (saved.lineName == activeLine.name ||
+                  saved.lineIndex == safeLine);
+        }
+        if (matchedSaved) {
           effectiveStart = saved.position;
         }
       }
@@ -320,14 +328,6 @@ class _VodDetailPageState extends State<VodDetailPage> {
         ((effectiveStart != null && effectiveStart > Duration.zero)
             ? '已从 ${formatPlaybackDuration(effectiveStart)} 续播：${episode.title}'
             : null);
-
-    setState(() {
-      _selectedLineIndex = safeLine;
-      _playingLineIndex = safeLine;
-      _playingEpisodeIndex = epIndex;
-      _hasPlayedInSession = true;
-      _episodeHint = resumeHint;
-    });
 
     final ok = await widget.playerController.openRemoteStream(
       episode.url,
@@ -348,21 +348,41 @@ class _VodDetailPageState extends State<VodDetailPage> {
       onCompleted: () => _handleEpisodeCompleted(safeLine, epIndex),
     );
 
-    if (ok && mounted) {
-      final prevDuration = _savedHistory != null &&
-              _savedHistory!.episodeIndex == epIndex &&
-              _savedHistory!.lineIndex == safeLine
-          ? _savedHistory!.duration
-          : Duration.zero;
-      await _persistHistory(
-        lineIndex: safeLine,
-        line: activeLine,
-        epIndex: epIndex,
-        episode: episode,
-        position: effectiveStart ?? Duration.zero,
-        duration: prevDuration,
-      );
+    if (!mounted || selectSeq != _selectSeq) {
+      return;
     }
+
+    if (!ok) {
+      setState(() {
+        _episodeHint = widget.playerController.statusText;
+      });
+      return;
+    }
+
+    setState(() {
+      _selectedLineIndex = safeLine;
+      _playingLineIndex = safeLine;
+      _playingEpisodeIndex = epIndex;
+      _hasPlayedInSession = true;
+      _episodeHint = resumeHint;
+    });
+
+    final prevDuration = _savedHistory != null &&
+            ((_savedHistory!.episodeId.isNotEmpty &&
+                    _savedHistory!.episodeId == episode.resumeId) ||
+                (_savedHistory!.episodeId.isEmpty &&
+                    _savedHistory!.episodeIndex == epIndex &&
+                    _savedHistory!.lineIndex == safeLine))
+        ? _savedHistory!.duration
+        : Duration.zero;
+    await _persistHistory(
+      lineIndex: safeLine,
+      line: activeLine,
+      epIndex: epIndex,
+      episode: episode,
+      position: effectiveStart ?? Duration.zero,
+      duration: prevDuration,
+    );
   }
 
   Future<void> _toggleFavorite() async {
@@ -752,31 +772,61 @@ class _VodDetailPageState extends State<VodDetailPage> {
               ),
             ],
             const Divider(height: 22),
-            // 吸收 HGhubX 4 列紧凑选集网格，支持一键倒序。
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: narrowColumns,
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
-                childAspectRatio: 2.35,
+            // 吸收 HGhubX 4 列紧凑选集网格，支持一键倒序；
+            // 长剧超过 24 集时改为固定视口懒加载滚动，避免外层滚动中全量 shrinkWrap 布局开销。
+            if (episodeCount > 24)
+              SizedBox(
+                height: 360,
+                child: GridView.builder(
+                  primary: false,
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: narrowColumns,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 8,
+                    childAspectRatio: 2.35,
+                  ),
+                  itemCount: episodeCount,
+                  itemBuilder: (context, displayIdx) {
+                    final realIdx = _reverseOrder
+                        ? (episodeCount - 1 - displayIdx)
+                        : displayIdx;
+                    final ep = activeLine.episodes[realIdx];
+                    final isSelected = _playingLineIndex == safeIndex &&
+                        _playingEpisodeIndex == realIdx;
+                    return _EpisodeGridTile(
+                      episode: ep,
+                      selected: isSelected,
+                      onTap: () => _selectEpisode(safeIndex, realIdx, ep),
+                    );
+                  },
+                ),
+              )
+            else
+              GridView.builder(
+                primary: false,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: narrowColumns,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 2.35,
+                ),
+                itemCount: episodeCount,
+                itemBuilder: (context, displayIdx) {
+                  final realIdx = _reverseOrder
+                      ? (episodeCount - 1 - displayIdx)
+                      : displayIdx;
+                  final ep = activeLine.episodes[realIdx];
+                  final isSelected = _playingLineIndex == safeIndex &&
+                      _playingEpisodeIndex == realIdx;
+                  return _EpisodeGridTile(
+                    episode: ep,
+                    selected: isSelected,
+                    onTap: () => _selectEpisode(safeIndex, realIdx, ep),
+                  );
+                },
               ),
-              itemCount: episodeCount,
-              itemBuilder: (context, displayIdx) {
-                final realIdx = _reverseOrder
-                    ? (episodeCount - 1 - displayIdx)
-                    : displayIdx;
-                final ep = activeLine.episodes[realIdx];
-                final isSelected = _playingLineIndex == safeIndex &&
-                    _playingEpisodeIndex == realIdx;
-                return _EpisodeGridTile(
-                  episode: ep,
-                  selected: isSelected,
-                  onTap: () => _selectEpisode(safeIndex, realIdx, ep),
-                );
-              },
-            ),
           ],
         ),
       ),

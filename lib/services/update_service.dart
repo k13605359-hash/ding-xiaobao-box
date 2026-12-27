@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -68,12 +69,10 @@ class UpdateService extends ChangeNotifier {
     this.currentVersion = AppMeta.appVersion,
     this.apiUrl = AppMeta.latestReleaseApiUrl,
     DateTime Function()? clock,
-    bool? isWindowsOverride,
-    bool? isAndroidOverride,
+    String? preferredAssetSuffixOverride,
   })  : _httpClient = httpClient ?? SafeHttpClient(),
         _clock = clock ?? DateTime.now,
-        _isWindowsOverride = isWindowsOverride,
-        _isAndroidOverride = isAndroidOverride;
+        _preferredAssetSuffixOverride = preferredAssetSuffixOverride;
 
   static const Duration autoCheckCooldown = Duration(hours: 12);
   static const Duration requestTimeout = Duration(seconds: 8);
@@ -87,8 +86,7 @@ class UpdateService extends ChangeNotifier {
   final String currentVersion;
   final String apiUrl;
   final DateTime Function() _clock;
-  final bool? _isWindowsOverride;
-  final bool? _isAndroidOverride;
+  final String? _preferredAssetSuffixOverride;
 
   bool _checking = false;
   UpdateReleaseInfo? _availableUpdate;
@@ -98,10 +96,28 @@ class UpdateService extends ChangeNotifier {
   UpdateReleaseInfo? get availableUpdate => _availableUpdate;
   String? get lastStatusMessage => _lastStatusMessage;
 
-  bool get _isWindows =>
-      _isWindowsOverride ?? (!kIsWeb && Platform.isWindows);
-  bool get _isAndroid =>
-      _isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+  /// 根据当前真实硬件 ABI 匹配对应安装包后缀（无法识别时返回 null，仅提示前往发布页）。
+  static String? preferredAssetSuffixForAbi(Abi abi) {
+    if (abi == Abi.windowsX64) return 'windows-x64-setup.exe';
+    if (abi == Abi.androidArm64) return 'android-arm64-v8a.apk';
+    if (abi == Abi.androidArm) return 'android-armeabi-v7a.apk';
+    if (abi == Abi.androidX64) return 'android-x86_64.apk';
+    return null;
+  }
+
+  String? get _preferredAssetSuffix {
+    if (_preferredAssetSuffixOverride != null) {
+      return _preferredAssetSuffixOverride.isEmpty
+          ? null
+          : _preferredAssetSuffixOverride;
+    }
+    if (kIsWeb) return null;
+    try {
+      return preferredAssetSuffixForAbi(Abi.current());
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// 标准化语义版本号（去除前导 `v`/`V` 与 `+build` 后缀）。
   static String normalizeVersion(String raw) {
@@ -237,6 +253,7 @@ class UpdateService extends ChangeNotifier {
         currentVersion: currentVersion,
         release: _availableUpdate,
         message: '正在检查更新，请稍候…',
+        shouldPrompt: false,
       );
     }
 
@@ -382,8 +399,9 @@ class UpdateService extends ChangeNotifier {
 
     String? assetName;
     String? assetUrl;
+    final preferredSuffix = _preferredAssetSuffix;
     final rawAssets = map['assets'];
-    if (rawAssets is List) {
+    if (preferredSuffix != null && rawAssets is List) {
       for (final entry in rawAssets) {
         if (entry is! Map) continue;
         final name = entry['name']?.toString().trim() ?? '';
@@ -392,12 +410,7 @@ class UpdateService extends ChangeNotifier {
             sanitizeAssetDownloadUrl(entry['browser_download_url']?.toString());
         if (name.isEmpty || url == null) continue;
 
-        if (_isWindows && lower.endsWith('windows-x64-setup.exe')) {
-          assetName = name;
-          assetUrl = url;
-          break;
-        }
-        if (_isAndroid && lower.endsWith('android-arm64-v8a.apk')) {
+        if (lower.endsWith(preferredSuffix)) {
           assetName = name;
           assetUrl = url;
           break;

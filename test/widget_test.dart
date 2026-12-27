@@ -1,9 +1,17 @@
+import 'dart:convert';
+
 import 'package:ding_xiaobao_box/app.dart';
+import 'package:ding_xiaobao_box/core/constants/app_meta.dart';
+import 'package:ding_xiaobao_box/data/models/library_models.dart';
 import 'package:ding_xiaobao_box/data/models/video_source.dart';
 import 'package:ding_xiaobao_box/data/models/vod_models.dart';
+import 'package:ding_xiaobao_box/data/repositories/library_repository.dart';
+import 'package:ding_xiaobao_box/data/repositories/source_repository.dart';
+import 'package:ding_xiaobao_box/services/app_player_controller.dart';
 import 'package:ding_xiaobao_box/services/settings_service.dart';
 import 'package:ding_xiaobao_box/services/update_service.dart';
 import 'package:ding_xiaobao_box/services/vod_service.dart';
+import 'package:ding_xiaobao_box/ui/pages/library_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -202,6 +210,154 @@ void main() {
     await tester.tap(find.text('稍后提醒'));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('update_badge_dot')), findsOneWidget);
+  });
+
+  testWidgets('P1-1：640×320 横屏小窗免责声明页可正常滚动并点击同意进入主界面', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(640, 320));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      const DingXiaoBaoApp(
+        initialDisclaimerAccepted: false,
+        enableNativePlayer: false,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    final agreeButton = find.text('我已阅读并同意');
+    await tester.ensureVisible(agreeButton);
+    await tester.pumpAndSettle();
+    await tester.tap(agreeButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('还没有配置视频源'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P2-1/P2-2/P2-6/P2-7：720px 桌面顶栏与 640×320 切源面板零溢出，且首页继续观看过滤失效源',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({
+      AppMeta.customAppNamePrefsKey: '这是一个超长的自定义播放器名称测试长度共二十四字',
+      AppMeta.activeSourcePrefsKey: 'obsolete_m3u_id',
+      AppMeta.sourcesPrefsKey: jsonEncode(
+        List.generate(
+          6,
+          (i) => {
+            'id': 's_$i',
+            'name': '超长视频源站点名称展示测试编号_$i',
+            'type': 'standardJson',
+            'url': 'https://s$i.example.com/api.php/provide/vod',
+            'createdAt': '2026-12-27T00:00:00.000Z',
+          },
+        ),
+      ),
+      AppMeta.watchHistoryPrefsKey: jsonEncode([
+        for (var i = 0; i < 8; i++)
+          {
+            'sourceId': 'obsolete_m3u_id',
+            'sourceName': '已淘汰M3U',
+            'vodId': 'dead_$i',
+            'vodName': '失效旧片_$i',
+            'lineIndex': 0,
+            'episodeIndex': 0,
+            'episodeTitle': '第1集',
+          },
+        {
+          'sourceId': 's_0',
+          'sourceName': '有效站',
+          'vodId': 'alive_1',
+          'vodName': '有效续播影片',
+          'lineIndex': 0,
+          'episodeIndex': 0,
+          'episodeTitle': '第1集',
+        },
+      ]),
+    });
+
+    await tester.binding.setSurfaceSize(const Size(720, 600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final fakeVod = _StubVodService();
+    final fakeUpdate = _StubUpdateService();
+    addTearDown(fakeUpdate.dispose);
+
+    await tester.pumpWidget(
+      DingXiaoBaoApp(
+        initialDisclaimerAccepted: true,
+        enableNativePlayer: false,
+        vodService: fakeVod,
+        updateService: fakeUpdate,
+        enableAutoUpdateCheck: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('稍后提醒'));
+    await tester.pumpAndSettle();
+
+    // 720px 宽带 24 字软件名 + 长源名 + 更新红点零溢出，且首页继续观看跳过 8 条失效 M3U 露出有效续播卡片。
+    expect(find.byKey(const ValueKey('update_badge_dot')), findsOneWidget);
+    expect(find.text('有效续播影片'), findsOneWidget);
+    expect(find.text('失效旧片_0'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    // 640×320 横屏打开移动切源面板零溢出。
+    await tester.binding.setSurfaceSize(const Size(640, 320));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('mobile_source_switcher')));
+    await tester.pumpAndSettle();
+    expect(find.text('快速切换视频源'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P2-3：390px 手机端收藏页与历史页顶部提示栏自动换行零溢出', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final srcRepo = SourceRepository();
+    final settings = AppSettingsController();
+    final histRepo = WatchHistoryRepository();
+    final favRepo = FavoritesRepository();
+    final player = AppPlayerController(enableNativePlayer: false);
+    addTearDown(() async {
+      await player.disposeOnce();
+      srcRepo.dispose();
+      settings.dispose();
+      histRepo.dispose();
+      favRepo.dispose();
+    });
+    await Future.wait([
+      srcRepo.load(),
+      settings.load(),
+      histRepo.load(),
+      favRepo.load(),
+    ]);
+    await favRepo.upsert(
+      FavoriteEntry(
+        sourceId: 's1',
+        sourceName: '测试源',
+        vodId: 'v1',
+        vodName: '窄屏收藏片',
+        addedAt: DateTime.utc(2026, 12, 27),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LibraryPage(
+          sourceRepository: srcRepo,
+          settingsController: settings,
+          vodService: _StubVodService(),
+          playerController: player,
+          historyRepository: histRepo,
+          favoritesRepository: favRepo,
+          initialTab: LibraryTab.favorites,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('窄屏收藏片'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }
 

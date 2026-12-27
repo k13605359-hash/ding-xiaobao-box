@@ -1,7 +1,9 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show ThemeMode;
+import 'package:flutter/widgets.dart' show StringCharacters;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -121,9 +123,12 @@ class AppSettingsController extends ChangeNotifier {
         .replaceAll(RegExp(r'[\r\n\0]'), ' ')
         .trim();
     if (clean.isEmpty) return '';
-    return clean.length > maxCustomNameLength
-        ? clean.substring(0, maxCustomNameLength)
-        : clean;
+    // 按可见字形簇截取，避免 23 汉字 + 1 表情时截断 UTF-16 代理项。
+    final chars = clean.characters;
+    if (chars.length <= maxCustomNameLength) {
+      return clean;
+    }
+    return chars.take(maxCustomNameLength).toString();
   }
 
   /// 将任意倍速吸附到受支持的最近档位（0.5x–2.0x）。
@@ -229,6 +234,19 @@ class AppSettingsController extends ChangeNotifier {
     }
     if (!CoverImageLoader.hasValidImageMagicBytes(bytes)) {
       return '文件不是有效的图片格式（仅支持 PNG / JPG / WEBP / GIF / BMP / ICO）。';
+    }
+
+    // 使用 Flutter 内置解码器验证首帧，避免仅有合法文件头的损坏图片覆盖现有好图标。
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      try {
+        final frame = await codec.getNextFrame();
+        frame.image.dispose();
+      } finally {
+        codec.dispose();
+      }
+    } catch (_) {
+      return '所选图片已损坏或无法解码，已保留当前图标。';
     }
 
     final ext = _detectImageExtension(bytes, fileName: fileName);

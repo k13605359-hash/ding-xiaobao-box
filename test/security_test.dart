@@ -435,6 +435,20 @@ void main() {
       expect(controller.statusText, isNot(contains('播放异常')));
       controller.debugEmitPlaying(false);
       expect(controller.statusText, contains('播放异常'));
+
+      // P1-5：起播阶段收到 403 且 open() 结束瞬间 playing 仍为 true -> 移交给播中错误，playing 翻 false 时准确上报。
+      await controller.openRemoteStream(
+        'https://example.com/ep3.m3u8',
+        allowLan: false,
+      );
+      controller.debugOpening = true;
+      controller.debugEmitPlaying(true);
+      controller.debugEmitError('HTTP error 403 Forbidden');
+      controller.debugFinishOpening(playing: true);
+      expect(controller.statusText, isNot(contains('播放异常')));
+      controller.debugEmitPlaying(false);
+      expect(controller.statusText, contains('播放异常'));
+      expect(controller.statusText, contains('403'));
     });
 
     test('P1-2：stop() 在异步刷盘期间被新流抢占时不覆盖新流状态', () async {

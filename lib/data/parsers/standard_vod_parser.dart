@@ -203,6 +203,7 @@ abstract final class StandardVodParser {
         final dollarIdx = entry.indexOf(r'$');
 
         String title;
+        String identityTitle = '';
         String urlPart;
         if (dollarIdx != -1) {
           final beforeDollar = entry.substring(0, dollarIdx).trim();
@@ -214,6 +215,7 @@ abstract final class StandardVodParser {
             urlPart = beforeDollar;
             title = rawEntries.length == 1 ? '正片' : '第$epNum集';
           } else {
+            identityTitle = beforeDollar;
             title = beforeDollar.isNotEmpty ? beforeDollar : '第$epNum集';
             urlPart = afterDollar;
             // 若 URL 尾部混入多余 `$xxx` 标识，只取前半部分地址。
@@ -249,7 +251,8 @@ abstract final class StandardVodParser {
             title: title,
             url: cleanUrl,
             isDirectStream: isDirect,
-            resumeId: mediaIdentity('ep', [lineName, title], uri: uri),
+            // 仅将源显式给出的集名纳入稳定标识，避免自动生成的「第N集」在删集重排后失配。
+            resumeId: mediaIdentity('ep', [lineName, identityTitle], uri: uri),
             httpHeaders: extracted.headers,
             blockReason: isDirect ? null : '非标准直链，暂不支持播放',
           ),

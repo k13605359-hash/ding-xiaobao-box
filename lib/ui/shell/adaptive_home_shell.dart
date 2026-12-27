@@ -109,7 +109,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       settings: widget.settingsController,
     );
     if (!mounted) return;
-    if (res.status == UpdateCheckStatus.updateAvailable &&
+    if (res.shouldPrompt &&
+        res.status == UpdateCheckStatus.updateAvailable &&
         res.release != null) {
       await UpdateDialog.show(
         context,
@@ -119,9 +120,11 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       );
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(res.message)),
-    );
+    if (res.message.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.message)),
+      );
+    }
   }
 
   late final List<Widget> _pages = [
@@ -245,22 +248,33 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               final active = _activeSource;
               final theme = Theme.of(context);
               final colorScheme = theme.colorScheme;
+              final mq = MediaQuery.of(context);
+              final maxListHeight =
+                  (mq.size.height * 0.4).clamp(96.0, 280.0).toDouble();
 
-              return Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+              return SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  4,
+                  16,
+                  16 + mq.viewInsets.bottom,
+                ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Row(
                       children: [
-                        Text(
-                          '快速切换视频源',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
+                        Expanded(
+                          child: Text(
+                            '快速切换视频源',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
                         ),
-                        const Spacer(),
                         if (active != null)
                           TextButton.icon(
                             onPressed: () {
@@ -285,7 +299,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                       )
                     else
                       ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 280),
+                        constraints: BoxConstraints(maxHeight: maxListHeight),
                         child: ListView.builder(
                           shrinkWrap: true,
                           itemCount: sources.length,
@@ -365,6 +379,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               widget.historyRepository,
               widget.favoritesRepository,
               widget.sourceRepository,
+              widget.updateService,
             ]),
             builder: (context, _) {
               final theme = Theme.of(context);
@@ -453,6 +468,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                       },
                     ),
                     ListTile(
+                      enabled: !widget.updateService.checking,
                       leading: Icon(
                         Icons.system_update_alt_rounded,
                         color: widget.updateService.availableUpdate != null
@@ -460,9 +476,11 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             : null,
                       ),
                       title: Text(
-                        widget.updateService.availableUpdate != null
-                            ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
-                            : '检查更新',
+                        widget.updateService.checking
+                            ? '正在检查更新…'
+                            : (widget.updateService.availableUpdate != null
+                                ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
+                                : '检查更新'),
                         style: widget.updateService.availableUpdate != null
                             ? TextStyle(
                                 color: colorScheme.primary,
@@ -471,10 +489,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             : null,
                       ),
                       trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () {
-                        Navigator.of(sheetContext).pop();
-                        unawaited(_manualCheckUpdates());
-                      },
+                      onTap: widget.updateService.checking
+                          ? null
+                          : () {
+                              Navigator.of(sheetContext).pop();
+                              unawaited(_manualCheckUpdates());
+                            },
                     ),
                     ListTile(
                       leading: const Icon(Icons.tune_rounded),
@@ -498,8 +518,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   Widget _buildDesktopSourceSwitcher(
     BuildContext context,
     VideoSource? active,
-    List<VideoSource> sources,
-  ) {
+    List<VideoSource> sources, {
+    double maxWidth = 190,
+  }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final hasSource = active != null;
@@ -597,7 +618,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               }
             },
             child: Container(
-              constraints: const BoxConstraints(maxWidth: 190),
+              constraints: BoxConstraints(maxWidth: maxWidth),
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               decoration: BoxDecoration(
                 color: colorScheme.surfaceContainerHigh,
@@ -726,11 +747,15 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                 ? colorScheme.primary
                 : null,
           ),
-          onPressed: () => unawaited(_manualCheckUpdates()),
+          onPressed: widget.updateService.checking
+              ? null
+              : () => unawaited(_manualCheckUpdates()),
           child: Text(
-            widget.updateService.availableUpdate != null
-                ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
-                : '检查更新',
+            widget.updateService.checking
+                ? '正在检查更新…'
+                : (widget.updateService.availableUpdate != null
+                    ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
+                    : '检查更新'),
             style: widget.updateService.availableUpdate != null
                 ? TextStyle(
                     color: colorScheme.primary,
@@ -814,18 +839,20 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   Widget _buildDesktopTopBar(
     BuildContext context,
     VideoSource? active,
-    List<VideoSource> sources,
-  ) {
+    List<VideoSource> sources, {
+    required double availableWidth,
+  }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final barColor = isDark
         ? const Color(0xF200050D)
         : const Color(0xF5FFFFFF);
+    final isCompactDesktop = availableWidth < 840;
 
     return Container(
       height: 64,
-      padding: const EdgeInsets.symmetric(horizontal: 24),
+      padding: EdgeInsets.symmetric(horizontal: isCompactDesktop ? 16 : 24),
       decoration: BoxDecoration(
         color: barColor,
         border: Border(
@@ -834,48 +861,61 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       ),
       child: Row(
         children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(10),
-            onTap: () => _selectTab(_homeIndex),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  AppBrandLogo(
-                    settingsController: widget.settingsController,
-                    size: 32,
-                  ),
-                  const SizedBox(width: 10),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 180),
-                    child: Text(
-                      widget.settingsController.displayAppName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.2,
+          Expanded(
+            child: Row(
+              children: [
+                Flexible(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _selectTab(_homeIndex),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          AppBrandLogo(
+                            settingsController: widget.settingsController,
+                            size: 32,
+                          ),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 180),
+                              child: Text(
+                                widget.settingsController.displayAppName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.2,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
-                ],
-              ),
+                ),
+                SizedBox(width: isCompactDesktop ? 12 : 24),
+                _TopNavTab(
+                  label: '首页',
+                  selected: _selectedIndex == _homeIndex,
+                  onTap: () => _selectTab(_homeIndex),
+                ),
+                const SizedBox(width: 6),
+                _TopNavTab(
+                  label: '视频源',
+                  selected: _selectedIndex == _sourcesIndex,
+                  onTap: () => _selectTab(_sourcesIndex),
+                ),
+              ],
             ),
           ),
-          const SizedBox(width: 24),
-          _TopNavTab(
-            label: '首页',
-            selected: _selectedIndex == _homeIndex,
-            onTap: () => _selectTab(_homeIndex),
-          ),
-          const SizedBox(width: 6),
-          _TopNavTab(
-            label: '视频源',
-            selected: _selectedIndex == _sourcesIndex,
-            onTap: () => _selectTab(_sourcesIndex),
-          ),
-          const Spacer(),
+          const SizedBox(width: 8),
           Tooltip(
             message: '搜索影片',
             child: IconButton(
@@ -893,7 +933,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
             ),
           ),
           const SizedBox(width: 8),
-          _buildDesktopSourceSwitcher(context, active, sources),
+          _buildDesktopSourceSwitcher(
+            context,
+            active,
+            sources,
+            maxWidth: isCompactDesktop ? 148 : 190,
+          ),
           const SizedBox(width: 10),
           _buildDesktopProfileMenu(context),
         ],
@@ -1023,7 +1068,13 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               body: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (isWide) _buildDesktopTopBar(context, active, sources),
+                  if (isWide)
+                    _buildDesktopTopBar(
+                      context,
+                      active,
+                      sources,
+                      availableWidth: constraints.maxWidth,
+                    ),
                   Expanded(
                     child: IndexedStack(
                       key: _indexedStackKey,

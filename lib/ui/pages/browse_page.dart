@@ -430,9 +430,16 @@ class _BrowsePageState extends State<BrowsePage> {
     bool allowLan,
   ) {
     return ListenableBuilder(
-      listenable: widget.historyRepository,
+      listenable: Listenable.merge([
+        widget.historyRepository,
+        widget.sourceRepository,
+      ]),
       builder: (context, _) {
-        final recent = widget.historyRepository.items.take(8).toList();
+        final recent = widget.historyRepository.items
+            .where((entry) =>
+                widget.sourceRepository.findById(entry.sourceId) != null)
+            .take(8)
+            .toList();
         if (recent.isEmpty) {
           return const SizedBox.shrink();
         }
@@ -486,71 +493,82 @@ class _BrowsePageState extends State<BrowsePage> {
     final allowLan = widget.settingsController.allowLanSources;
 
     if (active == null) {
-      return Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 540),
-          child: Padding(
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final minHeight =
+              (constraints.maxHeight - 48).clamp(0.0, double.infinity);
+          return SingleChildScrollView(
+            primary: false,
             padding: const EdgeInsets.all(24),
-            child: Card(
-              child: Padding(
-                padding: const EdgeInsets.all(30),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 60,
-                      height: 60,
-                      decoration: BoxDecoration(
-                        color: colorScheme.primary.withValues(alpha: 0.14),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.video_library_outlined,
-                        size: 32,
-                        color: colorScheme.primary,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: minHeight),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 540),
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(30),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 60,
+                            height: 60,
+                            decoration: BoxDecoration(
+                              color:
+                                  colorScheme.primary.withValues(alpha: 0.14),
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              Icons.video_library_outlined,
+                              size: 32,
+                              color: colorScheme.primary,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            '还没有配置视频源',
+                            style: theme.textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '${widget.settingsController.displayAppName} 不内置任何视频源或媒体内容。'
+                            '你可以直接添加单个标准 JSON 接口，或一键批量导入 MoonTV / TVBox 标准订阅清单。',
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                              height: 1.6,
+                            ),
+                          ),
+                          const SizedBox(height: 22),
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 12,
+                            runSpacing: 10,
+                            children: [
+                              FilledButton.icon(
+                                onPressed: widget.onOpenBatchImport,
+                                icon: const Icon(Icons.playlist_add_rounded),
+                                label: const Text('批量导入订阅清单'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: widget.onOpenSources,
+                                icon: const Icon(Icons.add_link_rounded),
+                                label: const Text('添加单个 JSON 源'),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 16),
-                    Text(
-                      '还没有配置视频源',
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      '${widget.settingsController.displayAppName} 不内置任何视频源或媒体内容。'
-                      '你可以直接添加单个标准 JSON 接口，或一键批量导入 MoonTV / TVBox 标准订阅清单。',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                        height: 1.6,
-                      ),
-                    ),
-                    const SizedBox(height: 22),
-                    Wrap(
-                      alignment: WrapAlignment.center,
-                      spacing: 12,
-                      runSpacing: 10,
-                      children: [
-                        FilledButton.icon(
-                          onPressed: widget.onOpenBatchImport,
-                          icon: const Icon(Icons.playlist_add_rounded),
-                          label: const Text('批量导入订阅清单'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: widget.onOpenSources,
-                          icon: const Icon(Icons.add_link_rounded),
-                          label: const Text('添加单个 JSON 源'),
-                        ),
-                      ],
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       );
     }
 

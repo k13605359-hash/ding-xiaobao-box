@@ -219,13 +219,15 @@ class _LibraryPageState extends State<LibraryPage> {
       children: [
         Row(
           children: [
-            Text(
-              '点击任意条目可自动定位上次剧集与播放进度',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
+            Expanded(
+              child: Text(
+                '点击任意条目可自动定位上次剧集与播放进度',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
-            const Spacer(),
+            const SizedBox(width: 8),
             TextButton.icon(
               onPressed: () => _confirmClear(
                 title: '清空观看历史',
@@ -304,13 +306,15 @@ class _LibraryPageState extends State<LibraryPage> {
       children: [
         Row(
           children: [
-            Text(
-              '收藏仅保存在本机，可在「我 → 播放设置与备份」中一键导出',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
+            Expanded(
+              child: Text(
+                '收藏仅保存在本机，可在「我 → 播放设置与备份」中一键导出',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
-            const Spacer(),
+            const SizedBox(width: 8),
             TextButton.icon(
               onPressed: () => _confirmClear(
                 title: '清空收藏夹',

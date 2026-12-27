@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:ding_xiaobao_box/core/constants/app_meta.dart';
@@ -148,8 +149,7 @@ void main() {
         httpClient: client,
         currentVersion: '1.1.0',
         clock: () => now,
-        isWindowsOverride: true,
-        isAndroidOverride: false,
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
       );
       addTearDown(service.dispose);
 
@@ -243,7 +243,178 @@ void main() {
       await service.checkForUpdates(manual: false, settings: settings);
       expect(hits, 2);
     });
+
+    test('P1-7：按运行架构 Abi 匹配对应平台与 Android APK，不识别架构时不误推 arm64', () async {
+      expect(
+        UpdateService.preferredAssetSuffixForAbi(Abi.windowsX64),
+        'windows-x64-setup.exe',
+      );
+      expect(
+        UpdateService.preferredAssetSuffixForAbi(Abi.androidArm64),
+        'android-arm64-v8a.apk',
+      );
+      expect(
+        UpdateService.preferredAssetSuffixForAbi(Abi.androidArm),
+        'android-armeabi-v7a.apk',
+      );
+      expect(
+        UpdateService.preferredAssetSuffixForAbi(Abi.androidX64),
+        'android-x86_64.apk',
+      );
+      expect(
+        UpdateService.preferredAssetSuffixForAbi(Abi.linuxArm64),
+        isNull,
+      );
+
+      final payload = jsonEncode({
+        'tag_name': 'v1.2.0',
+        'name': 'v1.2.0',
+        'draft': false,
+        'prerelease': false,
+        'html_url':
+            'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.0',
+        'body': '双端更新',
+        'assets': [
+          {
+            'name': 'DingXiaoBaoBox-v1.2.0-android-arm64-v8a.apk',
+            'browser_download_url':
+                'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.0/DingXiaoBaoBox-v1.2.0-android-arm64-v8a.apk',
+          },
+          {
+            'name': 'DingXiaoBaoBox-v1.2.0-android-armeabi-v7a.apk',
+            'browser_download_url':
+                'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.0/DingXiaoBaoBox-v1.2.0-android-armeabi-v7a.apk',
+          },
+          {
+            'name': 'DingXiaoBaoBox-v1.2.0-android-x86_64.apk',
+            'browser_download_url':
+                'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.0/DingXiaoBaoBox-v1.2.0-android-x86_64.apk',
+          },
+        ],
+      });
+
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _StubHttpClient(
+          () => _StubHttpResponse(
+            statusCode: 200,
+            bodyBytes: utf8.encode(payload),
+          ),
+        ),
+      );
+
+      final arm32Service = UpdateService(
+        httpClient: client,
+        currentVersion: '1.1.0',
+        preferredAssetSuffixOverride: 'android-armeabi-v7a.apk',
+      );
+      addTearDown(arm32Service.dispose);
+      final arm32Res = await arm32Service.checkForUpdates(manual: true);
+      expect(
+        arm32Res.release?.recommendedAssetName,
+        'DingXiaoBaoBox-v1.2.0-android-armeabi-v7a.apk',
+      );
+
+      final x64Service = UpdateService(
+        httpClient: client,
+        currentVersion: '1.1.0',
+        preferredAssetSuffixOverride: 'android-x86_64.apk',
+      );
+      addTearDown(x64Service.dispose);
+      final x64Res = await x64Service.checkForUpdates(manual: true);
+      expect(
+        x64Res.release?.recommendedAssetName,
+        'DingXiaoBaoBox-v1.2.0-android-x86_64.apk',
+      );
+
+      // 不支持架构传入空字符串覆盖时，不推荐错误 APK，仅提供官方发布页。
+      final unknownService = UpdateService(
+        httpClient: client,
+        currentVersion: '1.1.0',
+        preferredAssetSuffixOverride: '',
+      );
+      addTearDown(unknownService.dispose);
+      final unknownRes = await unknownService.checkForUpdates(manual: true);
+      expect(unknownRes.release?.recommendedAssetName, isNull);
+      expect(unknownRes.release?.recommendedAssetUrl, isNull);
+    });
+
+    test('P2-4：弱网重复点击检查更新时，第二次并发调用不重复触发弹窗', () async {
+      final responseGate = Completer<_StubHttpResponse>();
+      final payload = jsonEncode({
+        'tag_name': 'v1.2.0',
+        'name': 'v1.2.0',
+        'draft': false,
+        'prerelease': false,
+        'html_url':
+            'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.0',
+        'body': '更新说明',
+        'assets': const [],
+      });
+
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _AsyncStubHttpClient(() => responseGate.future),
+      );
+      final service = UpdateService(
+        httpClient: client,
+        currentVersion: '1.1.0',
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+      );
+      addTearDown(service.dispose);
+
+      final firstFuture = service.checkForUpdates(manual: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(service.checking, isTrue);
+
+      final secondRes = await service.checkForUpdates(manual: true);
+      expect(secondRes.shouldPrompt, isFalse);
+
+      responseGate.complete(
+        _StubHttpResponse(statusCode: 200, bodyBytes: utf8.encode(payload)),
+      );
+      final firstRes = await firstFuture;
+      expect(firstRes.shouldPrompt, isTrue);
+    });
   });
+}
+
+class _AsyncStubHttpClient implements HttpClient {
+  _AsyncStubHttpClient(this._handler);
+  final Future<_StubHttpResponse> Function() _handler;
+
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async =>
+      _AsyncStubHttpRequest(url, _handler);
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _AsyncStubHttpRequest implements HttpClientRequest {
+  _AsyncStubHttpRequest(this.uri, this._handler);
+
+  @override
+  final Uri uri;
+  final Future<_StubHttpResponse> Function() _handler;
+
+  @override
+  bool followRedirects = true;
+
+  @override
+  final HttpHeaders headers = _StubHttpHeaders();
+
+  @override
+  Future<HttpClientResponse> close() => _handler();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _StubHttpClient implements HttpClient {

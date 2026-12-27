@@ -62,7 +62,8 @@ class _SettingsPageState extends State<SettingsPage> {
       settings: widget.settingsController,
     );
     if (!mounted) return;
-    if (res.status == UpdateCheckStatus.updateAvailable &&
+    if (res.shouldPrompt &&
+        res.status == UpdateCheckStatus.updateAvailable &&
         res.release != null) {
       await UpdateDialog.show(
         context,

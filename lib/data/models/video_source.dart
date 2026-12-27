@@ -7,6 +7,8 @@ enum VideoSourceType {
 
 /// 用户本地配置的单个标准 JSON 视频源。
 class VideoSource {
+  static const int maxNameLength = 60;
+
   const VideoSource({
     required this.id,
     required this.name,

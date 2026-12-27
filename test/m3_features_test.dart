@@ -11,6 +11,7 @@ import 'package:ding_xiaobao_box/services/app_player_controller.dart';
 import 'package:ding_xiaobao_box/services/backup_service.dart';
 import 'package:ding_xiaobao_box/services/settings_service.dart';
 import 'package:ding_xiaobao_box/services/vod_service.dart';
+import 'package:ding_xiaobao_box/ui/pages/sources_page.dart';
 import 'package:ding_xiaobao_box/ui/pages/vod_detail_page.dart';
 import 'package:ding_xiaobao_box/ui/widgets/player_viewport.dart';
 import 'package:flutter/material.dart';
@@ -20,7 +21,13 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  // 合法 1×1 像素 PNG（可通过 Flutter 图片解码器完整解码首帧）。
+  final valid1x1Png = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  );
+
   setUp(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
     SharedPreferences.setMockInitialValues({});
   });
 
@@ -123,15 +130,25 @@ void main() {
       expect(badIconErr, isNotNull);
       expect(settings.customAppIconBytes, isNull);
 
-      // 写入合法 PNG 魔数图标。
-      final validPng = Uint8List.fromList([
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-      ]);
-      final okErr = await settings.setCustomAppIconFromBytes(validPng);
+      // 写入合法可解码的 1×1 PNG 图标。
+      final okErr = await settings.setCustomAppIconFromBytes(valid1x1Png);
       expect(okErr, isNull);
       expect(settings.customAppIconBytes, isNotNull);
       expect(settings.hasCustomBranding, isTrue);
+
+      // P2-9：仅伪造 PNG 文件头的损坏图片必须拦截，且保留此前正常图标不覆盖。
+      final corruptPng = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+      ]);
+      final corruptErr = await settings.setCustomAppIconFromBytes(corruptPng);
+      expect(corruptErr, isNotNull);
+      expect(settings.customAppIconBytes, orderedEquals(valid1x1Png));
+
+      // P2-10：23 个汉字加 1 个 Emoji（共 24 个可见字符）不得截断代理项半个表情。
+      await settings.setCustomAppName('${'影' * 23}🎬多余字');
+      expect(settings.displayAppName, '${'影' * 23}🎬');
+      await settings.setCustomAppName('我的私人影院');
 
       // 重新加载验证持久化。
       final reloaded = AppSettingsController(iconStorageDirOverride: tempDir);
@@ -330,6 +347,185 @@ void main() {
       final report = await service.importFromFile(path);
       expect(report.settingsApplied, isTrue);
     });
+
+    test('P1-4/P1-6/P2-6/P2-7/P2-8：超 200 源完整回读、同址去重重映射、同 ID 异址隔离、旧 M3U 历史过滤与失效激活源修正',
+        () async {
+      // 1) 超过 200 个有效源 + 超长名称完整导出并回读到空白设备。
+      final srcMany = SourceRepository();
+      final favMany = FavoritesRepository();
+      final histMany = WatchHistoryRepository();
+      final setMany = AppSettingsController();
+      await Future.wait([
+        srcMany.load(),
+        favMany.load(),
+        histMany.load(),
+        setMany.load(),
+      ]);
+      final bulkSources = List.generate(
+        205,
+        (i) => VideoSource(
+          id: 'bulk_$i',
+          name: i == 0 ? '超长名称${'片' * 120}' : '站点 $i',
+          url: 'https://s$i.example.com/api.php/provide/vod',
+          createdAt: DateTime.utc(2026, 12, 27),
+        ),
+      );
+      await srcMany.addSources(bulkSources);
+      final manyBackup = BackupService(
+        sourceRepository: srcMany,
+        favorites: favMany,
+        history: histMany,
+        settings: setMany,
+      ).exportJson();
+
+      SharedPreferences.setMockInitialValues({});
+      final srcClean = SourceRepository();
+      final favClean = FavoritesRepository();
+      final histClean = WatchHistoryRepository();
+      final setClean = AppSettingsController();
+      await Future.wait([
+        srcClean.load(),
+        favClean.load(),
+        histClean.load(),
+        setClean.load(),
+      ]);
+      final manyReport = await BackupService(
+        sourceRepository: srcClean,
+        favorites: favClean,
+        history: histClean,
+        settings: setClean,
+      ).importJson(manyBackup);
+      expect(manyReport.sourcesAdded, 205);
+      expect(srcClean.sources, hasLength(205));
+      expect(setClean.activeSourceId, 'bulk_0');
+
+      // 2) 跨设备同 URL 不同 ID 合并重映射；同 ID 不同 URL 隔离防串片；旧 M3U 历史收藏一并忽略。
+      SharedPreferences.setMockInitialValues({
+        AppMeta.activeSourcePrefsKey: 'dead_old_m3u',
+      });
+      final localSrc = SourceRepository();
+      final localFav = FavoritesRepository();
+      final localHist = WatchHistoryRepository();
+      final localSet = AppSettingsController();
+      await Future.wait([
+        localSrc.load(),
+        localFav.load(),
+        localHist.load(),
+        localSet.load(),
+      ]);
+      await localSrc.addSources([
+        VideoSource(
+          id: 'local_same_url',
+          name: '本机站A',
+          url: 'https://same.example.com/api.php/provide/vod',
+          createdAt: DateTime.utc(2026, 12, 27),
+        ),
+        VideoSource(
+          id: 'conflict_id',
+          name: '本机甲站',
+          url: 'https://site-a.example.com/api.php/provide/vod',
+          createdAt: DateTime.utc(2026, 12, 27),
+        ),
+      ]);
+
+      final incomingJson = jsonEncode({
+        'format': BackupService.formatId,
+        'schemaVersion': 1,
+        'sources': [
+          {
+            'id': 'remote_same_url',
+            'name': '他机站A',
+            'type': 'standardJson',
+            'url': 'https://SAME.example.com/api.php/provide/vod/',
+            'createdAt': '2026-12-27T00:00:00.000Z',
+          },
+          {
+            'id': 'conflict_id',
+            'name': '他机乙站',
+            'type': 'standardJson',
+            'url': 'https://site-b.example.com/api.php/provide/vod',
+            'createdAt': '2026-12-27T00:00:00.000Z',
+          },
+          {
+            'id': 'obsolete_m3u',
+            'name': '已淘汰M3U',
+            'type': 'm3uPlaylist',
+            'url': 'https://old.example.com/list.m3u8',
+            'createdAt': '2026-12-27T00:00:00.000Z',
+          },
+        ],
+        'favorites': [
+          {
+            'sourceId': 'remote_same_url',
+            'sourceName': '他机站A',
+            'vodId': 'v1',
+            'vodName': '应重映射收藏',
+          },
+          {
+            'sourceId': 'conflict_id',
+            'sourceName': '他机乙站',
+            'vodId': 'v2',
+            'vodName': '同ID异址应隔离',
+          },
+          {
+            'sourceId': 'obsolete_m3u',
+            'sourceName': '已淘汰M3U',
+            'vodId': 'v3',
+            'vodName': '旧M3U应过滤',
+          },
+        ],
+        'history': [
+          {
+            'sourceId': 'remote_same_url',
+            'sourceName': '他机站A',
+            'vodId': 'v1',
+            'vodName': '应重映射历史',
+            'lineIndex': 0,
+            'episodeIndex': 0,
+            'episodeTitle': '第1集',
+          },
+          {
+            'sourceId': 'conflict_id',
+            'sourceName': '他机乙站',
+            'vodId': 'v2',
+            'vodName': '同ID异址历史应隔离',
+            'lineIndex': 0,
+            'episodeIndex': 0,
+            'episodeTitle': '第1集',
+          },
+          {
+            'sourceId': 'obsolete_m3u',
+            'sourceName': '已淘汰M3U',
+            'vodId': 'v3',
+            'vodName': '旧M3U历史应过滤',
+            'lineIndex': 0,
+            'episodeIndex': 0,
+            'episodeTitle': '第1集',
+          },
+        ],
+      });
+
+      final report = await BackupService(
+        sourceRepository: localSrc,
+        favorites: localFav,
+        history: localHist,
+        settings: localSet,
+      ).importJson(incomingJson);
+
+      expect(report.sourcesAdded, 0);
+      expect(localSrc.sources, hasLength(2));
+      expect(
+        localSrc.findById('conflict_id')?.url,
+        'https://site-a.example.com/api.php/provide/vod',
+      );
+      expect(localFav.isFavorite('local_same_url', 'v1'), isTrue);
+      expect(localFav.isFavorite('conflict_id', 'v2'), isFalse);
+      expect(localFav.isFavorite('obsolete_m3u', 'v3'), isFalse);
+      expect(localHist.findFor('local_same_url', 'v1'), isNotNull);
+      expect(localHist.findFor('conflict_id', 'v2'), isNull);
+      expect(localHist.findFor('obsolete_m3u', 'v3'), isNull);
+      expect(localSet.activeSourceId, 'local_same_url');
+    });
   });
 
   group('VodDetailPage · 自动播放、4 列紧凑选集倒序、resumeId 精准续播与 leavePage 停播', () {
@@ -457,6 +653,315 @@ void main() {
       await tester.pumpAndSettle();
       expect(history.findFor('src_demo', 'v1')?.positionMs, 255000);
       expect(player.hasActiveMedia, isFalse);
+    });
+
+    testWidgets('P1-2：切集失败后保留原播放选中态，原剧集播完仍可正确自动连播', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final source = VideoSource(
+        id: 'src_p12',
+        name: '测试源',
+        url: 'https://example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 27),
+      );
+      const summary = VodSummary(id: 'v_p12', name: '切集容错剧', typeId: '1');
+      const detail = VodDetail(
+        id: 'v_p12',
+        name: '切集容错剧',
+        typeId: '1',
+        playSources: [
+          PlaySource(
+            name: '线路A',
+            episodes: [
+              PlayEpisode(
+                title: '第01集',
+                url: 'https://ok.example.com/ep1.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep_p12_1',
+              ),
+              PlayEpisode(
+                title: '第02集',
+                url: 'https://bad.example.com/ep2.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep_p12_2',
+              ),
+              PlayEpisode(
+                title: '第03集',
+                url: 'https://ok.example.com/ep3.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep_p12_3',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final vodService = _FakeVodService(detail);
+      var blockBadHost = true;
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (host) async {
+          if (host == 'bad.example.com' && blockBadHost) {
+            return [InternetAddress('127.0.0.1')];
+          }
+          return [InternetAddress('93.184.216.34')];
+        },
+      );
+      final settings = AppSettingsController();
+      final history = WatchHistoryRepository();
+      final favorites = FavoritesRepository();
+      addTearDown(() async {
+        await player.disposeOnce();
+        settings.dispose();
+        history.dispose();
+        favorites.dispose();
+      });
+      await Future.wait([settings.load(), history.load(), favorites.load()]);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: VodDetailPage(
+            source: source,
+            summary: summary,
+            vodService: vodService,
+            playerController: player,
+            settingsController: settings,
+            historyRepository: history,
+            favoritesRepository: favorites,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(player.currentTitle, contains('第01集'));
+
+      // 点击 DNS 被拦截的第02集：第01集继续生效，不被误改成第02集高亮。
+      await tester.tap(find.text('第02集'));
+      await tester.pumpAndSettle();
+      expect(player.currentTitle, contains('第01集'));
+
+      // 放行 bad 域名后触发第01集自然播完，应自动连播第02集（而非被忽略或跳到第03集）。
+      blockBadHost = false;
+      player.debugEmitProgress(
+        const Duration(minutes: 5),
+        const Duration(minutes: 5),
+      );
+      player.debugEmitCompleted();
+      await tester.pumpAndSettle();
+      expect(player.currentTitle, contains('第02集'));
+    });
+
+    testWidgets('P1-3：剧集被删后携带 episodeId 的旧历史不回退旧下标串进度', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final source = VideoSource(
+        id: 'src_p13',
+        name: '测试源',
+        url: 'https://example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 27),
+      );
+      const summary = VodSummary(id: 'v_p13', name: '重排防串剧', typeId: '1');
+      // 原第2集已被删除，原第3集顶到了下标 1。
+      const detail = VodDetail(
+        id: 'v_p13',
+        name: '重排防串剧',
+        typeId: '1',
+        playSources: [
+          PlaySource(
+            name: '线路A',
+            episodes: [
+              PlayEpisode(
+                title: '第01集',
+                url: 'https://example.com/ep1.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep_01',
+              ),
+              PlayEpisode(
+                title: '第03集',
+                url: 'https://example.com/ep3.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep_03',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final vodService = _FakeVodService(detail);
+      final player = AppPlayerController(enableNativePlayer: false);
+      final settings = AppSettingsController();
+      final history = WatchHistoryRepository();
+      final favorites = FavoritesRepository();
+      addTearDown(() async {
+        await player.disposeOnce();
+        settings.dispose();
+        history.dispose();
+        favorites.dispose();
+      });
+      await Future.wait([settings.load(), history.load(), favorites.load()]);
+      await history.upsert(
+        WatchHistoryEntry(
+          sourceId: 'src_p13',
+          sourceName: '测试源',
+          vodId: 'v_p13',
+          vodName: '重排防串剧',
+          lineIndex: 0,
+          lineName: '线路A',
+          episodeIndex: 1,
+          episodeTitle: '第02集',
+          episodeId: 'ep_02_deleted',
+          positionMs: 1200000,
+          durationMs: 2400000,
+          updatedAt: DateTime.utc(2026, 12, 27),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: VodDetailPage(
+            source: source,
+            summary: summary,
+            vodService: vodService,
+            playerController: player,
+            settingsController: settings,
+            historyRepository: history,
+            favoritesRepository: favorites,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 找不到 ep_02_deleted 时，不能套用 20 分钟进度到顶替下标 1 的第03集。
+      expect(player.currentTitle, contains('第01集'));
+      expect(player.position, Duration.zero);
+    });
+
+    testWidgets('P2-5：上百集长剧使用限高懒加载选集网格，切倒序正常且零异常', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final source = VideoSource(
+        id: 'src_long',
+        name: '长剧源',
+        url: 'https://example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 27),
+      );
+      const summary = VodSummary(id: 'v_long', name: '百集长剧', typeId: '1');
+      final detail = VodDetail(
+        id: 'v_long',
+        name: '百集长剧',
+        typeId: '1',
+        playSources: [
+          PlaySource(
+            name: '主线',
+            episodes: List.generate(
+              120,
+              (i) => PlayEpisode(
+                title: '第${i + 1}集',
+                url: 'https://example.com/ep${i + 1}.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep_long_${i + 1}',
+              ),
+            ),
+          ),
+        ],
+      );
+
+      final vodService = _FakeVodService(detail);
+      final player = AppPlayerController(enableNativePlayer: false);
+      final settings = AppSettingsController();
+      final history = WatchHistoryRepository();
+      final favorites = FavoritesRepository();
+      addTearDown(() async {
+        await player.disposeOnce();
+        settings.dispose();
+        history.dispose();
+        favorites.dispose();
+      });
+      await Future.wait([settings.load(), history.load(), favorites.load()]);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: VodDetailPage(
+            source: source,
+            summary: summary,
+            vodService: vodService,
+            playerController: player,
+            settingsController: settings,
+            historyRepository: history,
+            favoritesRepository: favorites,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final grid = tester.widget<GridView>(find.byType(GridView));
+      expect(grid.shrinkWrap, isFalse);
+      await tester.tap(find.byKey(const ValueKey('episode_reverse_toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('第120集'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('P1-4：SourcesPage 单纯改名保留源 ID，真实更换站点地址时分配新源 ID 隔离旧历史收藏',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final srcRepo = SourceRepository();
+      final settings = AppSettingsController();
+      addTearDown(() {
+        srcRepo.dispose();
+        settings.dispose();
+      });
+      await Future.wait([srcRepo.load(), settings.load()]);
+      await srcRepo.addSource(
+        VideoSource(
+          id: 'src_origin',
+          name: '甲站',
+          url: 'https://site-a.example.com/api.php/provide/vod',
+          createdAt: DateTime.utc(2026, 12, 27),
+        ),
+      );
+      await settings.setActiveSourceId('src_origin');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SourcesPage(
+              sourceRepository: srcRepo,
+              settingsController: settings,
+              vodService: VodService(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) 单纯改名：ID 保持 src_origin。
+      await tester.tap(find.text('编辑'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '源名称'),
+        '甲站重命名',
+      );
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(srcRepo.sources.single.id, 'src_origin');
+      expect(srcRepo.sources.single.name, '甲站重命名');
+
+      // 2) 真实更换站点地址：生成新源 ID 并同步更新 activeSourceId，避免串片。
+      await tester.tap(find.text('编辑'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '标准 JSON 接口地址'),
+        'https://site-b.example.com/api.php/provide/vod',
+      );
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(srcRepo.sources.single.id, isNot('src_origin'));
+      expect(settings.activeSourceId, srcRepo.sources.single.id);
     });
   });
 

@@ -74,6 +74,16 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       _historyRepository.load(),
       _favoritesRepository.load(),
     ]);
+    final activeId = _settingsController.activeSourceId;
+    if (_sourceRepository.sources.isEmpty) {
+      if (activeId != null) {
+        await _settingsController.setActiveSourceId(null);
+      }
+    } else if (_sourceRepository.findById(activeId) == null) {
+      await _settingsController.setActiveSourceId(
+        _sourceRepository.sources.first.id,
+      );
+    }
     await _playerController.setRate(_settingsController.playbackSpeed);
   }
 
@@ -162,93 +172,107 @@ class DisclaimerGatePage extends StatelessWidget {
 
     return Scaffold(
       body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 600),
-            child: Padding(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final minHeight =
+                (constraints.maxHeight - 48).clamp(0.0, double.infinity);
+            return SingleChildScrollView(
               padding: const EdgeInsets.all(24),
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(28),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          AppBrandLogo(
-                            settingsController: settingsController,
-                            size: 46,
-                          ),
-                          const SizedBox(width: 14),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: minHeight),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 600),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(28),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
                               children: [
-                                Text(
-                                  settingsController.displayAppName,
-                                  style:
-                                      theme.textTheme.headlineSmall?.copyWith(
-                                    fontWeight: FontWeight.w700,
-                                  ),
+                                AppBrandLogo(
+                                  settingsController: settingsController,
+                                  size: 46,
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  '${AppMeta.appEnglishName} · ${AppMeta.licenseName}',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: colorScheme.onSurfaceVariant,
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        settingsController.displayAppName,
+                                        style: theme.textTheme.headlineSmall
+                                            ?.copyWith(
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '${AppMeta.appEnglishName} · ${AppMeta.licenseName}',
+                                        style:
+                                            theme.textTheme.bodySmall?.copyWith(
+                                          color: colorScheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ],
                             ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 20),
-                      Text(
-                        '开源合规免责声明',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
+                            const SizedBox(height: 20),
+                            Text(
+                              '开源合规免责声明',
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(16),
+                              decoration: BoxDecoration(
+                                color: colorScheme.surfaceContainerHigh,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: colorScheme.outlineVariant,
+                                ),
+                              ),
+                              child: Text(
+                                AppMeta.complianceDisclaimerText,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  height: 1.65,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 24),
+                            Wrap(
+                              alignment: WrapAlignment.end,
+                              spacing: 12,
+                              runSpacing: 10,
+                              children: [
+                                OutlinedButton(
+                                  onPressed: _exitApplication,
+                                  child: const Text('不同意并退出'),
+                                ),
+                                FilledButton.icon(
+                                  onPressed: onAccept,
+                                  icon:
+                                      const Icon(Icons.check_rounded, size: 18),
+                                  label: const Text('我已阅读并同意'),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: colorScheme.surfaceContainerHigh,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: colorScheme.outlineVariant),
-                        ),
-                        child: Text(
-                          AppMeta.complianceDisclaimerText,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            height: 1.65,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 24),
-                      Wrap(
-                        alignment: WrapAlignment.end,
-                        spacing: 12,
-                        runSpacing: 10,
-                        children: [
-                          OutlinedButton(
-                            onPressed: _exitApplication,
-                            child: const Text('不同意并退出'),
-                          ),
-                          FilledButton.icon(
-                            onPressed: onAccept,
-                            icon: const Icon(Icons.check_rounded, size: 18),
-                            label: const Text('我已阅读并同意'),
-                          ),
-                        ],
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         ),
       ),
     );

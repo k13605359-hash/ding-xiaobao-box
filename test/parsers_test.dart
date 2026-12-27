@@ -174,6 +174,22 @@ void main() {
       expect(idA, idB);
       expect(idA, isNot(idDifferent));
     });
+
+    test('P1-3：未提供集名自动生成「第 N 集」时，删除前序剧集重排不改变原剧集 resumeId', () {
+      final before = StandardVodParser.parsePlaySources(
+        playFromRaw: '线路A',
+        playUrlRaw:
+            'https://cdn.example.com/a.m3u8#https://cdn.example.com/b.m3u8#https://cdn.example.com/c.m3u8',
+      ).single;
+      final after = StandardVodParser.parsePlaySources(
+        playFromRaw: '线路A',
+        playUrlRaw:
+            'https://cdn.example.com/a.m3u8#https://cdn.example.com/c.m3u8',
+      ).single;
+      expect(before.episodes[2].title, '第3集');
+      expect(after.episodes[1].title, '第2集');
+      expect(after.episodes[1].resumeId, before.episodes[2].resumeId);
+    });
   });
 
   group('SubscriptionParser · MoonTV / TVBox 批量 JSON / Base64 / Base58 订阅解析', () {

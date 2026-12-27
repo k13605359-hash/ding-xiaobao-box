@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import '../core/constants/app_meta.dart';
 import '../core/security/security_guard.dart';
+import '../data/models/library_models.dart';
 import '../data/models/video_source.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/repositories/source_repository.dart';
@@ -65,7 +67,7 @@ class BackupService {
   static const String formatId = 'dingxiaobao-box-backup';
   static const int schemaVersion = 1;
   static const int maxImportChars = 12 * 1024 * 1024;
-  static const int maxSourcesPerImport = 200;
+  static const int maxSourcesPerImport = 1000;
 
   final SourceRepository sourceRepository;
   final FavoritesRepository favorites;
@@ -210,33 +212,133 @@ class BackupService {
       throw const BackupFormatException('备份版本不受支持，请升级软件后再导入。');
     }
 
-    // 1) 标准 JSON 视频源：逐条安全校验后合并，平滑跳过旧版 M3U 或不安全条目。
-    final validSources = <VideoSource>[];
+    // 1) 标准 JSON 视频源：逐条安全校验、按 URL 去重并映射跨设备源 ID，隔离同 ID 异址冲突及已淘汰旧 M3U 源。
+    final toInsert = <VideoSource>[];
+    final sourceIdRemap = <String, String>{};
+    final excludedSourceIds = <String>{};
+    final batchUrlToId = <String, String>{};
     var skipped = 0;
+
     final rawSources = json['sources'];
     if (rawSources is List) {
-      for (final item in rawSources.take(maxSourcesPerImport)) {
+      for (final item in rawSources) {
         final source = _validateSource(item);
         if (source == null) {
+          if (item is Map && item['type'] == 'm3uPlaylist') {
+            final obsoleteId = item['id']?.toString().trim() ?? '';
+            if (obsoleteId.isNotEmpty) {
+              excludedSourceIds.add(obsoleteId);
+            }
+          }
           skipped += 1;
-        } else {
-          validSources.add(source);
+          continue;
         }
-      }
-      if (rawSources.length > maxSourcesPerImport) {
-        skipped += rawSources.length - maxSourcesPerImport;
+        final urlKey = VideoSource.normalizedUrlKey(source.url);
+
+        // 若本地已有相同规范化地址的源，则复用本地源并重映射该源的历史/收藏，避免跨设备重复导入。
+        final existingByUrl = sourceRepository.findByNormalizedUrl(source.url);
+        if (existingByUrl != null) {
+          if (existingByUrl.id != source.id) {
+            sourceIdRemap[source.id] = existingByUrl.id;
+          }
+          skipped += 1;
+          continue;
+        }
+
+        // 若同批内已有相同地址，同样合并映射。
+        final batchId = batchUrlToId[urlKey];
+        if (batchId != null) {
+          if (batchId != source.id) {
+            sourceIdRemap[source.id] = batchId;
+          }
+          skipped += 1;
+          continue;
+        }
+
+        // 同 ID 但指向完全不同的站点 URL：不覆盖本地源，且隔离其历史/收藏防串片。
+        final existingById = sourceRepository.findById(source.id);
+        if (existingById != null) {
+          excludedSourceIds.add(source.id);
+          skipped += 1;
+          continue;
+        }
+
+        if (toInsert.length >= maxSourcesPerImport) {
+          skipped += 1;
+          continue;
+        }
+
+        batchUrlToId[urlKey] = source.id;
+        toInsert.add(source);
       }
     }
-    final added = await sourceRepository.mergeSources(validSources);
-    skipped += validSources.length - added;
+    final added = await sourceRepository.mergeSources(toInsert);
+    skipped += toInsert.length - added;
 
-    // 2) 收藏 / 历史：宽松解析 + 合并。
-    final favoritesMerged = await favorites.mergeImported(
-      favorites.decodeList(json['favorites']),
-    );
-    final historyMerged = await history.mergeImported(
-      history.decodeList(json['history']),
-    );
+    // 修正失效的激活源 ID（例如旧激活源为已删除源或旧 M3U）。
+    if (sourceRepository.sources.isNotEmpty &&
+        sourceRepository.findById(settings.activeSourceId) == null) {
+      await settings.setActiveSourceId(sourceRepository.sources.first.id);
+    }
+
+    // 2) 收藏 / 历史：隔离冲突源与淘汰旧源，并应用源 ID 重映射后合并。
+    final rawFavs = favorites.decodeList(json['favorites']);
+    final mappedFavs = <FavoriteEntry>[];
+    for (final fav in rawFavs) {
+      if (excludedSourceIds.contains(fav.sourceId)) continue;
+      final mappedId = sourceIdRemap[fav.sourceId] ?? fav.sourceId;
+      if (mappedId == fav.sourceId) {
+        mappedFavs.add(fav);
+      } else {
+        mappedFavs.add(
+          FavoriteEntry(
+            sourceId: mappedId,
+            sourceName: sourceRepository.findById(mappedId)?.name ??
+                fav.sourceName,
+            vodId: fav.vodId,
+            vodName: fav.vodName,
+            pic: fav.pic,
+            typeId: fav.typeId,
+            typeName: fav.typeName,
+            remarks: fav.remarks,
+            addedAt: fav.addedAt,
+          ),
+        );
+      }
+    }
+    final favoritesMerged = await favorites.mergeImported(mappedFavs);
+
+    final rawHist = history.decodeList(json['history']);
+    final mappedHist = <WatchHistoryEntry>[];
+    for (final h in rawHist) {
+      if (excludedSourceIds.contains(h.sourceId)) continue;
+      final mappedId = sourceIdRemap[h.sourceId] ?? h.sourceId;
+      if (mappedId == h.sourceId) {
+        mappedHist.add(h);
+      } else {
+        mappedHist.add(
+          WatchHistoryEntry(
+            sourceId: mappedId,
+            sourceName:
+                sourceRepository.findById(mappedId)?.name ?? h.sourceName,
+            vodId: h.vodId,
+            vodName: h.vodName,
+            pic: h.pic,
+            typeId: h.typeId,
+            typeName: h.typeName,
+            lineIndex: h.lineIndex,
+            lineName: h.lineName,
+            episodeIndex: h.episodeIndex,
+            episodeTitle: h.episodeTitle,
+            episodeId: h.episodeId,
+            positionMs: h.positionMs,
+            durationMs: h.durationMs,
+            updatedAt: h.updatedAt,
+          ),
+        );
+      }
+    }
+    final historyMerged = await history.mergeImported(mappedHist);
 
     // 3) 偏好设置（不含安全开关）。
     var settingsApplied = false;
@@ -261,8 +363,11 @@ class BackupService {
     final source = VideoSource.tryFromJson(map);
     if (source == null) return null;
     if (source.id.trim().isEmpty || source.id.length > 128) return null;
-    final name = source.name.trim();
-    if (name.isEmpty || name.length > 100) return null;
+    var name = source.name.trim();
+    if (name.isEmpty) return null;
+    if (name.characters.length > 100) {
+      name = name.characters.take(100).toString();
+    }
 
     final url = source.url.trim();
     // 仅做协议/格式白名单校验；局域网放行与否在实际请求时按当前开关再判。

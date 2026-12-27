@@ -441,11 +441,17 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         final openErr = _pendingOpenError;
         _pendingOpenError = null;
         if (!_disposed) {
-          if (openErr != null && !_isPlaying && !_manualStop) {
-            _hasPlaybackError = true;
-            _statusText = '播放异常：$openErr';
-            notifyListeners();
-            unawaited(_maybeRetryAfterError(openErr));
+          if (openErr != null && !_manualStop) {
+            if (_isPlaying) {
+              // 若起播结束瞬间内核仍短暂报 playing=true，交接给播中待处理错误，防止随后停播时漏报。
+              _pendingPlayingError = openErr;
+              notifyListeners();
+            } else {
+              _hasPlaybackError = true;
+              _statusText = '播放异常：$openErr';
+              notifyListeners();
+              unawaited(_maybeRetryAfterError(openErr));
+            }
           } else {
             notifyListeners();
           }
@@ -655,10 +661,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _isPlaying = playing;
     final err = _pendingOpenError;
     _pendingOpenError = null;
-    if (err != null && !_isPlaying && !_manualStop) {
-      _hasPlaybackError = true;
-      _statusText = '播放异常：$err';
-      notifyListeners();
+    if (err != null && !_manualStop) {
+      if (_isPlaying) {
+        _pendingPlayingError = err;
+        notifyListeners();
+      } else {
+        _hasPlaybackError = true;
+        _statusText = '播放异常：$err';
+        notifyListeners();
+      }
     }
   }
 

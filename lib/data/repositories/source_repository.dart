@@ -26,6 +26,17 @@ class SourceRepository extends ChangeNotifier {
     return null;
   }
 
+  /// 按规范化 URL 查找已有源（用于跨设备备份去重与源 ID 重映射）。
+  VideoSource? findByNormalizedUrl(String rawUrl) {
+    final targetKey = VideoSource.normalizedUrlKey(rawUrl);
+    for (final source in _sources) {
+      if (VideoSource.normalizedUrlKey(source.url) == targetKey) {
+        return source;
+      }
+    }
+    return null;
+  }
+
   /// 当前已存在的所有规范化 URL 键集合（批量订阅去重用）。
   Set<String> get existingUrlKeys =>
       _sources.map((s) => VideoSource.normalizedUrlKey(s.url)).toSet();
@@ -97,6 +108,18 @@ class SourceRepository extends ChangeNotifier {
       return;
     }
     _sources[idx] = updated;
+    notifyListeners();
+    await _persist();
+  }
+
+  /// 原地替换为新源（用户更改站点地址时分配新 ID 隔离旧历史/收藏，同时保留列表顺序）。
+  Future<void> replaceSource(String oldId, VideoSource replacement) async {
+    final idx = _sources.indexWhere((s) => s.id == oldId);
+    if (idx == -1) {
+      _sources.add(replacement);
+    } else {
+      _sources[idx] = replacement;
+    }
     notifyListeners();
     await _persist();
   }
