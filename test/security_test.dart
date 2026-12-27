@@ -403,6 +403,111 @@ void main() {
       expect(controller.statusText, beforeStatus);
     });
 
+    test('P1-1：起播与播中致命错误不被无条件吞掉，硬解回退告警仍被安全过滤', () async {
+      final controller = AppPlayerController(enableNativePlayer: false);
+      addTearDown(controller.disposeOnce);
+
+      await controller.openRemoteStream(
+        'https://example.com/ep1.m3u8',
+        allowLan: false,
+      );
+
+      // 起播期间收到硬解告警 -> 忽略。
+      controller.debugOpening = true;
+      controller.debugEmitError('vd: d3d11va failed, falling back to software');
+      controller.debugFinishOpening(playing: false);
+      expect(controller.statusText, isNot(contains('播放异常')));
+
+      // 起播期间收到致命 403 -> 起播结算后准确上报。
+      controller.debugOpening = true;
+      controller.debugEmitError('HTTP error 403 Forbidden');
+      controller.debugFinishOpening(playing: false);
+      expect(controller.statusText, contains('播放异常'));
+      expect(controller.statusText, contains('403'));
+
+      // 播放中先收到 error、随后 playing 翻转 false -> 衔接上报异常。
+      await controller.openRemoteStream(
+        'https://example.com/ep2.m3u8',
+        allowLan: false,
+      );
+      controller.debugEmitPlaying(true);
+      controller.debugEmitError('Failed to open https://example.com/ep2.m3u8');
+      expect(controller.statusText, isNot(contains('播放异常')));
+      controller.debugEmitPlaying(false);
+      expect(controller.statusText, contains('播放异常'));
+    });
+
+    test('P1-2：stop() 在异步刷盘期间被新流抢占时不覆盖新流状态', () async {
+      final flushCompleter = Completer<void>();
+      final controller = AppPlayerController(enableNativePlayer: false);
+      addTearDown(controller.disposeOnce);
+
+      await controller.openRemoteStream(
+        'https://example.com/old.m3u8',
+        title: '旧片',
+        allowLan: false,
+        onProgress: (_, _) => flushCompleter.future,
+      );
+      controller.debugEmitProgress(
+        const Duration(seconds: 30),
+        const Duration(minutes: 10),
+      );
+
+      final stopFuture = controller.stop();
+      // stop 等待旧进度刷盘期间，用户立刻打开新片。
+      final opened = await controller.openRemoteStream(
+        'https://example.com/new.m3u8',
+        title: '新片',
+        allowLan: false,
+      );
+      flushCompleter.complete();
+      await stopFuture;
+
+      expect(opened, isTrue);
+      expect(controller.currentTitle, '新片');
+      expect(controller.statusText, isNot(contains('已停止播放')));
+    });
+
+    test('DNS 校验中途离开详情页取消在途起播，且死链零时长完播不误触发连播', () async {
+      final dnsCompleter = Completer<List<InternetAddress>>();
+      final controller = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) => dnsCompleter.future,
+      );
+      addTearDown(controller.disposeOnce);
+
+      final owner = Object();
+      final openFuture = controller.openRemoteStream(
+        'https://slow.example.com/ghost.m3u8',
+        title: '幽灵片',
+        allowLan: false,
+        callbackOwner: owner,
+      );
+
+      // DNS 尚未返回时离页 -> 必须取消该页在途起播。
+      await controller.leavePage(owner);
+      dnsCompleter.complete([InternetAddress('93.184.216.34')]);
+      expect(await openFuture, isFalse);
+      expect(controller.hasActiveMedia, isFalse);
+
+      // 死链零时长报错时收到 completed 不误触发连播，且 hasPlaybackError 置 true。
+      final okController = AppPlayerController(enableNativePlayer: false);
+      addTearDown(okController.disposeOnce);
+      var completedCalls = 0;
+      await okController.openRemoteStream(
+        'https://example.com/dead.m3u8',
+        allowLan: false,
+        onCompleted: () => completedCalls += 1,
+      );
+      okController.debugOpening = true;
+      okController.debugEmitError('HTTP error 404 Not Found');
+      okController.debugFinishOpening(playing: false);
+      expect(okController.hasPlaybackError, isTrue);
+      okController.debugEmitCompleted();
+      await Future<void>.delayed(Duration.zero);
+      expect(completedCalls, 0);
+    });
+
     test('播放前 DNS 超时、报错或返回空列表时必须 Fail-Closed 拦截', () async {
       final emptyDnsController = AppPlayerController(
         enableNativePlayer: false,

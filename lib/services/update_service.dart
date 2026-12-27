@@ -144,18 +144,37 @@ class UpdateService extends ChangeNotifier {
     return preA.compareTo(preB);
   }
 
-  /// 严格校验外跳链接必须属于本仓库官方 GitHub Releases（防重定向/字段伪造钓鱼）。
+  static bool _isTrustedGithubRepoUri(Uri uri) {
+    if (uri.scheme != 'https') return false;
+    if (uri.host.toLowerCase() != 'github.com') return false;
+    if (uri.userInfo.isNotEmpty ||
+        uri.hasPort ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      return false;
+    }
+    if (uri.pathSegments.any((seg) => seg == '..' || seg == '.')) {
+      return false;
+    }
+    return true;
+  }
+
+  /// 严格校验外跳链接必须属于本仓库官方 GitHub Releases（防 userInfo / 端口 / `..` / 前缀粘连绕过）。
   static String sanitizeReleasePageUrl(String? rawUrl) {
     final trimmed = (rawUrl ?? '').trim();
-    if (trimmed.isEmpty) return AppMeta.releasesPageUrl;
+    if (trimmed.isEmpty ||
+        trimmed.contains('..') ||
+        trimmed.toLowerCase().contains('%2e')) {
+      return AppMeta.releasesPageUrl;
+    }
     if (_strictBrowserReleaseUrlRegex.hasMatch(trimmed)) {
       return trimmed;
     }
     final uri = Uri.tryParse(trimmed);
+    const exactBase = '/${AppMeta.repoOwner}/${AppMeta.repoName}/releases';
     if (uri != null &&
-        uri.scheme == 'https' &&
-        uri.host.toLowerCase() == 'github.com' &&
-        uri.path.startsWith('/${AppMeta.repoOwner}/${AppMeta.repoName}/releases')) {
+        _isTrustedGithubRepoUri(uri) &&
+        (uri.path == exactBase || uri.path.startsWith('$exactBase/'))) {
       return uri.toString();
     }
     return AppMeta.releasesPageUrl;
@@ -164,10 +183,13 @@ class UpdateService extends ChangeNotifier {
   /// 校验安装包直链必须属于本仓库官方 GitHub Release Download 路径。
   static String? sanitizeAssetDownloadUrl(String? rawUrl) {
     final trimmed = (rawUrl ?? '').trim();
-    if (trimmed.isEmpty) return null;
+    if (trimmed.isEmpty ||
+        trimmed.contains('..') ||
+        trimmed.toLowerCase().contains('%2e')) {
+      return null;
+    }
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || uri.scheme != 'https') return null;
-    if (uri.host.toLowerCase() != 'github.com') return null;
+    if (uri == null || !_isTrustedGithubRepoUri(uri)) return null;
     if (!uri.path.startsWith(
       '/${AppMeta.repoOwner}/${AppMeta.repoName}/releases/download/',
     )) {
@@ -295,6 +317,9 @@ class UpdateService extends ChangeNotifier {
       );
     } on SafeHttpException catch (e) {
       if (e.statusCode == 404) {
+        if (!manual && settings != null) {
+          await settings.setLastUpdateCheckMs(now.millisecondsSinceEpoch);
+        }
         _lastStatusMessage =
             '未检测到公开新版本（若仓库仍为私有或尚未公开正式版，设为公开后即可自动接收更新）。';
         return UpdateCheckResult(
@@ -304,6 +329,9 @@ class UpdateService extends ChangeNotifier {
         );
       }
       if (e.statusCode == 403 || e.statusCode == 429) {
+        if (!manual && settings != null) {
+          await settings.setLastUpdateCheckMs(now.millisecondsSinceEpoch);
+        }
         _lastStatusMessage = 'GitHub 接口访问较频繁，请稍后再试。';
       } else {
         _lastStatusMessage = '检查更新失败：${e.message}';

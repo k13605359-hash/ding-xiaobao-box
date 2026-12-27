@@ -18,14 +18,16 @@ class SourceProbeResult {
   final int? totalItems;
 }
 
-/// 标准 JSON 视频源数据加载服务（隔离源级缓存、支持详情降级兜底与批量测速）。
+typedef _SourceKey = ({String id, String url});
+
+/// 标准 JSON 视频源数据加载服务（按源 ID+URL 隔离缓存、支持详情降级兜底与批量测速）。
 class VodService {
   VodService({SafeHttpClient? httpClient})
       : _httpClient = httpClient ?? SafeHttpClient();
 
   final SafeHttpClient _httpClient;
-  final Map<String, List<VodCategory>> _categoryCache = {};
-  final Map<String, Map<String, VodDetail>> _detailCache = {};
+  final Map<_SourceKey, List<VodCategory>> _categoryCache = {};
+  final Map<_SourceKey, Map<String, VodDetail>> _detailCache = {};
 
   void clearCache([String? sourceId]) {
     if (sourceId == null) {
@@ -33,8 +35,8 @@ class VodService {
       _detailCache.clear();
       return;
     }
-    _categoryCache.remove(sourceId);
-    _detailCache.remove(sourceId);
+    _categoryCache.removeWhere((k, _) => k.id == sourceId);
+    _detailCache.removeWhere((k, _) => k.id == sourceId);
   }
 
   /// 获取远程批量订阅清单文本（经 SafeHttpClient 全套安全防线）。
@@ -85,13 +87,14 @@ class VodService {
       );
     }
 
-    _storeDetails(source.id, result.detailsById);
+    final key = (id: source.id, url: source.url);
+    _storeDetails(key, result.detailsById);
 
     var categories = result.categories;
     if (categories.isNotEmpty) {
-      _categoryCache[source.id] = categories;
-    } else if (_categoryCache.containsKey(source.id)) {
-      categories = _categoryCache[source.id]!;
+      _categoryCache[key] = categories;
+    } else if (_categoryCache.containsKey(key)) {
+      categories = _categoryCache[key]!;
     } else {
       // videolist 未返回分类时，补调一次 ac=list&pg=1 缓存分类表。
       try {
@@ -102,7 +105,7 @@ class VodService {
         );
         if (listRes.categories.isNotEmpty) {
           categories = listRes.categories;
-          _categoryCache[source.id] = categories;
+          _categoryCache[key] = categories;
         }
       } catch (_) {
         // 分类获取失败不阻塞列表浏览。
@@ -155,20 +158,22 @@ class VodService {
         allowLan: allowLan,
       );
     }
-    _storeDetails(source.id, result.detailsById);
+    _storeDetails((id: source.id, url: source.url), result.detailsById);
     return result;
   }
 
   /// 获取单部影片详情与多线路选集：
   /// 1. 优先请求 `ac=detail&ids=`，严格按 `summary.id` 精确匹配（绝不张冠李戴返回他片）；
-  /// 2. 失败或未命中时自动降级 `ac=videolist&ids=`；
-  /// 3. 仍未命中时回退当前源的 `_detailCache`，保证真实老源高可用。
+  /// 2. 失败或未命中可播直链时自动降级 `ac=videolist&ids=`；
+  /// 3. 仍未命中时回退当前源（ID+URL）的 `_detailCache`，保证真实老源高可用。
   Future<VodDetail> fetchDetail(
     VideoSource source,
     VodSummary summary, {
     required bool allowLan,
   }) async {
+    final key = (id: source.id, url: source.url);
     VodPageResult? detailResult;
+    VodDetail? matchedDetail;
     Object? lastError;
 
     try {
@@ -177,10 +182,10 @@ class VodService {
         {'ac': 'detail', 'ids': summary.id},
         allowLan: allowLan,
       );
-      final exact = detailResult.detailsById[summary.id];
-      if (exact != null) {
-        _storeDetails(source.id, {summary.id: exact});
-        return exact;
+      matchedDetail = detailResult.detailsById[summary.id];
+      if (matchedDetail != null && matchedDetail.hasAnyPlayableSource) {
+        _storeDetails(key, {summary.id: matchedDetail});
+        return matchedDetail;
       }
     } on SafeHttpException catch (e) {
       lastError = e;
@@ -188,7 +193,7 @@ class VodService {
       lastError = e;
     }
 
-    // 降级尝试 ac=videolist&ids=...（部分资源站仅支持 videolist 返回播放地址）。
+    // 降级尝试 ac=videolist&ids=...（部分资源站仅支持 videolist 返回可播地址）。
     try {
       final fallbackResult = await _requestJson(
         source.url,
@@ -196,10 +201,11 @@ class VodService {
         allowLan: allowLan,
       );
       final exact = fallbackResult.detailsById[summary.id];
-      if (exact != null) {
-        _storeDetails(source.id, {summary.id: exact});
+      if (exact != null && exact.hasAnyPlayableSource) {
+        _storeDetails(key, {summary.id: exact});
         return exact;
       }
+      matchedDetail ??= exact;
       detailResult ??= fallbackResult;
     } on SafeHttpException catch (e) {
       lastError ??= e;
@@ -207,9 +213,15 @@ class VodService {
       lastError ??= e;
     }
 
-    final cached = _detailCache[source.id]?[summary.id];
-    if (cached != null) {
+    final cached = _detailCache[key]?[summary.id];
+    if (cached != null && cached.hasAnyPlayableSource) {
       return cached;
+    }
+
+    // 两次请求均无直链时，保留已拉到的简介/元数据展示「暂无可播放直链」。
+    matchedDetail ??= cached;
+    if (matchedDetail != null) {
+      return matchedDetail;
     }
 
     // 若服务端返回了同 ID 条目但无播放地址，仍返回基础信息展示「暂无可播放直链」。
@@ -312,11 +324,11 @@ class VodService {
     );
   }
 
-  void _storeDetails(String sourceId, Map<String, VodDetail> details) {
+  void _storeDetails(_SourceKey key, Map<String, VodDetail> details) {
     if (details.isEmpty) {
       return;
     }
-    final bucket = _detailCache.putIfAbsent(sourceId, () => {});
+    final bucket = _detailCache.putIfAbsent(key, () => {});
     bucket.addAll(details);
   }
 }

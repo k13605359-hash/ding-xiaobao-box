@@ -72,7 +72,7 @@ class SubscriptionParseResult {
 /// - 严格执行纯数据解析：自动跳过 JS/JAR 爬虫插件与非 `http(s)` 危险链接，绝不执行任何脚本
 abstract final class SubscriptionParser {
   static const int maxCandidates = 200;
-  static const int _maxBase58Length = 196 * 1024;
+  static const int _maxBase58Length = 64 * 1024;
   static const String _base58Alphabet =
       '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -439,11 +439,20 @@ abstract final class SubscriptionParser {
 
   static String? _tryDecodeBase58Text(String raw) {
     var s = raw.trim();
-    if (s.toLowerCase().startsWith('base58://')) {
+    final hasPrefix = s.toLowerCase().startsWith('base58://');
+    if (hasPrefix) {
       s = s.substring(9);
     }
     s = s.replaceAll(RegExp(r'\s+'), '');
-    if (s.length < 8 || s.length > _maxBase58Length) return null;
+    if (s.length < 8) return null;
+    if (s.length > _maxBase58Length) {
+      if (hasPrefix) {
+        throw const SubscriptionParseException(
+          'Base58 订阅过长，最多支持 $_maxBase58Length 个字符。',
+        );
+      }
+      return null;
+    }
 
     var leadingZeros = 0;
     while (leadingZeros < s.length && s.codeUnitAt(leadingZeros) == 0x31) {
@@ -452,7 +461,7 @@ abstract final class SubscriptionParser {
 
     // 校验字符全部属于 Base58 字母表，快速拒绝无关文本。
     final digits = <int>[];
-    for (var i = 0; i < s.length; i++) {
+    for (var i = leadingZeros; i < s.length; i++) {
       final val = _base58Index[s.codeUnitAt(i)];
       if (val == null) return null;
       digits.add(val);
@@ -473,14 +482,19 @@ abstract final class SubscriptionParser {
       i = chunkEnd;
     }
 
-    final reversed = <int>[];
-    while (acc > BigInt.zero) {
-      reversed.add((acc & BigInt.from(0xFF)).toInt());
-      acc = acc >> 8;
+    final bodyBytes = <int>[];
+    if (acc > BigInt.zero) {
+      var hex = acc.toRadixString(16);
+      if (hex.length.isOdd) {
+        hex = '0$hex';
+      }
+      for (var k = 0; k < hex.length; k += 2) {
+        bodyBytes.add(int.parse(hex.substring(k, k + 2), radix: 16));
+      }
     }
-    final bytes = Uint8List(leadingZeros + reversed.length);
-    for (var j = 0; j < reversed.length; j++) {
-      bytes[leadingZeros + j] = reversed[reversed.length - 1 - j];
+    final bytes = Uint8List(leadingZeros + bodyBytes.length);
+    for (var j = 0; j < bodyBytes.length; j++) {
+      bytes[leadingZeros + j] = bodyBytes[j];
     }
 
     try {

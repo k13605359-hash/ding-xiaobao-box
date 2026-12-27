@@ -241,6 +241,17 @@ void main() {
       final b58Res = SubscriptionParser.parse(b58, allowLan: false);
       expect(b58Res.formatLabel, contains('Base58'));
       expect(b58Res.candidates.single.url, 'https://enc.example.com/api.php/provide/vod');
+
+      // 显式超长 base58:// 给出明确上限提示。
+      final hugeB58 = 'base58://${'2' * (64 * 1024 + 10)}';
+      expect(
+        () => SubscriptionParser.parse(hugeB58, allowLan: false),
+        throwsA(
+          predicate<SubscriptionParseException>(
+            (e) => e.message.contains('Base58 订阅过长'),
+          ),
+        ),
+      );
     });
 
     test('误贴单个 MacCMS 影片列表 JSON 时给出明确白话提示', () {

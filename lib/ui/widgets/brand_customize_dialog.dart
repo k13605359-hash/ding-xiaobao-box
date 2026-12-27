@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../../core/constants/app_meta.dart';
 import '../../services/settings_service.dart';
 import 'app_brand_logo.dart';
+import 'picked_file.dart';
 
 /// 软件级个性化设置弹窗：仅修改播放器自身显示名称与图标（支持一键选图与一键恢复默认）。
 class BrandCustomizeDialog extends StatefulWidget {
@@ -60,7 +61,19 @@ class _BrandCustomizeDialogState extends State<BrandCustomizeDialog> {
         if (mounted) setState(() => _busy = false);
         return;
       }
-      final bytes = await file.readAsBytes();
+      final bytes = await readPickedFile(
+        file,
+        maxBytes: AppSettingsController.maxCustomIconBytes,
+      );
+      if (bytes == null) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _isError = true;
+          _statusMessage = '图片超过 2 MB 上限，请选择更小的 PNG / JPG / WEBP 图标。';
+        });
+        return;
+      }
       final err = await widget.settingsController.setCustomAppIconFromBytes(
         bytes,
         fileName: file.name,

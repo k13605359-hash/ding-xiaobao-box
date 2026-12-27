@@ -39,7 +39,7 @@ class _SearchPageState extends State<SearchPage> {
   final TextEditingController _queryController = TextEditingController();
 
   List<VodSummary> _results = const [];
-  String? _resultsSourceId;
+  VideoSource? _resultsSource;
   int _requestSeq = 0;
   int _page = 1;
   int _pageCount = 1;
@@ -64,12 +64,14 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   void _onSourceChanged() {
-    final activeId = _activeSource?.id;
-    if (_resultsSourceId != null && _resultsSourceId != activeId) {
+    final active = _activeSource;
+    if (_resultsSource != null &&
+        (_resultsSource?.id != active?.id ||
+            _resultsSource?.url != active?.url)) {
       _requestSeq += 1;
       setState(() {
         _results = const [];
-        _resultsSourceId = null;
+        _resultsSource = null;
         _searched = false;
         _loading = false;
         _loadingMore = false;
@@ -97,10 +99,11 @@ class _SearchPageState extends State<SearchPage> {
 
     final requestSeq = ++_requestSeq;
     final requestSourceId = source.id;
+    final requestSourceUrl = source.url;
 
     setState(() {
       _searched = true;
-      _resultsSourceId = requestSourceId;
+      _resultsSource = source;
       if (append) {
         _loadingMore = true;
       } else {
@@ -118,12 +121,13 @@ class _SearchPageState extends State<SearchPage> {
       );
       if (!mounted ||
           requestSeq != _requestSeq ||
-          _activeSource?.id != requestSourceId) {
+          _activeSource?.id != requestSourceId ||
+          _activeSource?.url != requestSourceUrl) {
         return;
       }
       setState(() {
         _results = append ? [..._results, ...result.items] : result.items;
-        _resultsSourceId = requestSourceId;
+        _resultsSource = source;
         _page = result.page;
         _pageCount = result.pageCount;
         _loading = false;
@@ -132,7 +136,8 @@ class _SearchPageState extends State<SearchPage> {
     } catch (e) {
       if (!mounted ||
           requestSeq != _requestSeq ||
-          _activeSource?.id != requestSourceId) {
+          _activeSource?.id != requestSourceId ||
+          _activeSource?.url != requestSourceUrl) {
         return;
       }
       setState(() {

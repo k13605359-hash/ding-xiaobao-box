@@ -418,7 +418,9 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   children: [
                     Expanded(
                       child: Text(
-                        widget.statusOverride ?? player.statusText,
+                        player.hasPlaybackError
+                            ? player.statusText
+                            : (widget.statusOverride ?? player.statusText),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(

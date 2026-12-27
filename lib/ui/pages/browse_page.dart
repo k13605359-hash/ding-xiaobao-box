@@ -49,7 +49,7 @@ class BrowsePage extends StatefulWidget {
 }
 
 class _BrowsePageState extends State<BrowsePage> {
-  String? _loadedSourceId;
+  VideoSource? _loadedSource;
   bool? _loadedAllowLan;
   String? _selectedTypeId;
   int _requestSeq = 0;
@@ -103,10 +103,10 @@ class _BrowsePageState extends State<BrowsePage> {
     final active = _activeSource;
     final allowLan = widget.settingsController.allowLanSources;
     if (active == null) {
-      if (_loadedSourceId != null || _items.isNotEmpty) {
+      if (_loadedSource != null || _items.isNotEmpty) {
         _requestSeq += 1;
         setState(() {
-          _loadedSourceId = null;
+          _loadedSource = null;
           _loadedAllowLan = allowLan;
           _selectedTypeId = null;
           _categories = const [];
@@ -121,11 +121,14 @@ class _BrowsePageState extends State<BrowsePage> {
       return;
     }
 
-    if (active.id != _loadedSourceId || allowLan != _loadedAllowLan) {
-      _loadedSourceId = active.id;
+    if (active.id != _loadedSource?.id ||
+        active.url != _loadedSource?.url ||
+        allowLan != _loadedAllowLan) {
+      _loadedSource = active;
       _loadedAllowLan = allowLan;
       _selectedTypeId = null;
       _categories = const [];
+      _items = const [];
       _loadPage(source: active, page: 1, append: false, forceRefresh: false);
     }
   }
@@ -159,6 +162,7 @@ class _BrowsePageState extends State<BrowsePage> {
       if (!mounted ||
           requestSeq != _requestSeq ||
           _activeSource?.id != source.id ||
+          _activeSource?.url != source.url ||
           _selectedTypeId != requestTypeId) {
         return;
       }
@@ -177,6 +181,7 @@ class _BrowsePageState extends State<BrowsePage> {
       if (!mounted ||
           requestSeq != _requestSeq ||
           _activeSource?.id != source.id ||
+          _activeSource?.url != source.url ||
           _selectedTypeId != requestTypeId) {
         return;
       }

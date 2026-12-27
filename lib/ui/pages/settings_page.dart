@@ -14,6 +14,7 @@ import '../../services/settings_service.dart';
 import '../../services/update_service.dart';
 import '../widgets/app_brand_logo.dart';
 import '../widgets/brand_customize_dialog.dart';
+import '../widgets/picked_file.dart';
 import '../widgets/player_viewport.dart';
 import '../widgets/update_dialog.dart';
 
@@ -150,7 +151,14 @@ class _SettingsPageState extends State<SettingsPage> {
       const group = XTypeGroup(label: 'JSON 备份文件', extensions: ['json']);
       final file = await openFile(acceptedTypeGroups: const [group]);
       if (file == null) return;
-      final bytes = await file.readAsBytes();
+      final bytes = await readPickedFile(
+        file,
+        maxBytes: BackupService.maxImportChars,
+      );
+      if (bytes == null) {
+        _showSnack('导入失败：备份文件超过 12 MB 安全上限。');
+        return;
+      }
       final report = await widget.backupService.importFromBytes(bytes);
       await widget.playerController
           .setRate(widget.settingsController.playbackSpeed);

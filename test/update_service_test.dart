@@ -33,7 +33,7 @@ void main() {
           'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.0';
       expect(UpdateService.sanitizeReleasePageUrl(officialTag), officialTag);
 
-      // 非官方域名、他仓路径、http 明文或带注入字符全部回退官方 Releases 首页。
+      // 非官方域名、他仓路径、userInfo、非默认端口、查询串、片段、.. 穿越、前缀粘连全部回退官方 Releases 首页。
       expect(
         UpdateService.sanitizeReleasePageUrl('https://evil.example.com/v1.2.0'),
         AppMeta.releasesPageUrl,
@@ -45,8 +45,50 @@ void main() {
         AppMeta.releasesPageUrl,
       );
       expect(
+        UpdateService.sanitizeReleasePageUrl(
+          'https://evil@github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.0',
+        ),
+        AppMeta.releasesPageUrl,
+      );
+      expect(
+        UpdateService.sanitizeReleasePageUrl(
+          'https://github.com:8443/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.0',
+        ),
+        AppMeta.releasesPageUrl,
+      );
+      expect(
+        UpdateService.sanitizeReleasePageUrl(
+          'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.0?q=1#top',
+        ),
+        AppMeta.releasesPageUrl,
+      );
+      expect(
+        UpdateService.sanitizeReleasePageUrl(
+          'https://github.com/k13605359-hash/ding-xiaobao-box/releases/../../../attacker/repo',
+        ),
+        AppMeta.releasesPageUrl,
+      );
+      expect(
+        UpdateService.sanitizeReleasePageUrl(
+          'https://github.com/k13605359-hash/ding-xiaobao-box/releasesEVIL',
+        ),
+        AppMeta.releasesPageUrl,
+      );
+      expect(
         UpdateService.sanitizeAssetDownloadUrl(
           'https://evil.example.com/setup.exe',
+        ),
+        isNull,
+      );
+      expect(
+        UpdateService.sanitizeAssetDownloadUrl(
+          'https://evil@github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.0/a.exe',
+        ),
+        isNull,
+      );
+      expect(
+        UpdateService.sanitizeAssetDownloadUrl(
+          'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.0/../../../evil.exe',
         ),
         isNull,
       );
@@ -150,23 +192,56 @@ void main() {
       expect(manualRes.shouldPrompt, isTrue);
     });
 
-    test('私有仓库返回 404 时返回清晰白话状态 privateOrUnavailable，不抛未捕获异常', () async {
+    test('私有仓库 404 与 403 限流在后台检查时均写入 12 小时冷却，避免重复消耗配额', () async {
+      var now = DateTime.utc(2026, 12, 27, 15, 0, 0);
+      var hits = 0;
+      var status = 404;
+
       final client = SafeHttpClient(
         dnsLookup: (_) async => publicIp,
-        httpClientFactory: () => _StubHttpClient(
-          () => _StubHttpResponse(statusCode: 404),
-        ),
+        httpClientFactory: () => _StubHttpClient(() {
+          hits += 1;
+          return _StubHttpResponse(statusCode: status);
+        }),
       );
+      final settings = AppSettingsController();
+      await settings.load();
+      addTearDown(settings.dispose);
+
       final service = UpdateService(
         httpClient: client,
         currentVersion: '1.1.0',
+        clock: () => now,
       );
       addTearDown(service.dispose);
 
-      final res = await service.checkForUpdates(manual: true);
-      expect(res.status, UpdateCheckStatus.privateOrUnavailable);
-      expect(res.message, contains('私有'));
-      expect(service.availableUpdate, isNull);
+      // 首次后台 404 -> 返回 privateOrUnavailable 并写入冷却。
+      final auto404 = await service.checkForUpdates(
+        manual: false,
+        settings: settings,
+      );
+      expect(auto404.status, UpdateCheckStatus.privateOrUnavailable);
+      expect(auto404.message, contains('私有'));
+      expect(hits, 1);
+
+      // 2 小时内再触发后台检查 -> 命中冷却不发请求。
+      now = now.add(const Duration(hours: 2));
+      await service.checkForUpdates(manual: false, settings: settings);
+      expect(hits, 1);
+
+      // 13 小时后遭遇 403 限流 -> 再次写入冷却。
+      status = 403;
+      now = now.add(const Duration(hours: 13));
+      final auto403 = await service.checkForUpdates(
+        manual: false,
+        settings: settings,
+      );
+      expect(auto403.status, UpdateCheckStatus.error);
+      expect(hits, 2);
+
+      now = now.add(const Duration(hours: 1));
+      await service.checkForUpdates(manual: false, settings: settings);
+      expect(hits, 2);
     });
   });
 }

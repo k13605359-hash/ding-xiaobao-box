@@ -462,6 +462,64 @@ void main() {
       expect(probe.ok, isTrue);
       expect(probe.latencyMs, isNotNull);
     });
+
+    test('fetchDetail 在 ac=detail 仅有简介无直链时降级 videolist，且改源 URL 后隔离缓存',
+        () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          final ac = uri.queryParameters['ac'];
+          if (uri.host == 'old.example.com') {
+            return _FakeHttpResponse(
+              statusCode: 200,
+              bodyBytes: utf8.encode(
+                '{"code":1,"list":[{"vod_id":"1001","vod_name":"旧站片","vod_play_from":"l1","vod_play_url":"正片\$https://old.example.com/1.m3u8"}]}',
+              ),
+            );
+          }
+          if (ac == 'detail') {
+            return _FakeHttpResponse(
+              statusCode: 200,
+              bodyBytes: utf8.encode(
+                '{"code":1,"list":[{"vod_id":"1001","vod_name":"新站片","vod_content":"只有简介没有播放串"}]}',
+              ),
+            );
+          }
+          return _FakeHttpResponse(
+            statusCode: 200,
+            bodyBytes: utf8.encode(
+              '{"code":1,"list":[{"vod_id":"1001","vod_name":"新站片","vod_play_from":"l1","vod_play_url":"正片\$https://new.example.com/1.m3u8"}]}',
+            ),
+          );
+        }),
+      );
+      final service = VodService(httpClient: client);
+      final oldSource = VideoSource(
+        id: 'same_id',
+        name: '同ID源',
+        url: 'https://old.example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 27),
+      );
+      final newSource = oldSource.copyWith(
+        url: 'https://new.example.com/api.php/provide/vod',
+      );
+
+      final oldDetail = await service.fetchDetail(
+        oldSource,
+        const VodSummary(id: '1001', name: '旧站片', typeId: '1'),
+        allowLan: false,
+      );
+      expect(oldDetail.playSources.single.episodes.single.url,
+          'https://old.example.com/1.m3u8');
+
+      final newDetail = await service.fetchDetail(
+        newSource,
+        const VodSummary(id: '1001', name: '新站片', typeId: '1'),
+        allowLan: false,
+      );
+      expect(newDetail.playSources.single.episodes.single.url,
+          'https://new.example.com/1.m3u8');
+    });
   });
 }
 

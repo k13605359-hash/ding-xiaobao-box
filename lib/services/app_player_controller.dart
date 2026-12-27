@@ -62,6 +62,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool _retrying = false;
   bool _opening = false;
   bool _hasNativeStream = false;
+  bool _hasPlaybackError = false;
+  Future<void>? _pendingStop;
+  ({Object? owner, Object token})? _pendingOpen;
+  String? _pendingOpenError;
+  String? _pendingPlayingError;
   int _retryCount = 0;
   int _openGeneration = 0;
   int _activeGeneration = 0;
@@ -93,6 +98,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool get isPlaying => _isPlaying;
   bool get isBuffering => _isBuffering;
   bool get isOpening => _opening;
+  bool get hasPlaybackError => _hasPlaybackError;
   Duration get position => _position;
   Duration get duration => _duration;
   double get rate => _rate;
@@ -144,16 +150,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     _subscriptions.addAll([
-      player.stream.playing.listen((playing) {
-        if (_disposed) return;
-        _isPlaying = playing;
-        if (playing) {
-          _retryCount = 0;
-        } else if (!_opening) {
-          unawaited(_reportProgress(force: true));
-        }
-        notifyListeners();
-      }),
+      player.stream.playing.listen(_handlePlayingChanged),
       player.stream.buffering.listen((buffering) {
         if (_disposed) return;
         _isBuffering = buffering;
@@ -161,6 +158,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }),
       player.stream.position.listen((pos) {
         if (_disposed) return;
+        if (pos > _position) {
+          // 仅在播放进度真正推进时清零重连次数，避免死链瞬态 playing=true 造成无限重连。
+          _retryCount = 0;
+          _hasPlaybackError = false;
+          _pendingOpenError = null;
+          _pendingPlayingError = null;
+        }
         _position = pos;
         unawaited(_reportProgress());
       }),
@@ -180,25 +184,88 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         if (_disposed || !completed) return;
         _handleCompleted();
       }),
-      player.stream.error.listen((error) {
-        if (_disposed || error.isEmpty) return;
-        // 忽略硬解回退软解等非致命告警，绝不误杀正常播放流。
-        if (isRecoverableWarning(error)) {
-          return;
-        }
-        final safeError = LogSanitizer.sanitize(error);
-        // 正在起播或已稳定播放中收到的非致命网络瞬断日志不直接中断播放。
-        if (_opening || _isPlaying) {
-          return;
-        }
-        _statusText = '播放异常：$safeError';
-        notifyListeners();
-        unawaited(_maybeRetryAfterError(safeError));
-      }),
+      player.stream.error.listen(_handleStreamError),
     ]);
 
     _player = player;
     _videoController = controller;
+  }
+
+  void _handlePlayingChanged(bool playing) {
+    if (_disposed) return;
+    _isPlaying = playing;
+    if (playing) {
+      _hasPlaybackError = false;
+      _pendingOpenError = null;
+      _pendingPlayingError = null;
+      if (!_manualStop && _hasNativeStream && _currentUrlSanitized.isNotEmpty) {
+        _statusText = '正在播放：$_currentUrlSanitized';
+      }
+      notifyListeners();
+      return;
+    }
+    if (!_opening) {
+      unawaited(_reportProgress(force: true));
+      final deferred = _pendingPlayingError;
+      _pendingPlayingError = null;
+      if (deferred != null && !_manualStop) {
+        _hasPlaybackError = true;
+        _statusText = '播放异常：$deferred';
+        notifyListeners();
+        unawaited(_maybeRetryAfterError(deferred));
+        return;
+      }
+    }
+    notifyListeners();
+  }
+
+  void _handleStreamError(String error) {
+    if (_disposed ||
+        _manualStop ||
+        _pendingStop != null ||
+        error.isEmpty ||
+        isRecoverableWarning(error)) {
+      return;
+    }
+    final safeError = LogSanitizer.sanitize(error);
+    if (_opening) {
+      // 起播期暂存致命错误，待 finally 复位 _opening 且未起播时再上报并触发重连。
+      _pendingOpenError = safeError;
+      return;
+    }
+    if (_isPlaying) {
+      // 播中收到错误时不直接打断正常画面，若紧接着 playing 翻转为 false 则衔接提示与重连。
+      _pendingPlayingError = safeError;
+      return;
+    }
+    _hasPlaybackError = true;
+    _statusText = '播放异常：$safeError';
+    notifyListeners();
+    unawaited(_maybeRetryAfterError(safeError));
+  }
+
+  /// 串行化原生 `player.stop()`，防止 `leavePage`/`stop` 与新页面 `openRemoteStream` 交错竞态。
+  Future<void> _stopNativeSerialized(Player player) {
+    final prev = _pendingStop;
+    late final Future<void> task;
+    task = () async {
+      if (prev != null) {
+        try {
+          await prev;
+        } catch (_) {}
+      }
+      try {
+        await player.stop();
+      } catch (_) {}
+      _hasNativeStream = false;
+    }();
+    _pendingStop = task;
+    task.whenComplete(() {
+      if (identical(_pendingStop, task)) {
+        _pendingStop = null;
+      }
+    });
+    return task;
   }
 
   /// 校验并播放远程直链（所有播放入口统一走此方法，确保安全防线不被绕过）。
@@ -241,7 +308,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
 
-    final generation = ++_openGeneration;
+    final request = (owner: callbackOwner, token: Object());
+    _pendingOpen = request;
 
     // DNS 前置校验（Fail-Closed）：域名解析失败/超时或解析到回环/链路本地/保留（及未授权局域网）地址时一律拦截。
     final host = securityCheck.normalizedUri!.host;
@@ -252,10 +320,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         allowLan: allowLan,
         announceChecking: true,
       );
-      if (_disposed || generation != _openGeneration) {
+      if (_disposed || _pendingOpen != request) {
         return false;
       }
       if (!dnsCheck.allowed) {
+        _pendingOpen = null;
+        _hasPlaybackError = true;
         _statusText = dnsCheck.message;
         notifyListeners();
         return false;
@@ -274,9 +344,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
     // 切换前先把上一段播放的进度落盘，再挂接新回调与活跃代次。
     await _reportProgress(force: true);
-    if (_disposed || generation != _openGeneration) {
+    if (_disposed || _pendingOpen != request) {
       return false;
     }
+    _pendingOpen = null;
+    final generation = ++_openGeneration;
     _onProgress = onProgress;
     _onCompleted = onCompleted;
     _callbackOwner = callbackOwner;
@@ -290,7 +362,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _currentTitle = (title ?? '').trim();
     _currentUrlSanitized = sanitized;
     _manualStop = false;
+    _retrying = false;
     _retryCount = 0;
+    _hasPlaybackError = false;
+    _pendingOpenError = null;
+    _pendingPlayingError = null;
     _position = startPosition ?? Duration.zero;
     _duration = Duration.zero;
     if (rate != null) {
@@ -314,10 +390,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _nativeConfigured;
       if (_disposed || generation != _openGeneration) return false;
 
+      // 等待前一次 leavePage/stop 正在进行的原生停播完成，避免晚到 stop() 误停新流。
+      if (_pendingStop != null) {
+        await _pendingStop;
+        if (_disposed || generation != _openGeneration) return false;
+      }
+
       // 顺序停止旧流再开新流，彻底避免并发 stop 竞态与上一片尾帧残留。
       if (_hasNativeStream && _player != null) {
-        await _player!.stop();
-        _hasNativeStream = false;
+        await _stopNativeSerialized(_player!);
         if (_disposed || generation != _openGeneration) return false;
       }
 
@@ -335,25 +416,39 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       final start = (startPosition != null && startPosition > Duration.zero)
           ? startPosition
           : null;
+      _pendingOpenError = null;
+      _hasNativeStream = true;
       await _player!.open(
         Media(cleanUrl, httpHeaders: effectiveHeaders, start: start),
       );
       if (_disposed || generation != _openGeneration) return false;
-      _hasNativeStream = true;
       await _player!.setRate(_rate);
       if (_disposed || generation != _openGeneration) return false;
       _isPlaying = _player!.state.playing;
-      return true;
+      if (_isPlaying) {
+        _statusText = '正在播放：$sanitized';
+      }
+      return _isPlaying || _pendingOpenError == null;
     } catch (e) {
       if (_disposed || generation != _openGeneration) return false;
+      _hasPlaybackError = true;
       _statusText = '启动播放失败：${LogSanitizer.sanitize(e.toString())}';
       notifyListeners();
       return false;
     } finally {
       if (generation == _openGeneration) {
         _opening = false;
+        final openErr = _pendingOpenError;
+        _pendingOpenError = null;
         if (!_disposed) {
-          notifyListeners();
+          if (openErr != null && !_isPlaying && !_manualStop) {
+            _hasPlaybackError = true;
+            _statusText = '播放异常：$openErr';
+            notifyListeners();
+            unawaited(_maybeRetryAfterError(openErr));
+          } else {
+            notifyListeners();
+          }
         }
       }
     }
@@ -457,13 +552,26 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   /// - 若已有新页面接管播放（`owner` 不匹配），绝不误杀新页面的流；
   /// - 否则立即落盘进度、解绑回调、清空状态并彻底 `stop()` 原生内核，杜绝跨片残影与僵尸转圈。
   Future<void> leavePage(Object owner) async {
-    if (_disposed || _callbackOwner != owner) {
+    if (_disposed) return;
+    if (_pendingOpen?.owner == owner) {
+      _pendingOpen = null;
+      if (_activeGeneration == 0) {
+        _hasPlaybackError = false;
+        _statusText = '就绪：请从片库选择影片剧集开始播放。';
+        notifyListeners();
+      }
+    }
+    if (_callbackOwner != owner) {
       return;
     }
     _manualStop = true;
+    _retrying = false;
     _activeGeneration = 0;
     final leaveGeneration = ++_openGeneration;
     _opening = false;
+    _hasPlaybackError = false;
+    _pendingOpenError = null;
+    _pendingPlayingError = null;
     await flushAndClearCallbacks(owner: owner);
     if (_disposed || _openGeneration != leaveGeneration) {
       return;
@@ -480,13 +588,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
 
     final player = _player;
-    if (player != null) {
-      try {
-        await player.stop();
-      } catch (_) {}
-      if (!_disposed && _openGeneration == leaveGeneration) {
-        _hasNativeStream = false;
-      }
+    if (player != null && _openGeneration == leaveGeneration) {
+      await _stopNativeSerialized(player);
     }
   }
 
@@ -494,7 +597,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed || _manualStop || _retrying || _opening) {
       return;
     }
-    if (_activeGeneration == 0 ||
+    if (_pendingOpen != null ||
+        ((_pendingOpenError != null ||
+                _pendingPlayingError != null ||
+                _hasPlaybackError) &&
+            _duration == Duration.zero) ||
+        _activeGeneration == 0 ||
         _activeGeneration != _openGeneration ||
         _completedGeneration == _openGeneration) {
       return;
@@ -511,6 +619,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         if (!_disposed &&
             !_manualStop &&
             !_retrying &&
+            _pendingOpen == null &&
             _activeGeneration == expectedGeneration &&
             _openGeneration == expectedGeneration) {
           onCompleted();
@@ -535,9 +644,31 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   @visibleForTesting
   set debugRetrying(bool value) => _retrying = value;
 
-  /// 测试辅助：模拟起播进行中状态（验证快捷键保护）。
+  /// 测试辅助：模拟起播进行中状态（验证快捷键保护与错误暂存）。
   @visibleForTesting
   set debugOpening(bool value) => _opening = value;
+
+  /// 测试辅助：模拟起播结束并结算暂存错误。
+  @visibleForTesting
+  void debugFinishOpening({bool playing = false}) {
+    _opening = false;
+    _isPlaying = playing;
+    final err = _pendingOpenError;
+    _pendingOpenError = null;
+    if (err != null && !_isPlaying && !_manualStop) {
+      _hasPlaybackError = true;
+      _statusText = '播放异常：$err';
+      notifyListeners();
+    }
+  }
+
+  /// 测试辅助：模拟内核 stream.error 回调。
+  @visibleForTesting
+  void debugEmitError(String error) => _handleStreamError(error);
+
+  /// 测试辅助：模拟内核 stream.playing 状态切换。
+  @visibleForTesting
+  void debugEmitPlaying(bool playing) => _handlePlayingChanged(playing);
 
   /// 测试辅助：校验当前活跃流重连前的 DNS / URL 安全性。
   @visibleForTesting
@@ -579,11 +710,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final knownDuration = player.state.duration;
 
     try {
+      _hasPlaybackError = true;
       _statusText = '播放中断，正在第 $attempt/3 次重连…（$safeError）';
       notifyListeners();
       await Future<void>.delayed(Duration(seconds: attempt));
       if (_disposed ||
           _manualStop ||
+          _isPlaying ||
+          _retryCount == 0 ||
           generation != _openGeneration ||
           _activeCleanUrl != activeUrl) {
         return;
@@ -594,18 +728,23 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       );
       if (_disposed ||
           _manualStop ||
+          _isPlaying ||
+          _retryCount == 0 ||
           generation != _openGeneration ||
           _activeCleanUrl != activeUrl) {
         return;
       }
       if (!safety.allowed) {
         _retryCount = 3;
+        _hasPlaybackError = true;
         _statusText = '重连已拦截：${safety.message}';
         notifyListeners();
-        await player.stop();
-        _hasNativeStream = false;
+        await _stopNativeSerialized(player);
         return;
       }
+      _pendingOpenError = null;
+      _pendingPlayingError = null;
+      _hasNativeStream = true;
       await player.open(Media(activeUrl, httpHeaders: _activeHeaders));
       if (_disposed ||
           _manualStop ||
@@ -613,13 +752,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _activeCleanUrl != activeUrl) {
         return;
       }
-      _hasNativeStream = true;
       await player.setRate(_rate);
       if (lastPosition > Duration.zero && knownDuration > Duration.zero) {
         await player.seek(lastPosition);
       }
     } catch (e) {
       if (!_disposed && generation == _openGeneration) {
+        _hasPlaybackError = true;
         _statusText = '重连失败：${LogSanitizer.sanitize(e.toString())}';
         notifyListeners();
       }
@@ -683,21 +822,28 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> stop() async {
+    _pendingOpen = null;
     _manualStop = true;
+    _retrying = false;
     _activeGeneration = 0;
-    _openGeneration += 1;
+    final stopGeneration = ++_openGeneration;
     _opening = false;
+    _hasPlaybackError = false;
+    _pendingOpenError = null;
+    _pendingPlayingError = null;
     await flushAndClearCallbacks();
-    final player = _player;
-    if (player != null) {
-      await player.stop();
-      _hasNativeStream = false;
+    if (_disposed || _openGeneration != stopGeneration) {
+      return;
     }
-    if (_disposed) return;
     _isPlaying = false;
     _isBuffering = false;
     _statusText = '已停止播放。';
     notifyListeners();
+
+    final player = _player;
+    if (player != null && _openGeneration == stopGeneration) {
+      await _stopNativeSerialized(player);
+    }
   }
 
   @override

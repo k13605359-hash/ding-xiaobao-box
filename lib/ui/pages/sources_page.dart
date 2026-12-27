@@ -12,6 +12,7 @@ import '../../data/parsers/subscription_parser.dart';
 import '../../data/repositories/source_repository.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
+import '../widgets/picked_file.dart';
 
 /// 视频源管理页（100% 聚焦标准 JSON 协议）：
 /// - 添加单个标准 JSON 接口源（支持实时连通性测速）
@@ -661,8 +662,8 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
       );
       final file = await openFile(acceptedTypeGroups: const [group]);
       if (file == null) return;
-      final bytes = await file.readAsBytes();
-      if (bytes.length > 5 * 1024 * 1024) {
+      final bytes = await readPickedFile(file, maxBytes: 5 * 1024 * 1024);
+      if (bytes == null) {
         if (!mounted) return;
         setState(() => _errorText = '所选文件超过 5 MB 安全上限。');
         return;
