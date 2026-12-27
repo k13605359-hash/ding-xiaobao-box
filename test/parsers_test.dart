@@ -1,10 +1,35 @@
-import 'package:ding_xiaobao_box/data/models/m3u_models.dart';
-import 'package:ding_xiaobao_box/data/parsers/m3u_parser.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:ding_xiaobao_box/data/models/video_source.dart';
+import 'package:ding_xiaobao_box/data/parsers/media_identity.dart';
 import 'package:ding_xiaobao_box/data/parsers/standard_vod_parser.dart';
+import 'package:ding_xiaobao_box/data/parsers/subscription_parser.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+String _encodeBase58(String text) {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  final bytes = Uint8List.fromList(utf8.encode(text));
+  var leadingZeros = 0;
+  while (leadingZeros < bytes.length && bytes[leadingZeros] == 0) {
+    leadingZeros += 1;
+  }
+  var value = BigInt.zero;
+  for (final b in bytes) {
+    value = (value << 8) + BigInt.from(b);
+  }
+  final chars = <String>[];
+  final fiftyEight = BigInt.from(58);
+  while (value > BigInt.zero) {
+    final rem = (value % fiftyEight).toInt();
+    chars.add(alphabet[rem]);
+    value = value ~/ fiftyEight;
+  }
+  return '${'1' * leadingZeros}${chars.reversed.join()}';
+}
+
 void main() {
-  group('StandardVodParser · docs/m2-prep-brief.md §2.1 脏数据 JSON 样例', () {
+  group('StandardVodParser · 脏数据、封面补全与稳定 resumeId', () {
     const dirtyJson = '''
 \uFEFF{
   "code": "1",
@@ -46,24 +71,22 @@ void main() {
 
       expect(detail.playSources, hasLength(3));
 
-      // lineA: 换行分隔 + 末尾多余 # + 第 3 集缺标题补齐。
       final lineA = detail.playSources[0];
       expect(lineA.name, 'lineA');
       expect(lineA.episodes, hasLength(3));
       expect(lineA.episodes[0].title, '第01集');
+      expect(lineA.episodes[0].resumeId, startsWith('ep_'));
       expect(lineA.episodes[1].title, '第02集');
       expect(lineA.episodes[2].title, '第3集');
       expect(lineA.episodes[2].url, 'https://example.com/a/03.m3u8');
       expect(lineA.hasPlayableEpisodes, isTrue);
 
-      // lineB: 整条线路都是 .html 非直链。
       final lineB = detail.playSources[1];
       expect(lineB.name, 'lineB');
       expect(lineB.episodes, hasLength(2));
       expect(lineB.isNonDirectLine, isTrue);
       expect(lineB.hasPlayableEpisodes, isFalse);
 
-      // lineC: 末尾多余 #。
       final lineC = detail.playSources[2];
       expect(lineC.name, 'lineC');
       expect(lineC.episodes, hasLength(2));
@@ -97,130 +120,139 @@ void main() {
       expect(sources[1].episodes, hasLength(1));
       expect(sources[1].episodes.single.url, 'https://example.com/ok.m3u8');
     });
-  });
 
-  group('M3uParser · docs/m2-prep-brief.md §2.2 双模式 M3U/M3U8 样例', () {
-    test('① 多条目频道列表（含注释、请求头拆分与空标题兜底）', () {
-      const playlist = '''
-\uFEFF#EXTM3U x-tvg-url="https://example.com/epg.xml"
-
-#EXTINF:-1 tvg-id="demo1" tvg-name="示例一台" tvg-logo="https://example.com/logo/1.png" group-title="央视频道",示例一台
-https://example.com/live/demo1.m3u8
-
-# 这是一行注释
-#EXTINF:-1 tvg-logo="https://example.com/logo/2.png" group-title="卫视频道",示例二台
-https://example.com/live/demo2.m3u8|User-Agent=DemoUA&Referer=https://example.com/
-#EXTINF:-1 group-title="卫视频道",
-https://example.com/live/demo3.m3u8
-''';
-
-      final parsed = M3uParser.parse(playlist);
-      expect(parsed.documentType, M3uDocumentType.playlist);
-      expect(parsed.channels, hasLength(3));
-      expect(parsed.groups, ['央视频道', '卫视频道']);
-
-      expect(parsed.channels[0].title, '示例一台');
-      expect(parsed.channels[0].groupTitle, '央视频道');
-      expect(parsed.channels[0].logoUrl, 'https://example.com/logo/1.png');
-
-      expect(parsed.channels[1].title, '示例二台');
-      expect(parsed.channels[1].url, 'https://example.com/live/demo2.m3u8');
-      expect(parsed.channels[1].httpHeaders['User-Agent'], 'DemoUA');
-      expect(
-        parsed.channels[1].httpHeaders['Referer'],
-        'https://example.com/',
-      );
-
-      expect(parsed.channels[2].title, 'demo3');
-      expect(parsed.channels[2].groupTitle, '卫视频道');
-    });
-
-    test('② 独立单流 HLS 识别为 singleStream，且相对分片按目录解析', () {
-      const hls = '''
-#EXTM3U
-#EXT-X-VERSION:3
-#EXT-X-TARGETDURATION:6
-#EXT-X-MEDIA-SEQUENCE:0
-#EXTINF:6.000,
-seg0.ts
-#EXTINF:6.000,
-seg1.ts
-#EXT-X-ENDLIST
-''';
-
-      final parsed = M3uParser.parse(
-        hls,
-        sourceUrl: 'https://example.com/hls/movie/index.m3u8',
-      );
-      expect(parsed.documentType, M3uDocumentType.singleStream);
-      expect(parsed.channels, hasLength(1));
-      expect(
-        parsed.channels.single.url,
-        'https://example.com/hls/movie/index.m3u8',
-      );
-      expect(
-        M3uParser.resolveSegmentUri(
-          'https://example.com/hls/movie/index.m3u8',
-          'seg0.ts',
-        ),
-        'https://example.com/hls/movie/seg0.ts',
-      );
-    });
-
-    test('③ 相对 tvg-logo 按 sourceUrl 正确补全，无基准时安全置空', () {
-      const playlist = '''
-#EXTM3U
-#EXTINF:-1 tvg-logo="logos/ch1.png" group-title="测试",频道一
-https://example.com/live/1.m3u8
-''';
-
-      final withBase = M3uParser.parse(
-        playlist,
-        sourceUrl: 'https://example.com/iptv/list.m3u',
-      );
-      expect(
-        withBase.channels.single.logoUrl,
-        'https://example.com/iptv/logos/ch1.png',
-      );
-
-      final withoutBase = M3uParser.parse(playlist);
-      expect(withoutBase.channels.single.logoUrl, isEmpty);
-    });
-
-    test('④ M4 P2：M3uParser 与 StandardVodParser 仅保留 http/https 封面与台标', () {
-      const evilLogoM3u = '''
-#EXTM3U
-#EXTINF:-1 tvg-logo="file:///C:/Windows/win.ini" group-title="测试",频道A
-https://example.com/live/a.m3u8
-#EXTINF:-1 tvg-logo="javascript:alert(1)" group-title="测试",频道B
-https://example.com/live/b.m3u8
-#EXTINF:-1 tvg-logo="logos/c.png" group-title="测试",频道C
-https://example.com/live/c.m3u8
-''';
-      final parsedFromFileBase = M3uParser.parse(
-        evilLogoM3u,
-        sourceUrl: 'file:///C:/iptv/list.m3u',
-      );
-      expect(parsedFromFileBase.channels[0].logoUrl, isEmpty);
-      expect(parsedFromFileBase.channels[1].logoUrl, isEmpty);
-      expect(parsedFromFileBase.channels[2].logoUrl, isEmpty);
-
-      const evilPicJson = '''
+    test('按 baseUri 自动补全相对路径、// 与 mac:// 封面，并拒绝危险协议封面', () {
+      const picJson = '''
 {
   "code": 1,
   "page": 1,
   "pagecount": 1,
   "limit": 20,
-  "total": 2,
+  "total": 6,
   "list": [
-    {"vod_id": "1", "vod_name": "危险封面", "vod_pic": "file:///etc/passwd"},
-    {"vod_id": "2", "vod_name": "正常封面", "vod_pic": "https://example.com/ok.webp"}
+    {"vod_id": "1", "vod_name": "危险文件", "vod_pic": "file:///etc/passwd"},
+    {"vod_id": "2", "vod_name": "危险脚本", "vod_pic": "javascript:alert(1)"},
+    {"vod_id": "3", "vod_name": "无协议头", "vod_pic": "//img.example.com/3.jpg"},
+    {"vod_id": "4", "vod_name": "mac协议", "vod_pic": "mac://cdn.example.com/4.webp"},
+    {"vod_id": "5", "vod_name": "相对路径", "vod_pic": "/upload/vod/5.png"},
+    {"vod_id": "6", "vod_name": "正常封面", "vod_pic": "https://example.com/ok.webp"}
   ]
 }
 ''';
-      final vodRes = StandardVodParser.parseResponse(evilPicJson);
-      expect(vodRes.items[0].pic, isEmpty);
-      expect(vodRes.items[1].pic, 'https://example.com/ok.webp');
+      final res = StandardVodParser.parseResponse(
+        picJson,
+        baseUri: Uri.parse('https://api.example.com/api.php/provide/vod'),
+      );
+      expect(res.items[0].pic, isEmpty);
+      expect(res.items[1].pic, isEmpty);
+      expect(res.items[2].pic, 'https://img.example.com/3.jpg');
+      expect(res.items[3].pic, 'https://cdn.example.com/4.webp');
+      expect(res.items[4].pic, 'https://api.example.com/upload/vod/5.png');
+      expect(res.items[5].pic, 'https://example.com/ok.webp');
+    });
+
+    test('mediaIdentity 忽略动态 CDN 过期时间戳与鉴权签名参数', () {
+      final idA = mediaIdentity(
+        'ep',
+        ['线路1', '第01集'],
+        uri: Uri.parse(
+          'https://cdn.example.com/v/1.m3u8?vid=42&txTime=65A1B2&sign=aaa&expires=1700000100&wsTime=111',
+        ),
+      );
+      final idB = mediaIdentity(
+        'ep',
+        ['线路1', '第01集'],
+        uri: Uri.parse(
+          'https://cdn.example.com/v/1.m3u8?vid=42&txTime=65C3D4&sign=bbb&expires=1700009999&wsTime=222',
+        ),
+      );
+      final idDifferent = mediaIdentity(
+        'ep',
+        ['线路1', '第01集'],
+        uri: Uri.parse('https://cdn.example.com/v/1.m3u8?vid=99'),
+      );
+      expect(idA, idB);
+      expect(idA, isNot(idDifferent));
+    });
+  });
+
+  group('SubscriptionParser · MoonTV / TVBox 批量 JSON / Base64 / Base58 订阅解析', () {
+    test('解析 MoonTV api_site 明文 JSON，自动去重并标记已存在源', () {
+      const moonJson = '''
+{
+  "api_site": {
+    "demo1": {"name": "示例资源一", "api": "https://a.example.com/api.php/provide/vod"},
+    "demo2": {"name": "示例资源二", "api": "https://b.example.com/api.php/provide/vod/"},
+    "dup": {"name": "重复站点", "api": "https://b.example.com/api.php/provide/vod"},
+    "evil": {"name": "恶意源", "api": "http://127.0.0.1/api.php/provide/vod"}
+  }
+}
+''';
+      final result = SubscriptionParser.parse(
+        moonJson,
+        allowLan: false,
+        existingUrlKeys: {
+          VideoSource.normalizedUrlKey('https://a.example.com/api.php/provide/vod'),
+        },
+      );
+      expect(result.formatLabel, contains('MoonTV'));
+      expect(result.candidates, hasLength(2));
+      expect(result.candidates[0].name, '示例资源一');
+      expect(result.candidates[0].alreadyExists, isTrue);
+      expect(result.candidates[1].name, '示例资源二');
+      expect(result.candidates[1].alreadyExists, isFalse);
+      expect(result.skippedDuplicate, 1);
+      expect(result.skippedUnsafe, 1);
+    });
+
+    test('解析带 // 注释与尾逗号的 TVBox sites：只保留 type:1 标准接口，自动跳过 JS/JAR/XML 插件', () {
+      const tvboxJson = '''
+{
+  // 这是 TVBox 常见单行注释
+  "sites": [
+    {"key": "ok1", "name": "标准站A", "type": 1, "api": "https://vod1.example.com/api.php/provide/vod"},
+    {"key": "ok2", "name": "标准站B", "type": "1", "api": "https://vod2.example.com/api.php/provide/vod"},
+    {"key": "jar_spider", "name": "JAR爬虫", "type": 3, "api": "csp_DemoSpider"},
+    {"key": "js_plugin", "name": "JS脚本", "type": 3, "api": "https://cdn.example.com/drpy.js"},
+    {"key": "xml_old", "name": "旧XML站", "type": 0, "api": "https://xml.example.com/api.php/provide/vod/at/xml"},
+    {"key": "lan_api", "name": "内网测试站", "type": 1, "api": "http://192.168.1.10/api.php/provide/vod"},
+  ]
+}
+''';
+      final strictRes = SubscriptionParser.parse(tvboxJson, allowLan: false);
+      expect(strictRes.formatLabel, contains('TVBox'));
+      expect(strictRes.candidates.map((e) => e.name), ['标准站A', '标准站B']);
+      expect(strictRes.skippedNonStandard, 3);
+      expect(strictRes.skippedUnsafe, 1);
+
+      final lanRes = SubscriptionParser.parse(tvboxJson, allowLan: true);
+      expect(lanRes.candidates, hasLength(3));
+    });
+
+    test('自动识别 Base64 / Base64URL 与 Base58 编码封装', () {
+      const inner = '{"api_site":{"s1":{"name":"编码站","api":"https://enc.example.com/api.php/provide/vod"}}}';
+
+      final b64 = 'base64://${base64Url.encode(utf8.encode(inner)).replaceAll('=', '')}';
+      final b64Res = SubscriptionParser.parse(b64, allowLan: false);
+      expect(b64Res.formatLabel, contains('Base64'));
+      expect(b64Res.candidates.single.name, '编码站');
+
+      final b58 = 'base58://${_encodeBase58(inner)}';
+      final b58Res = SubscriptionParser.parse(b58, allowLan: false);
+      expect(b58Res.formatLabel, contains('Base58'));
+      expect(b58Res.candidates.single.url, 'https://enc.example.com/api.php/provide/vod');
+    });
+
+    test('误贴单个 MacCMS 影片列表 JSON 时给出明确白话提示', () {
+      const singleVodResp = '{"code":1,"page":1,"list":[{"vod_id":1,"vod_name":"测试"}]}';
+      expect(
+        () => SubscriptionParser.parse(singleVodResp, allowLan: false),
+        throwsA(
+          predicate<SubscriptionParseException>(
+            (e) => e.message.contains('单个视频源'),
+          ),
+        ),
+      );
     });
   });
 }

@@ -184,7 +184,7 @@ class SafeHttpClient {
         request.followRedirects = false;
         request.headers.set(
           HttpHeaders.userAgentHeader,
-          'DingXiaoBaoBox/${AppMeta.appVersion}',
+          AppMeta.defaultBrowserUserAgent,
         );
         request.headers.set(HttpHeaders.acceptHeader, accept);
         headers.forEach((key, value) {

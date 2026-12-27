@@ -13,18 +13,27 @@ import 'data/repositories/source_repository.dart';
 import 'services/app_player_controller.dart';
 import 'services/backup_service.dart';
 import 'services/settings_service.dart';
+import 'services/update_service.dart';
 import 'services/vod_service.dart';
 import 'ui/shell/adaptive_home_shell.dart';
+import 'ui/theme/app_theme.dart';
+import 'ui/widgets/app_brand_logo.dart';
 
 class DingXiaoBaoApp extends StatefulWidget {
   const DingXiaoBaoApp({
     super.key,
     required this.initialDisclaimerAccepted,
     this.enableNativePlayer = true,
+    this.vodService,
+    this.updateService,
+    this.enableAutoUpdateCheck,
   });
 
   final bool initialDisclaimerAccepted;
   final bool enableNativePlayer;
+  final VodService? vodService;
+  final UpdateService? updateService;
+  final bool? enableAutoUpdateCheck;
 
   @override
   State<DingXiaoBaoApp> createState() => _DingXiaoBaoAppState();
@@ -38,7 +47,10 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
   late final WatchHistoryRepository _historyRepository =
       WatchHistoryRepository();
   late final FavoritesRepository _favoritesRepository = FavoritesRepository();
-  late final VodService _vodService = VodService();
+  late final VodService _vodService = widget.vodService ?? VodService();
+  late final bool _ownsUpdateService = widget.updateService == null;
+  late final UpdateService _updateService =
+      widget.updateService ?? UpdateService();
   late final AppPlayerController _playerController = AppPlayerController(
     enableNativePlayer: widget.enableNativePlayer,
   );
@@ -72,6 +84,9 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
     _sourceRepository.dispose();
     _historyRepository.dispose();
     _favoritesRepository.dispose();
+    if (_ownsUpdateService) {
+      _updateService.dispose();
+    }
     super.dispose();
   }
 
@@ -88,50 +103,15 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
 
   @override
   Widget build(BuildContext context) {
-    const seedColor = Color(0xFF2B6CB0);
-    final darkScheme = ColorScheme.fromSeed(
-      seedColor: seedColor,
-      brightness: Brightness.dark,
-    );
-    final lightScheme = ColorScheme.fromSeed(
-      seedColor: seedColor,
-      brightness: Brightness.light,
-    );
-
     return ListenableBuilder(
       listenable: _settingsController,
       builder: (context, _) {
         return MaterialApp(
-          title: AppMeta.appName,
+          title: _settingsController.displayAppName,
           debugShowCheckedModeBanner: false,
           themeMode: _settingsController.themeMode,
-          theme: ThemeData(
-            useMaterial3: true,
-            colorScheme: lightScheme,
-            scaffoldBackgroundColor: const Color(0xFFF5F7FB),
-            cardTheme: CardThemeData(
-              color: Colors.white,
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: BorderSide(
-                  color: lightScheme.outlineVariant.withValues(alpha: 0.7),
-                ),
-              ),
-            ),
-          ),
-          darkTheme: ThemeData(
-            useMaterial3: true,
-            colorScheme: darkScheme,
-            scaffoldBackgroundColor: const Color(0xFF0E131B),
-            cardTheme: CardThemeData(
-              color: const Color(0xFF151C26),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: const BorderSide(color: Color(0xFF243041)),
-              ),
-            ),
-          ),
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
           home: _disclaimerAccepted
               ? AdaptiveHomeShell(
                   sourceRepository: _sourceRepository,
@@ -141,8 +121,15 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
                   historyRepository: _historyRepository,
                   favoritesRepository: _favoritesRepository,
                   backupService: _backupService,
+                  updateService: _updateService,
+                  enableAutoUpdateCheck: widget.enableAutoUpdateCheck ??
+                      (widget.updateService != null ||
+                          widget.enableNativePlayer),
                 )
-              : DisclaimerGatePage(onAccept: _acceptDisclaimer),
+              : DisclaimerGatePage(
+                  settingsController: _settingsController,
+                  onAccept: _acceptDisclaimer,
+                ),
         );
       },
     );
@@ -150,8 +137,13 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
 }
 
 class DisclaimerGatePage extends StatelessWidget {
-  const DisclaimerGatePage({super.key, required this.onAccept});
+  const DisclaimerGatePage({
+    super.key,
+    required this.settingsController,
+    required this.onAccept,
+  });
 
+  final AppSettingsController settingsController;
   final Future<void> Function() onAccept;
 
   Future<void> _exitApplication() async {
@@ -184,18 +176,9 @@ class DisclaimerGatePage extends StatelessWidget {
                     children: [
                       Row(
                         children: [
-                          Container(
-                            width: 44,
-                            height: 44,
-                            decoration: BoxDecoration(
-                              color: colorScheme.primaryContainer,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Icon(
-                              Icons.play_circle_outline_rounded,
-                              color: colorScheme.onPrimaryContainer,
-                              size: 26,
-                            ),
+                          AppBrandLogo(
+                            settingsController: settingsController,
+                            size: 46,
                           ),
                           const SizedBox(width: 14),
                           Expanded(
@@ -203,7 +186,7 @@ class DisclaimerGatePage extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  AppMeta.appName,
+                                  settingsController.displayAppName,
                                   style:
                                       theme.textTheme.headlineSmall?.copyWith(
                                     fontWeight: FontWeight.w700,
@@ -225,17 +208,16 @@ class DisclaimerGatePage extends StatelessWidget {
                       Text(
                         '开源合规免责声明',
                         style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                       const SizedBox(height: 12),
                       Container(
                         padding: const EdgeInsets.all(16),
                         decoration: BoxDecoration(
-                          color: colorScheme.surfaceContainerHighest.withValues(
-                            alpha: 0.45,
-                          ),
+                          color: colorScheme.surfaceContainerHigh,
                           borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: colorScheme.outlineVariant),
                         ),
                         child: Text(
                           AppMeta.complianceDisclaimerText,

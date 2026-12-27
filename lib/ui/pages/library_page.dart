@@ -11,9 +11,10 @@ import '../widgets/player_viewport.dart';
 import '../widgets/safe_cover_image.dart';
 import 'vod_detail_page.dart';
 
-enum _LibraryTab { history, favorites }
+/// 个人片库标签页。
+enum LibraryTab { history, favorites }
 
-/// 片库页：集中管理「观看历史（断点续播）」与「我的收藏」。
+/// 个人片库页（由「我」入口进入）：集中管理「观看历史（断点续播）」与「我的收藏」。
 class LibraryPage extends StatefulWidget {
   const LibraryPage({
     super.key,
@@ -23,6 +24,7 @@ class LibraryPage extends StatefulWidget {
     required this.playerController,
     required this.historyRepository,
     required this.favoritesRepository,
+    this.initialTab = LibraryTab.history,
   });
 
   final SourceRepository sourceRepository;
@@ -31,13 +33,14 @@ class LibraryPage extends StatefulWidget {
   final AppPlayerController playerController;
   final WatchHistoryRepository historyRepository;
   final FavoritesRepository favoritesRepository;
+  final LibraryTab initialTab;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
 }
 
 class _LibraryPageState extends State<LibraryPage> {
-  _LibraryTab _tab = _LibraryTab.history;
+  late LibraryTab _tab = widget.initialTab;
 
   void _openItem({
     required String sourceId,
@@ -100,78 +103,77 @@ class _LibraryPageState extends State<LibraryPage> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
-    return ListenableBuilder(
-      listenable: Listenable.merge([
-        widget.historyRepository,
-        widget.favoritesRepository,
-        widget.settingsController,
-      ]),
-      builder: (context, _) {
-        final historyItems = widget.historyRepository.items;
-        final favoriteItems = widget.favoritesRepository.items;
-        final allowLan = widget.settingsController.allowLanSources;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_tab == LibraryTab.history ? '观看历史' : '我的收藏'),
+      ),
+      body: ListenableBuilder(
+        listenable: Listenable.merge([
+          widget.historyRepository,
+          widget.favoritesRepository,
+          widget.settingsController,
+        ]),
+        builder: (context, _) {
+          final historyItems = widget.historyRepository.items;
+          final favoriteItems = widget.favoritesRepository.items;
+          final allowLan = widget.settingsController.allowLanSources;
 
-        return Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Wrap(
-                spacing: 12,
-                runSpacing: 10,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                alignment: WrapAlignment.spaceBetween,
-                children: [
-                  Text(
-                    '片库',
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
+          return Padding(
+            padding: const EdgeInsets.all(18),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1100),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: SegmentedButton<LibraryTab>(
+                        segments: [
+                          ButtonSegment(
+                            value: LibraryTab.history,
+                            icon: const Icon(Icons.history_rounded, size: 18),
+                            label: Text('观看历史 (${historyItems.length})'),
+                          ),
+                          ButtonSegment(
+                            value: LibraryTab.favorites,
+                            icon: const Icon(Icons.favorite_rounded, size: 18),
+                            label: Text('我的收藏 (${favoriteItems.length})'),
+                          ),
+                        ],
+                        selected: {_tab},
+                        onSelectionChanged: (sel) =>
+                            setState(() => _tab = sel.first),
+                      ),
                     ),
-                  ),
-                  SegmentedButton<_LibraryTab>(
-                    segments: [
-                      ButtonSegment(
-                        value: _LibraryTab.history,
-                        icon: const Icon(Icons.history_rounded, size: 18),
-                        label: Text('观看历史 (${historyItems.length})'),
+                    const SizedBox(height: 14),
+                    if (_tab == LibraryTab.history)
+                      Expanded(
+                        child: _buildHistoryView(
+                          context,
+                          historyItems,
+                          allowLan,
+                          theme,
+                          colorScheme,
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: _buildFavoritesView(
+                          context,
+                          favoriteItems,
+                          allowLan,
+                          theme,
+                          colorScheme,
+                        ),
                       ),
-                      ButtonSegment(
-                        value: _LibraryTab.favorites,
-                        icon: const Icon(Icons.favorite_rounded, size: 18),
-                        label: Text('我的收藏 (${favoriteItems.length})'),
-                      ),
-                    ],
-                    selected: {_tab},
-                    onSelectionChanged: (sel) =>
-                        setState(() => _tab = sel.first),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              if (_tab == _LibraryTab.history)
-                Expanded(
-                  child: _buildHistoryView(
-                    context,
-                    historyItems,
-                    allowLan,
-                    theme,
-                    colorScheme,
-                  ),
-                )
-              else
-                Expanded(
-                  child: _buildFavoritesView(
-                    context,
-                    favoriteItems,
-                    allowLan,
-                    theme,
-                    colorScheme,
-                  ),
+                  ],
                 ),
-            ],
-          ),
-        );
-      },
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -196,7 +198,7 @@ class _LibraryPageState extends State<LibraryPage> {
             Text(
               '暂无观看历史',
               style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w600,
+                fontWeight: FontWeight.w700,
               ),
             ),
             const SizedBox(height: 6),
@@ -281,7 +283,7 @@ class _LibraryPageState extends State<LibraryPage> {
             Text(
               '还没有收藏任何影片',
               style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w600,
+                fontWeight: FontWeight.w700,
               ),
             ),
             const SizedBox(height: 6),
@@ -303,7 +305,7 @@ class _LibraryPageState extends State<LibraryPage> {
         Row(
           children: [
             Text(
-              '收藏仅保存在本机，可在“设置”中一键 JSON 备份导出',
+              '收藏仅保存在本机，可在「我 → 播放设置与备份」中一键导出',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,
               ),
@@ -324,10 +326,10 @@ class _LibraryPageState extends State<LibraryPage> {
         Expanded(
           child: GridView.builder(
             gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 210,
+              maxCrossAxisExtent: 200,
               childAspectRatio: 0.66,
-              crossAxisSpacing: 12,
-              mainAxisSpacing: 12,
+              crossAxisSpacing: 14,
+              mainAxisSpacing: 14,
             ),
             itemCount: items.length,
             itemBuilder: (context, index) {
@@ -399,8 +401,7 @@ class _HistoryCard extends StatelessWidget {
                   height: 88,
                   fit: BoxFit.cover,
                   fallback: ColoredBox(
-                    color: colorScheme.surfaceContainerHighest
-                        .withValues(alpha: 0.55),
+                    color: colorScheme.surfaceContainerHigh,
                     child: Icon(
                       Icons.movie_outlined,
                       color:
@@ -510,8 +511,7 @@ class _FavoriteCard extends StatelessWidget {
                     allowLan: allowLan,
                     fit: BoxFit.cover,
                     fallback: ColoredBox(
-                      color: colorScheme.surfaceContainerHighest
-                          .withValues(alpha: 0.55),
+                      color: colorScheme.surfaceContainerHigh,
                       child: Icon(
                         Icons.movie_outlined,
                         size: 36,

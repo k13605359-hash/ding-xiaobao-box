@@ -26,19 +26,28 @@ class SourceRepository extends ChangeNotifier {
     return null;
   }
 
+  /// 当前已存在的所有规范化 URL 键集合（批量订阅去重用）。
+  Set<String> get existingUrlKeys =>
+      _sources.map((s) => VideoSource.normalizedUrlKey(s.url)).toSet();
+
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(AppMeta.sourcesPrefsKey);
     _sources.clear();
+    var droppedLegacy = false;
     if (raw != null && raw.trim().isNotEmpty) {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
           for (final item in decoded) {
             if (item is Map) {
-              _sources.add(
-                VideoSource.fromJson(Map<String, dynamic>.from(item)),
-              );
+              final parsed =
+                  VideoSource.tryFromJson(Map<String, dynamic>.from(item));
+              if (parsed != null) {
+                _sources.add(parsed);
+              } else {
+                droppedLegacy = true;
+              }
             }
           }
         }
@@ -49,12 +58,37 @@ class SourceRepository extends ChangeNotifier {
     }
     _loaded = true;
     notifyListeners();
+    if (droppedLegacy) {
+      await _persist();
+    }
   }
 
   Future<void> addSource(VideoSource source) async {
     _sources.add(source);
     notifyListeners();
     await _persist();
+  }
+
+  /// 批量新增源（按 ID 与规范化 URL 去重，绝不覆盖已有源），返回实际新增数量。
+  Future<int> addSources(List<VideoSource> incoming) async {
+    final urlKeys = existingUrlKeys;
+    var added = 0;
+    for (final source in incoming) {
+      if (source.id.isEmpty || findById(source.id) != null) {
+        continue;
+      }
+      final urlKey = VideoSource.normalizedUrlKey(source.url);
+      if (!urlKeys.add(urlKey)) {
+        continue;
+      }
+      _sources.add(source);
+      added += 1;
+    }
+    if (added > 0) {
+      notifyListeners();
+      await _persist();
+    }
+    return added;
   }
 
   Future<void> updateSource(VideoSource updated) async {

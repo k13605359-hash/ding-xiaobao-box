@@ -14,10 +14,10 @@ import '../../services/vod_service.dart';
 import '../widgets/player_viewport.dart';
 import '../widgets/safe_cover_image.dart';
 
-/// 详情与多线路选集播放页：
-/// - 复用全局单一 AppPlayerController，退出时仅 pause 绝不 dispose
-/// - `GlobalKey<VideoState>` 保活 Video，跨 960px 断点缩放不重建渲染面
-/// - 支持观看历史落盘、断点续播、自然播完自动连播下一集、收藏夹与全套快捷键/倍速/手势
+/// 影片详情与影院播放页：
+/// - 进入详情后默认自动播放（有续播记录按 `resumeId` 精准续播，否则自动开播首集）；
+/// - 退出页面通过 `leavePage(_callbackOwner)` 安全停播并清残影，绝不误杀新推入详情页的流；
+/// - 吸收紧凑型 4 列选集网格 + 一键正/倒序切换 + 暗黑影院播放视口（无视频高斯模糊）。
 class VodDetailPage extends StatefulWidget {
   const VodDetailPage({
     super.key,
@@ -29,6 +29,7 @@ class VodDetailPage extends StatefulWidget {
     required this.historyRepository,
     required this.favoritesRepository,
     this.autoResume = false,
+    this.autoPlayOnOpen = true,
   });
 
   final VideoSource source;
@@ -39,6 +40,7 @@ class VodDetailPage extends StatefulWidget {
   final WatchHistoryRepository historyRepository;
   final FavoritesRepository favoritesRepository;
   final bool autoResume;
+  final bool autoPlayOnOpen;
 
   @override
   State<VodDetailPage> createState() => _VodDetailPageState();
@@ -54,7 +56,9 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
   int _detailLoadSeq = 0;
   int _selectedLineIndex = 0;
-  int? _selectedEpisodeIndex;
+  int? _playingLineIndex;
+  int? _playingEpisodeIndex;
+  bool _reverseOrder = false;
   String? _episodeHint;
   WatchHistoryEntry? _savedHistory;
   bool _hasPlayedInSession = false;
@@ -71,12 +75,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
   @override
   void dispose() {
-    // 先同步刷入最后一次观看进度并立即解绑当前页回调（防止内存泄漏与后台误连播），再暂停共享 Player 实例。
-    final flushFuture =
-        widget.playerController.flushAndClearCallbacks(owner: _callbackOwner);
-    unawaited(
-      flushFuture.whenComplete(() => widget.playerController.pause()),
-    );
+    unawaited(widget.playerController.leavePage(_callbackOwner));
     super.dispose();
   }
 
@@ -98,6 +97,27 @@ class _VodDetailPageState extends State<VodDetailPage> {
     final firstPlayable =
         detail.playSources.indexWhere((line) => line.hasPlayableEpisodes);
     return firstPlayable >= 0 ? firstPlayable : 0;
+  }
+
+  /// 优先用稳定 `episodeId`（防剧集重排错位），其次回退到有效 `episodeIndex`。
+  int? _resolveHistoryEpisodeIndex(PlaySource line, WatchHistoryEntry history) {
+    if (history.episodeId.isNotEmpty) {
+      final matches = <int>[];
+      for (var i = 0; i < line.episodes.length; i++) {
+        if (line.episodes[i].resumeId == history.episodeId) {
+          matches.add(i);
+        }
+      }
+      if (matches.length == 1 && line.episodes[matches.first].isDirectStream) {
+        return matches.first;
+      }
+    }
+    if (history.episodeIndex >= 0 &&
+        history.episodeIndex < line.episodes.length &&
+        line.episodes[history.episodeIndex].isDirectStream) {
+      return history.episodeIndex;
+    }
+    return null;
   }
 
   Future<void> _loadDetail() async {
@@ -126,24 +146,41 @@ class _VodDetailPageState extends State<VodDetailPage> {
         _loading = false;
       });
 
-      if (widget.autoResume && saved != null && detail.playSources.isNotEmpty) {
-        final line = detail.playSources[initialLine];
-        if (saved.episodeIndex >= 0 &&
-            saved.episodeIndex < line.episodes.length) {
-          final ep = line.episodes[saved.episodeIndex];
-          if (ep.isDirectStream) {
-            final resumePos =
-                widget.settingsController.resumePlayback && saved.canResume
-                    ? saved.position
-                    : null;
-            unawaited(
-              _selectEpisode(
-                saved.episodeIndex,
-                ep,
-                startPosition: resumePos,
-              ),
-            );
-          }
+      if (detail.playSources.isEmpty) return;
+      final line = detail.playSources[initialLine];
+
+      // 1) 从历史续播入口进入或自动起播开启且存在历史记录：精准恢复集数与进度。
+      if (saved != null && (widget.autoResume || widget.autoPlayOnOpen)) {
+        final matchedIdx = _resolveHistoryEpisodeIndex(line, saved);
+        if (matchedIdx != null) {
+          final ep = line.episodes[matchedIdx];
+          final resumePos =
+              widget.settingsController.resumePlayback && saved.canResume
+                  ? saved.position
+                  : null;
+          unawaited(
+            _selectEpisode(
+              initialLine,
+              matchedIdx,
+              ep,
+              startPosition: resumePos,
+            ),
+          );
+          return;
+        }
+      }
+
+      // 2) 无历史记录时自动播放当前线路第一集可播直链，减少用户二次点击。
+      if (widget.autoPlayOnOpen) {
+        final firstIdx = line.episodes.indexWhere((ep) => ep.isDirectStream);
+        if (firstIdx >= 0) {
+          unawaited(
+            _selectEpisode(
+              initialLine,
+              firstIdx,
+              line.episodes[firstIdx],
+            ),
+          );
         }
       }
     } catch (e) {
@@ -175,18 +212,20 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
   void _playAdjacent(int step) {
     final detail = _detail;
-    final currentEp = _selectedEpisodeIndex;
-    if (detail == null || currentEp == null) return;
-    final targetIdx =
-        _findAdjacentPlayableEpisode(_selectedLineIndex, currentEp, step);
+    final currentLine = _playingLineIndex;
+    final currentEp = _playingEpisodeIndex;
+    if (detail == null || currentLine == null || currentEp == null) return;
+    final targetIdx = _findAdjacentPlayableEpisode(currentLine, currentEp, step);
     if (targetIdx == null) return;
-    final targetEp = detail.playSources[_selectedLineIndex].episodes[targetIdx];
-    unawaited(_selectEpisode(targetIdx, targetEp, forceFromStart: true));
+    final targetEp = detail.playSources[currentLine].episodes[targetIdx];
+    unawaited(
+      _selectEpisode(currentLine, targetIdx, targetEp, forceFromStart: true),
+    );
   }
 
   void _handleEpisodeCompleted(int lineIndex, int epIndex) {
     if (!mounted || !widget.settingsController.autoPlayNext) return;
-    if (_selectedLineIndex != lineIndex || _selectedEpisodeIndex != epIndex) {
+    if (_playingLineIndex != lineIndex || _playingEpisodeIndex != epIndex) {
       return;
     }
     final detail = _detail;
@@ -199,6 +238,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
     final nextEp = detail.playSources[lineIndex].episodes[nextIdx];
     unawaited(
       _selectEpisode(
+        lineIndex,
         nextIdx,
         nextEp,
         forceFromStart: true,
@@ -230,6 +270,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       lineName: line.name,
       episodeIndex: epIndex,
       episodeTitle: episode.title,
+      episodeId: episode.resumeId,
       positionMs: position.inMilliseconds,
       durationMs: duration.inMilliseconds,
       updatedAt: DateTime.now(),
@@ -239,6 +280,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
   }
 
   Future<void> _selectEpisode(
+    int lineIndex,
     int epIndex,
     PlayEpisode episode, {
     Duration? startPosition,
@@ -254,21 +296,23 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
     final detail = _detail;
     if (detail == null || detail.playSources.isEmpty) return;
-    final lineIndex = _selectedLineIndex.clamp(0, detail.playSources.length - 1);
-    final activeLine = detail.playSources[lineIndex];
+    final safeLine = lineIndex.clamp(0, detail.playSources.length - 1);
+    final activeLine = detail.playSources[safeLine];
 
-    // 未指定起点且尚未在本次页面播放过时，若点击的正是上次未看完的集数，自动断点续播。
     var effectiveStart = startPosition;
     if (!forceFromStart &&
         effectiveStart == null &&
         !_hasPlayedInSession &&
         widget.settingsController.resumePlayback) {
       final saved = _savedHistory;
-      if (saved != null &&
-          saved.canResume &&
-          saved.episodeIndex == epIndex &&
-          (saved.lineName == activeLine.name || saved.lineIndex == lineIndex)) {
-        effectiveStart = saved.position;
+      if (saved != null && saved.canResume) {
+        final sameById =
+            saved.episodeId.isNotEmpty && saved.episodeId == episode.resumeId;
+        final sameByIndex = saved.episodeIndex == epIndex &&
+            (saved.lineName == activeLine.name || saved.lineIndex == safeLine);
+        if (sameById || sameByIndex) {
+          effectiveStart = saved.position;
+        }
       }
     }
 
@@ -278,7 +322,9 @@ class _VodDetailPageState extends State<VodDetailPage> {
             : null);
 
     setState(() {
-      _selectedEpisodeIndex = epIndex;
+      _selectedLineIndex = safeLine;
+      _playingLineIndex = safeLine;
+      _playingEpisodeIndex = epIndex;
       _hasPlayedInSession = true;
       _episodeHint = resumeHint;
     });
@@ -292,28 +338,29 @@ class _VodDetailPageState extends State<VodDetailPage> {
       rate: widget.settingsController.playbackSpeed,
       callbackOwner: _callbackOwner,
       onProgress: (pos, dur) => _persistHistory(
-        lineIndex: lineIndex,
+        lineIndex: safeLine,
         line: activeLine,
         epIndex: epIndex,
         episode: episode,
         position: pos,
         duration: dur,
       ),
-      onCompleted: () => _handleEpisodeCompleted(lineIndex, epIndex),
+      onCompleted: () => _handleEpisodeCompleted(safeLine, epIndex),
     );
 
     if (ok && mounted) {
+      final prevDuration = _savedHistory != null &&
+              _savedHistory!.episodeIndex == epIndex &&
+              _savedHistory!.lineIndex == safeLine
+          ? _savedHistory!.duration
+          : Duration.zero;
       await _persistHistory(
-        lineIndex: lineIndex,
+        lineIndex: safeLine,
         line: activeLine,
         epIndex: epIndex,
         episode: episode,
         position: effectiveStart ?? Duration.zero,
-        duration: _savedHistory != null &&
-                _savedHistory!.episodeIndex == epIndex &&
-                _savedHistory!.lineIndex == lineIndex
-            ? _savedHistory!.duration
-            : Duration.zero,
+        duration: prevDuration,
       );
     }
   }
@@ -348,15 +395,15 @@ class _VodDetailPageState extends State<VodDetailPage> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final vodId = _detail?.id ?? widget.summary.id;
+    final currentLine = _playingLineIndex;
+    final currentEp = _playingEpisodeIndex;
 
-    final hasPrev = _selectedEpisodeIndex != null &&
-        _findAdjacentPlayableEpisode(
-                _selectedLineIndex, _selectedEpisodeIndex!, -1) !=
-            null;
-    final hasNext = _selectedEpisodeIndex != null &&
-        _findAdjacentPlayableEpisode(
-                _selectedLineIndex, _selectedEpisodeIndex!, 1) !=
-            null;
+    final hasPrev = currentLine != null &&
+        currentEp != null &&
+        _findAdjacentPlayableEpisode(currentLine, currentEp, -1) != null;
+    final hasNext = currentLine != null &&
+        currentEp != null &&
+        _findAdjacentPlayableEpisode(currentLine, currentEp, 1) != null;
 
     return PlayerKeyboardScope(
       videoKey: _videoKey,
@@ -366,7 +413,11 @@ class _VodDetailPageState extends State<VodDetailPage> {
       onNextEpisode: hasNext ? () => _playAdjacent(1) : null,
       child: Scaffold(
         appBar: AppBar(
-          title: Text(_detail?.name ?? widget.summary.name),
+          title: Text(
+            _detail?.name ?? widget.summary.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
           actions: [
             ListenableBuilder(
               listenable: widget.favoritesRepository,
@@ -385,6 +436,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                 );
               },
             ),
+            const SizedBox(width: 6),
           ],
         ),
         body: _loading
@@ -426,14 +478,18 @@ class _VodDetailPageState extends State<VodDetailPage> {
                       );
                       final resumeBanner =
                           _buildResumeBanner(detail, theme, colorScheme);
-                      final selectorPanel =
-                          _buildLineAndEpisodePanel(detail, theme, colorScheme);
+                      final selectorPanel = _buildLineAndEpisodePanel(
+                        detail,
+                        theme,
+                        colorScheme,
+                        narrowColumns: constraints.maxWidth < 360 ? 3 : 4,
+                      );
                       final metaPanel =
                           _buildMetadataPanel(detail, theme, colorScheme);
 
                       if (isWide) {
                         return SingleChildScrollView(
-                          padding: const EdgeInsets.all(20),
+                          padding: const EdgeInsets.all(22),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -453,7 +509,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                                   ],
                                 ),
                               ),
-                              const SizedBox(width: 16),
+                              const SizedBox(width: 18),
                               Expanded(
                                 flex: 2,
                                 child: selectorPanel,
@@ -464,7 +520,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                       }
 
                       return SingleChildScrollView(
-                        padding: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.all(14),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
@@ -497,18 +553,16 @@ class _VodDetailPageState extends State<VodDetailPage> {
     }
     final safeLineIdx = _resolveInitialLineIndex(detail, saved);
     final line = detail.playSources[safeLineIdx];
-    if (saved.episodeIndex < 0 || saved.episodeIndex >= line.episodes.length) {
-      return null;
-    }
-    final ep = line.episodes[saved.episodeIndex];
-    if (!ep.isDirectStream) return null;
+    final matchedIdx = _resolveHistoryEpisodeIndex(line, saved);
+    if (matchedIdx == null) return null;
+    final ep = line.episodes[matchedIdx];
 
     final progressText = saved.canResume
         ? '上次看到：${ep.title} · ${formatPlaybackDuration(saved.position)}'
         : '上次观看：${ep.title}';
 
     return Card(
-      color: colorScheme.secondaryContainer.withValues(alpha: 0.45),
+      color: colorScheme.primary.withValues(alpha: 0.1),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: Wrap(
@@ -536,10 +590,10 @@ class _VodDetailPageState extends State<VodDetailPage> {
               children: [
                 FilledButton.tonalIcon(
                   onPressed: () {
-                    setState(() => _selectedLineIndex = safeLineIdx);
                     unawaited(
                       _selectEpisode(
-                        saved.episodeIndex,
+                        safeLineIdx,
+                        matchedIdx,
                         ep,
                         startPosition:
                             widget.settingsController.resumePlayback &&
@@ -555,10 +609,10 @@ class _VodDetailPageState extends State<VodDetailPage> {
                 if (saved.canResume)
                   TextButton(
                     onPressed: () {
-                      setState(() => _selectedLineIndex = safeLineIdx);
                       unawaited(
                         _selectEpisode(
-                          saved.episodeIndex,
+                          safeLineIdx,
+                          matchedIdx,
                           ep,
                           forceFromStart: true,
                         ),
@@ -577,8 +631,9 @@ class _VodDetailPageState extends State<VodDetailPage> {
   Widget _buildLineAndEpisodePanel(
     VodDetail detail,
     ThemeData theme,
-    ColorScheme colorScheme,
-  ) {
+    ColorScheme colorScheme, {
+    required int narrowColumns,
+  }) {
     if (detail.playSources.isEmpty) {
       return Card(
         child: Padding(
@@ -595,6 +650,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
     final safeIndex = _selectedLineIndex.clamp(0, detail.playSources.length - 1);
     final activeLine = detail.playSources[safeIndex];
+    final episodeCount = activeLine.episodes.length;
 
     return Card(
       child: Padding(
@@ -602,28 +658,61 @@ class _VodDetailPageState extends State<VodDetailPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              alignment: WrapAlignment.spaceBetween,
               children: [
-                Expanded(
-                  child: Text(
-                    '线路与选集',
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '线路与选集',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '共 $episodeCount 集',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ),
-                ListenableBuilder(
-                  listenable: widget.settingsController,
-                  builder: (context, _) {
-                    final autoNext = widget.settingsController.autoPlayNext;
-                    return FilterChip(
-                      label: const Text('自动连播'),
-                      selected: autoNext,
-                      visualDensity: VisualDensity.compact,
-                      onSelected: (v) =>
-                          unawaited(widget.settingsController.setAutoPlayNext(v)),
-                    );
-                  },
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (episodeCount > 1)
+                      TextButton.icon(
+                        key: const ValueKey('episode_reverse_toggle'),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        onPressed: () =>
+                            setState(() => _reverseOrder = !_reverseOrder),
+                        icon: const Icon(Icons.swap_vert_rounded, size: 17),
+                        label: Text(_reverseOrder ? '倒序' : '正序'),
+                      ),
+                    const SizedBox(width: 4),
+                    ListenableBuilder(
+                      listenable: widget.settingsController,
+                      builder: (context, _) {
+                        final autoNext = widget.settingsController.autoPlayNext;
+                        return FilterChip(
+                          label: const Text('自动连播'),
+                          selected: autoNext,
+                          visualDensity: VisualDensity.compact,
+                          onSelected: (v) => unawaited(
+                            widget.settingsController.setAutoPlayNext(v),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -636,43 +725,57 @@ class _VodDetailPageState extends State<VodDetailPage> {
                 ),
               ),
             ],
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (var i = 0; i < detail.playSources.length; i++)
-                  ChoiceChip(
-                    label: Text(
-                      detail.playSources[i].isNonDirectLine
-                          ? '${detail.playSources[i].name}（非直链）'
-                          : detail.playSources[i].name,
+            if (detail.playSources.length > 1) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (var i = 0; i < detail.playSources.length; i++)
+                    ChoiceChip(
+                      label: Text(
+                        detail.playSources[i].isNonDirectLine
+                            ? '${detail.playSources[i].name}（非直链）'
+                            : detail.playSources[i].name,
+                      ),
+                      selected: i == safeIndex,
+                      onSelected: (_) {
+                        setState(() {
+                          _selectedLineIndex = i;
+                          _episodeHint = detail.playSources[i].isNonDirectLine
+                              ? '非标准直链，暂不支持播放'
+                              : null;
+                        });
+                      },
                     ),
-                    selected: i == safeIndex,
-                    onSelected: (_) {
-                      setState(() {
-                        _selectedLineIndex = i;
-                        _selectedEpisodeIndex = null;
-                        _episodeHint = detail.playSources[i].isNonDirectLine
-                            ? '非标准直链，暂不支持播放'
-                            : null;
-                      });
-                    },
-                  ),
-              ],
-            ),
-            const Divider(height: 24),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (var j = 0; j < activeLine.episodes.length; j++)
-                  _EpisodeButton(
-                    episode: activeLine.episodes[j],
-                    selected: _selectedEpisodeIndex == j,
-                    onTap: () => _selectEpisode(j, activeLine.episodes[j]),
-                  ),
-              ],
+                ],
+              ),
+            ],
+            const Divider(height: 22),
+            // 吸收 HGhubX 4 列紧凑选集网格，支持一键倒序。
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: narrowColumns,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                childAspectRatio: 2.35,
+              ),
+              itemCount: episodeCount,
+              itemBuilder: (context, displayIdx) {
+                final realIdx = _reverseOrder
+                    ? (episodeCount - 1 - displayIdx)
+                    : displayIdx;
+                final ep = activeLine.episodes[realIdx];
+                final isSelected = _playingLineIndex == safeIndex &&
+                    _playingEpisodeIndex == realIdx;
+                return _EpisodeGridTile(
+                  episode: ep,
+                  selected: isSelected,
+                  onTap: () => _selectEpisode(safeIndex, realIdx, ep),
+                );
+              },
             ),
           ],
         ),
@@ -701,11 +804,10 @@ class _VodDetailPageState extends State<VodDetailPage> {
                   url: detail.pic,
                   allowLan: allowLan,
                   width: 96,
-                  height: 132,
+                  height: 134,
                   fit: BoxFit.cover,
                   fallback: ColoredBox(
-                    color: colorScheme.surfaceContainerHighest
-                        .withValues(alpha: 0.55),
+                    color: colorScheme.surfaceContainerHigh,
                     child: Icon(
                       Icons.movie_outlined,
                       color:
@@ -792,8 +894,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
   }
 }
 
-class _EpisodeButton extends StatelessWidget {
-  const _EpisodeButton({
+class _EpisodeGridTile extends StatelessWidget {
+  const _EpisodeGridTile({
     required this.episode,
     required this.selected,
     required this.onTap,
@@ -805,20 +907,52 @@ class _EpisodeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final label = episode.isDirectStream
-        ? episode.title
-        : '${episode.title}（非直链）';
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final playable = episode.isDirectStream;
 
-    if (selected && episode.isDirectStream) {
-      return FilledButton(
-        onPressed: onTap,
-        child: Text(label),
-      );
+    final Color bgColor;
+    final Color fgColor;
+    final Color borderColor;
+    if (!playable) {
+      bgColor = colorScheme.surfaceContainerHigh.withValues(alpha: 0.45);
+      fgColor = colorScheme.onSurfaceVariant.withValues(alpha: 0.5);
+      borderColor = colorScheme.outlineVariant;
+    } else if (selected) {
+      bgColor = colorScheme.primary;
+      fgColor = colorScheme.onPrimary;
+      borderColor = colorScheme.primary;
+    } else {
+      bgColor = colorScheme.surfaceContainerHigh;
+      fgColor = colorScheme.onSurface;
+      borderColor = colorScheme.outlineVariant;
     }
 
-    return OutlinedButton(
-      onPressed: onTap,
-      child: Text(label),
+    return Material(
+      color: bgColor,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(8),
+        side: BorderSide(color: borderColor),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: Center(
+            child: Text(
+              episode.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: fgColor,
+                fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

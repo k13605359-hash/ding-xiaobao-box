@@ -1,59 +1,149 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+import 'dart:convert';
 
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../core/security/log_sanitizer.dart';
 import '../../core/security/security_guard.dart';
 import '../../data/models/video_source.dart';
+import '../../data/parsers/subscription_parser.dart';
 import '../../data/repositories/source_repository.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
 
-/// 源管理页：支持标准 JSON 接口与 M3U/M3U8（URL / 粘贴内容 / 本地文件）增删改查、测试连通与局域网隔离控制。
-class SourcesPage extends StatelessWidget {
+/// 视频源管理页（100% 聚焦标准 JSON 协议）：
+/// - 添加单个标准 JSON 接口源（支持实时连通性测速）
+/// - 批量导入订阅清单（支持远程链接 / 明文 JSON / Base64 / Base58 / 本地 .json 文件，
+///   兼容 MoonTV `api_site` 与 TVBox `sites type:1`，自动跳过非标准/JS 爬虫，带并发测速与勾选预览）
+/// - 局域网源隔离总开关（默认关闭）
+class SourcesPage extends StatefulWidget {
   const SourcesPage({
     super.key,
     required this.sourceRepository,
     required this.settingsController,
     required this.vodService,
+    this.openBatchImportSignal,
   });
 
   final SourceRepository sourceRepository;
   final AppSettingsController settingsController;
   final VodService vodService;
+  final ValueNotifier<int>? openBatchImportSignal;
 
-  Future<void> _openEditor(
-    BuildContext context, {
-    required VideoSourceType initialType,
-    VideoSource? existing,
-  }) async {
+  @override
+  State<SourcesPage> createState() => _SourcesPageState();
+}
+
+class _SourcesPageState extends State<SourcesPage> {
+  final Map<String, String> _quickTestMessages = {};
+  final Set<String> _testingIds = {};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.openBatchImportSignal?.addListener(_handleExternalBatchImport);
+  }
+
+  @override
+  void dispose() {
+    widget.openBatchImportSignal?.removeListener(_handleExternalBatchImport);
+    super.dispose();
+  }
+
+  void _handleExternalBatchImport() {
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_openBatchImportDialog());
+      }
+    });
+  }
+
+  Future<void> _openEditor({VideoSource? existing}) async {
     final result = await showDialog<VideoSource>(
       context: context,
       barrierDismissible: false,
       builder: (context) => _SourceEditorDialog(
-        initialType: existing?.type ?? initialType,
         existing: existing,
-        allowLan: settingsController.allowLanSources,
-        vodService: vodService,
+        allowLan: widget.settingsController.allowLanSources,
+        vodService: widget.vodService,
       ),
     );
-    if (result == null) {
-      return;
-    }
+    if (result == null) return;
     if (existing != null) {
-      vodService.clearCache(existing.id);
-      await sourceRepository.updateSource(result);
+      widget.vodService.clearCache(existing.id);
+      await widget.sourceRepository.updateSource(result);
     } else {
-      await sourceRepository.addSource(result);
-      if (settingsController.activeSourceId == null ||
-          sourceRepository.findById(settingsController.activeSourceId) ==
+      await widget.sourceRepository.addSource(result);
+      if (widget.settingsController.activeSourceId == null ||
+          widget.sourceRepository
+                  .findById(widget.settingsController.activeSourceId) ==
               null) {
-        await settingsController.setActiveSourceId(result.id);
+        await widget.settingsController.setActiveSourceId(result.id);
       }
     }
   }
 
-  Future<void> _confirmDelete(
-    BuildContext context,
-    VideoSource source,
-  ) async {
+  Future<void> _openBatchImportDialog() async {
+    final imported = await showDialog<List<VideoSource>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => _BatchSubscriptionDialog(
+        allowLan: widget.settingsController.allowLanSources,
+        existingUrlKeys: widget.sourceRepository.existingUrlKeys,
+        vodService: widget.vodService,
+      ),
+    );
+    if (imported == null || imported.isEmpty) return;
+
+    final added = await widget.sourceRepository.addSources(imported);
+    if (added > 0 &&
+        (widget.settingsController.activeSourceId == null ||
+            widget.sourceRepository
+                    .findById(widget.settingsController.activeSourceId) ==
+                null)) {
+      await widget.settingsController
+          .setActiveSourceId(widget.sourceRepository.sources.first.id);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added > 0
+              ? '批量导入完成：成功新增 $added 个标准 JSON 视频源。'
+              : '所选视频源均已存在，未重复添加。',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _quickTest(VideoSource source) async {
+    setState(() {
+      _testingIds.add(source.id);
+      _quickTestMessages[source.id] = '正在检测…';
+    });
+    try {
+      final msg = await widget.vodService.testSource(
+        source,
+        allowLan: widget.settingsController.allowLanSources,
+      );
+      if (!mounted) return;
+      setState(() {
+        _testingIds.remove(source.id);
+        _quickTestMessages[source.id] = msg;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _testingIds.remove(source.id);
+        _quickTestMessages[source.id] = '检测失败：$e';
+      });
+    }
+  }
+
+  Future<void> _confirmDelete(VideoSource source) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -71,16 +161,14 @@ class SourcesPage extends StatelessWidget {
         ],
       ),
     );
-    if (confirmed != true) {
-      return;
-    }
-    vodService.clearCache(source.id);
-    await sourceRepository.deleteSource(source.id);
-    if (settingsController.activeSourceId == source.id) {
-      final next = sourceRepository.sources.isNotEmpty
-          ? sourceRepository.sources.first.id
+    if (confirmed != true) return;
+    widget.vodService.clearCache(source.id);
+    await widget.sourceRepository.deleteSource(source.id);
+    if (widget.settingsController.activeSourceId == source.id) {
+      final next = widget.sourceRepository.sources.isNotEmpty
+          ? widget.sourceRepository.sources.first.id
           : null;
-      await settingsController.setActiveSourceId(next);
+      await widget.settingsController.setActiveSourceId(next);
     }
   }
 
@@ -90,13 +178,15 @@ class SourcesPage extends StatelessWidget {
     final colorScheme = theme.colorScheme;
 
     return ListenableBuilder(
-      listenable: Listenable.merge([sourceRepository, settingsController]),
+      listenable:
+          Listenable.merge([widget.sourceRepository, widget.settingsController]),
       builder: (context, _) {
-        final sources = sourceRepository.sources;
-        final activeId = settingsController.activeSourceId;
-        final allowLan = settingsController.allowLanSources;
+        final sources = widget.sourceRepository.sources;
+        final activeId = widget.settingsController.activeSourceId;
+        final allowLan = widget.settingsController.allowLanSources;
 
         return SingleChildScrollView(
+          primary: false,
           padding: const EdgeInsets.all(20),
           child: Center(
             child: ConstrainedBox(
@@ -105,28 +195,43 @@ class SourcesPage extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
-                    '源管理',
+                    '视频源',
                     style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w800,
                     ),
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '本软件不内置任何视频源，仅做纯数据协议解析（不执行外部脚本/爬虫/JS 沙箱）。全部配置仅保存在本机。',
+                    '仅做标准 JSON 纯数据协议解析（不内置片源、不执行任何 JS/JAR 外部脚本插件）。所有配置仅保存在本机。',
                     style: theme.textTheme.bodyMedium?.copyWith(
                       color: colorScheme.onSurfaceVariant,
                     ),
                   ),
                   const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _openBatchImportDialog,
+                        icon: const Icon(Icons.playlist_add_rounded),
+                        label: const Text('批量导入订阅清单'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: () => _openEditor(),
+                        icon: const Icon(Icons.add_link_rounded),
+                        label: const Text('添加单个 JSON 源'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
                   Card(
                     child: SwitchListTile(
                       value: allowLan,
                       onChanged: (value) =>
-                          settingsController.setAllowLanSources(value),
+                          widget.settingsController.setAllowLanSources(value),
                       secondary: Icon(
-                        allowLan
-                            ? Icons.lan_outlined
-                            : Icons.shield_outlined,
+                        allowLan ? Icons.lan_outlined : Icons.shield_outlined,
                       ),
                       title: const Text('允许局域网源（默认关闭）'),
                       subtitle: const Text(
@@ -135,55 +240,33 @@ class SourcesPage extends StatelessWidget {
                       ),
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: () => _openEditor(
-                          context,
-                          initialType: VideoSourceType.standardJson,
-                        ),
-                        icon: const Icon(Icons.data_object_rounded),
-                        label: const Text('添加标准 JSON 源'),
-                      ),
-                      FilledButton.tonalIcon(
-                        onPressed: () => _openEditor(
-                          context,
-                          initialType: VideoSourceType.m3uPlaylist,
-                        ),
-                        icon: const Icon(Icons.playlist_play_rounded),
-                        label: const Text('导入 M3U / M3U8 源'),
-                      ),
-                    ],
-                  ),
                   const SizedBox(height: 16),
                   if (sources.isEmpty)
                     Card(
                       child: Padding(
-                        padding: const EdgeInsets.all(28),
+                        padding: const EdgeInsets.all(30),
                         child: Column(
                           children: [
                             Icon(
                               Icons.subscriptions_outlined,
-                              size: 44,
+                              size: 46,
                               color: colorScheme.onSurfaceVariant
                                   .withValues(alpha: 0.65),
                             ),
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 12),
                             Text(
                               '尚未添加任何视频源',
                               style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w600,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              '请点击上方按钮添加符合标准协议的 JSON 接口，或导入 M3U / M3U8 播放列表。',
+                              '支持单个标准 MacCMS v10 JSON 接口，也支持一键粘贴 MoonTV / TVBox 批量 JSON 或 Base64 订阅清单。',
                               textAlign: TextAlign.center,
                               style: theme.textTheme.bodySmall?.copyWith(
                                 color: colorScheme.onSurfaceVariant,
+                                height: 1.55,
                               ),
                             ),
                           ],
@@ -195,14 +278,13 @@ class SourcesPage extends StatelessWidget {
                       _SourceCard(
                         source: source,
                         isActive: source.id == activeId,
-                        onSetActive: () =>
-                            settingsController.setActiveSourceId(source.id),
-                        onEdit: () => _openEditor(
-                          context,
-                          initialType: source.type,
-                          existing: source,
-                        ),
-                        onDelete: () => _confirmDelete(context, source),
+                        testing: _testingIds.contains(source.id),
+                        testMessage: _quickTestMessages[source.id],
+                        onSetActive: () => widget.settingsController
+                            .setActiveSourceId(source.id),
+                        onTest: () => _quickTest(source),
+                        onEdit: () => _openEditor(existing: source),
+                        onDelete: () => _confirmDelete(source),
                       ),
                       const SizedBox(height: 10),
                     ],
@@ -220,14 +302,20 @@ class _SourceCard extends StatelessWidget {
   const _SourceCard({
     required this.source,
     required this.isActive,
+    required this.testing,
+    required this.testMessage,
     required this.onSetActive,
+    required this.onTest,
     required this.onEdit,
     required this.onDelete,
   });
 
   final VideoSource source;
   final bool isActive;
+  final bool testing;
+  final String? testMessage;
   final VoidCallback onSetActive;
+  final VoidCallback onTest;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
 
@@ -235,11 +323,10 @@ class _SourceCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isJson = source.type == VideoSourceType.standardJson;
 
     return Card(
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         side: BorderSide(
           color: isActive ? colorScheme.primary : colorScheme.outlineVariant,
           width: isActive ? 1.5 : 1,
@@ -256,24 +343,28 @@ class _SourceCard extends StatelessWidget {
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Icon(
-                  isJson ? Icons.data_object_rounded : Icons.playlist_play_rounded,
+                  Icons.data_object_rounded,
                   size: 20,
                   color: colorScheme.primary,
                 ),
                 Text(
                   source.name,
                   style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                Chip(
-                  label: Text(isJson ? 'JSON' : 'M3U'),
+                const Chip(
+                  label: Text('JSON'),
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 if (isActive)
                   Chip(
-                    avatar: const Icon(Icons.check_circle_rounded, size: 16),
+                    avatar: Icon(
+                      Icons.check_circle_rounded,
+                      size: 16,
+                      color: colorScheme.primary,
+                    ),
                     label: const Text('当前源'),
                     visualDensity: VisualDensity.compact,
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -287,6 +378,17 @@ class _SourceCard extends StatelessWidget {
                 color: colorScheme.onSurfaceVariant,
               ),
             ),
+            if (testMessage != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                testMessage!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: testMessage!.startsWith('检测失败')
+                      ? colorScheme.error
+                      : colorScheme.primary,
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
@@ -298,6 +400,11 @@ class _SourceCard extends StatelessWidget {
                     icon: const Icon(Icons.radio_button_checked, size: 16),
                     label: const Text('设为当前'),
                   ),
+                OutlinedButton.icon(
+                  onPressed: testing ? null : onTest,
+                  icon: const Icon(Icons.network_check_rounded, size: 16),
+                  label: Text(testing ? '测速中…' : '测速'),
+                ),
                 OutlinedButton.icon(
                   onPressed: onEdit,
                   icon: const Icon(Icons.edit_outlined, size: 16),
@@ -317,15 +424,14 @@ class _SourceCard extends StatelessWidget {
   }
 }
 
+/// 单个标准 JSON 视频源编辑弹窗。
 class _SourceEditorDialog extends StatefulWidget {
   const _SourceEditorDialog({
-    required this.initialType,
     this.existing,
     required this.allowLan,
     required this.vodService,
   });
 
-  final VideoSourceType initialType;
   final VideoSource? existing;
   final bool allowLan;
   final VodService vodService;
@@ -335,17 +441,10 @@ class _SourceEditorDialog extends StatefulWidget {
 }
 
 class _SourceEditorDialogState extends State<_SourceEditorDialog> {
-  late final VideoSourceType _type = widget.initialType;
-  late M3uInputMode _m3uMode = widget.existing?.m3uInputMode ?? M3uInputMode.url;
-
   late final TextEditingController _nameController =
       TextEditingController(text: widget.existing?.name ?? '');
   late final TextEditingController _urlController =
       TextEditingController(text: widget.existing?.url ?? '');
-  late final TextEditingController _inlineController =
-      TextEditingController(text: widget.existing?.inlineContent ?? '');
-  late final TextEditingController _filePathController =
-      TextEditingController(text: widget.existing?.localFilePath ?? '');
 
   String? _validationError;
   String? _testMessage;
@@ -355,8 +454,6 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
   void dispose() {
     _nameController.dispose();
     _urlController.dispose();
-    _inlineController.dispose();
-    _filePathController.dispose();
     super.dispose();
   }
 
@@ -366,96 +463,29 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       setState(() => _validationError = '请填写视频源名称。');
       return null;
     }
-
-    if (_type == VideoSourceType.standardJson) {
-      final url = _urlController.text.trim();
-      final check = SecurityGuard.checkUrl(url, allowLan: widget.allowLan);
-      if (!check.allowed) {
-        setState(() => _validationError = check.message);
-        return null;
-      }
-      setState(() => _validationError = null);
-      return VideoSource(
-        id: widget.existing?.id ??
-            'src_${DateTime.now().microsecondsSinceEpoch}',
-        name: name,
-        type: VideoSourceType.standardJson,
-        url: url,
-        createdAt: widget.existing?.createdAt ?? DateTime.now(),
-      );
+    final url = _urlController.text.trim();
+    final check = SecurityGuard.checkUrl(url, allowLan: widget.allowLan);
+    if (!check.allowed) {
+      setState(() => _validationError = check.message);
+      return null;
     }
-
-    // M3U / M3U8 模式校验。
-    switch (_m3uMode) {
-      case M3uInputMode.url:
-        final url = _urlController.text.trim();
-        final check = SecurityGuard.checkUrl(url, allowLan: widget.allowLan);
-        if (!check.allowed) {
-          setState(() => _validationError = check.message);
-          return null;
-        }
-        setState(() => _validationError = null);
-        return VideoSource(
-          id: widget.existing?.id ??
-              'src_${DateTime.now().microsecondsSinceEpoch}',
-          name: name,
-          type: VideoSourceType.m3uPlaylist,
-          m3uInputMode: M3uInputMode.url,
-          url: url,
-          createdAt: widget.existing?.createdAt ?? DateTime.now(),
-        );
-      case M3uInputMode.inlineText:
-        final content = _inlineController.text.trim();
-        if (content.isEmpty) {
-          setState(() => _validationError = '请粘贴 M3U / M3U8 列表内容。');
-          return null;
-        }
-        setState(() => _validationError = null);
-        return VideoSource(
-          id: widget.existing?.id ??
-              'src_${DateTime.now().microsecondsSinceEpoch}',
-          name: name,
-          type: VideoSourceType.m3uPlaylist,
-          m3uInputMode: M3uInputMode.inlineText,
-          inlineContent: content,
-          createdAt: widget.existing?.createdAt ?? DateTime.now(),
-        );
-      case M3uInputMode.localFile:
-        final path = _filePathController.text.trim();
-        if (SecurityGuard.isUncOrDevicePath(path)) {
-          setState(
-            () => _validationError =
-                '出于安全考虑，不支持网络共享（UNC）或设备路径，请选择本机磁盘上的 .m3u 或 .m3u8 文件。',
-          );
-          return null;
-        }
-        final lower = path.toLowerCase();
-        if (path.isEmpty ||
-            (!lower.endsWith('.m3u') && !lower.endsWith('.m3u8'))) {
-          setState(() => _validationError = '请输入合法的本地 .m3u 或 .m3u8 文件路径。');
-          return null;
-        }
-        setState(() => _validationError = null);
-        return VideoSource(
-          id: widget.existing?.id ??
-              'src_${DateTime.now().microsecondsSinceEpoch}',
-          name: name,
-          type: VideoSourceType.m3uPlaylist,
-          m3uInputMode: M3uInputMode.localFile,
-          localFilePath: path,
-          createdAt: widget.existing?.createdAt ?? DateTime.now(),
-        );
-    }
+    setState(() => _validationError = null);
+    return VideoSource(
+      id: widget.existing?.id ??
+          'src_${DateTime.now().microsecondsSinceEpoch}',
+      name: name,
+      type: VideoSourceType.standardJson,
+      url: url,
+      createdAt: widget.existing?.createdAt ?? DateTime.now(),
+    );
   }
 
   Future<void> _testDraft() async {
     final draft = _buildDraft();
-    if (draft == null) {
-      return;
-    }
+    if (draft == null) return;
     setState(() {
       _testing = true;
-      _testMessage = '正在检测…';
+      _testMessage = '正在检测连通性…';
     });
     try {
       final summary = await widget.vodService.testSource(
@@ -478,18 +508,13 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final isJson = _type == VideoSourceType.standardJson;
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
     return AlertDialog(
-      title: Text(
-        widget.existing != null
-            ? '编辑视频源'
-            : (isJson ? '添加标准 JSON 源' : '导入 M3U / M3U8 源'),
-      ),
+      title: Text(widget.existing != null ? '编辑视频源' : '添加单个标准 JSON 源'),
       content: SizedBox(
-        width: 520,
+        width: 500,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -500,68 +525,17 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
                 decoration: const InputDecoration(
                   labelText: '源名称',
                   hintText: '例如：公开测试目录',
-                  border: OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 12),
-              if (!isJson) ...[
-                SegmentedButton<M3uInputMode>(
-                  segments: const [
-                    ButtonSegment(
-                      value: M3uInputMode.url,
-                      label: Text('URL 链接'),
-                    ),
-                    ButtonSegment(
-                      value: M3uInputMode.inlineText,
-                      label: Text('粘贴内容'),
-                    ),
-                    ButtonSegment(
-                      value: M3uInputMode.localFile,
-                      label: Text('本地文件'),
-                    ),
-                  ],
-                  selected: {_m3uMode},
-                  onSelectionChanged: (selection) {
-                    setState(() {
-                      _m3uMode = selection.first;
-                      _validationError = null;
-                    });
-                  },
+              TextField(
+                controller: _urlController,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                  labelText: '标准 JSON 接口地址',
+                  hintText: 'https://example.com/api.php/provide/vod',
                 ),
-                const SizedBox(height: 12),
-              ],
-              if (isJson || _m3uMode == M3uInputMode.url)
-                TextField(
-                  controller: _urlController,
-                  keyboardType: TextInputType.url,
-                  decoration: InputDecoration(
-                    labelText: isJson ? '标准 JSON 接口地址' : 'M3U / M3U8 链接地址',
-                    hintText: isJson
-                        ? 'https://example.com/api.php/provide/vod'
-                        : 'https://example.com/playlist.m3u8',
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
-              if (!isJson && _m3uMode == M3uInputMode.inlineText)
-                TextField(
-                  controller: _inlineController,
-                  maxLines: 6,
-                  decoration: const InputDecoration(
-                    labelText: '粘贴 M3U / M3U8 文本内容',
-                    hintText: '#EXTM3U\n#EXTINF:-1 group-title="示例",频道1\nhttps://example.com/live/1.m3u8',
-                    border: OutlineInputBorder(),
-                    alignLabelWithHint: true,
-                  ),
-                ),
-              if (!isJson && _m3uMode == M3uInputMode.localFile)
-                TextField(
-                  controller: _filePathController,
-                  decoration: const InputDecoration(
-                    labelText: '本地 .m3u / .m3u8 文件完整路径',
-                    hintText: '例如：D:\\videos\\list.m3u',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
+              ),
               if (_validationError != null) ...[
                 const SizedBox(height: 10),
                 Text(
@@ -576,9 +550,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
                 Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: colorScheme.surfaceContainerHighest.withValues(
-                      alpha: 0.5,
-                    ),
+                    color: colorScheme.surfaceContainerHigh,
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
@@ -612,6 +584,462 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
                 },
           child: const Text('保存'),
         ),
+      ],
+    );
+  }
+}
+
+/// 批量订阅清单导入弹窗（支持远程链接 / 明文 JSON / Base64 / Base58 / 本地 .json 文件 + 并发测速预览）。
+class _BatchSubscriptionDialog extends StatefulWidget {
+  const _BatchSubscriptionDialog({
+    required this.allowLan,
+    required this.existingUrlKeys,
+    required this.vodService,
+  });
+
+  final bool allowLan;
+  final Set<String> existingUrlKeys;
+  final VodService vodService;
+
+  @override
+  State<_BatchSubscriptionDialog> createState() =>
+      _BatchSubscriptionDialogState();
+}
+
+class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
+  final TextEditingController _urlController = TextEditingController();
+  final TextEditingController _contentController = TextEditingController();
+
+  bool _fetchingUrl = false;
+  bool _probing = false;
+  String? _errorText;
+  SubscriptionParseResult? _parsed;
+  final Set<int> _selectedIndices = {};
+  final Map<int, SubscriptionProbeStatus> _probeStatus = {};
+  final Map<int, String> _probeMessages = {};
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    _contentController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _fetchFromUrl() async {
+    final url = _urlController.text.trim();
+    if (url.isEmpty) {
+      setState(() => _errorText = '请先输入订阅链接（http:// 或 https://）。');
+      return;
+    }
+    setState(() {
+      _fetchingUrl = true;
+      _errorText = null;
+    });
+    try {
+      final text = await widget.vodService.fetchSubscriptionText(
+        url,
+        allowLan: widget.allowLan,
+      );
+      if (!mounted) return;
+      _contentController.text = text;
+      setState(() => _fetchingUrl = false);
+      _parseInput();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _fetchingUrl = false;
+        _errorText = '拉取订阅链接失败：$e';
+      });
+    }
+  }
+
+  Future<void> _pickLocalJsonFile() async {
+    try {
+      const group = XTypeGroup(
+        label: 'JSON / 订阅文本文件',
+        extensions: ['json', 'txt'],
+      );
+      final file = await openFile(acceptedTypeGroups: const [group]);
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      if (bytes.length > 5 * 1024 * 1024) {
+        if (!mounted) return;
+        setState(() => _errorText = '所选文件超过 5 MB 安全上限。');
+        return;
+      }
+      final text = utf8.decode(bytes, allowMalformed: true);
+      if (!mounted) return;
+      _contentController.text = text;
+      _parseInput();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorText = '读取本地文件失败：$e');
+    }
+  }
+
+  void _parseInput() {
+    setState(() => _errorText = null);
+    try {
+      final result = SubscriptionParser.parse(
+        _contentController.text,
+        allowLan: widget.allowLan,
+        existingUrlKeys: widget.existingUrlKeys,
+      );
+      _selectedIndices
+        ..clear()
+        ..addAll([
+          for (var i = 0; i < result.candidates.length; i++)
+            if (!result.candidates[i].alreadyExists) i,
+        ]);
+      _probeStatus.clear();
+      _probeMessages.clear();
+      setState(() => _parsed = result);
+    } catch (e) {
+      setState(() => _errorText = e.toString());
+    }
+  }
+
+  Future<void> _probeAllCandidates() async {
+    final parsed = _parsed;
+    if (parsed == null || _probing) return;
+
+    setState(() {
+      _probing = true;
+      for (var i = 0; i < parsed.candidates.length; i++) {
+        _probeStatus[i] = SubscriptionProbeStatus.checking;
+        _probeMessages[i] = '测速中…';
+      }
+    });
+
+    const maxConcurrency = 4;
+    var cursor = 0;
+
+    Future<void> worker() async {
+      while (mounted) {
+        final idx = cursor;
+        if (idx >= parsed.candidates.length) return;
+        cursor += 1;
+        final candidate = parsed.candidates[idx];
+        final res = await widget.vodService.probeSourceLatency(
+          candidate.url,
+          allowLan: widget.allowLan,
+        );
+        if (!mounted) return;
+        setState(() {
+          _probeStatus[idx] = res.ok
+              ? SubscriptionProbeStatus.ok
+              : SubscriptionProbeStatus.failed;
+          _probeMessages[idx] = res.message;
+        });
+      }
+    }
+
+    await Future.wait([
+      for (var w = 0; w < maxConcurrency; w++) worker(),
+    ]);
+    if (mounted) {
+      setState(() => _probing = false);
+    }
+  }
+
+  void _confirmImport() {
+    final parsed = _parsed;
+    if (parsed == null || _selectedIndices.isEmpty) return;
+    final now = DateTime.now();
+    final baseMicros = now.microsecondsSinceEpoch;
+    final selected = <VideoSource>[];
+    final sorted = _selectedIndices.toList()..sort();
+    for (var k = 0; k < sorted.length; k++) {
+      final candidate = parsed.candidates[sorted[k]];
+      selected.add(
+        candidate.toVideoSource(
+          id: 'sub_${baseMicros}_$k',
+          createdAt: now,
+        ),
+      );
+    }
+    Navigator.of(context).pop(selected);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final parsed = _parsed;
+
+    return AlertDialog(
+      title: Text(parsed == null ? '批量导入订阅清单' : '确认导入标准 JSON 源'),
+      content: SizedBox(
+        width: 600,
+        child: parsed == null
+            ? SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '支持 MoonTV（api_site）与 TVBox（sites 标准接口）的明文 JSON、Base64 或 Base58 订阅；'
+                      '自动跳过非标准接口与 JS/JAR 爬虫插件。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _urlController,
+                            keyboardType: TextInputType.url,
+                            decoration: const InputDecoration(
+                              labelText: '方式一：远程订阅链接（可选）',
+                              hintText: 'https://example.com/sub.json',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonal(
+                          onPressed: _fetchingUrl ? null : _fetchFromUrl,
+                          child: Text(_fetchingUrl ? '拉取中…' : '拉取链接'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final clip =
+                                await Clipboard.getData(Clipboard.kTextPlain);
+                            if (clip?.text != null && clip!.text!.isNotEmpty) {
+                              _contentController.text = clip.text!;
+                              setState(() => _errorText = null);
+                            }
+                          },
+                          icon: const Icon(Icons.content_paste_rounded,
+                              size: 16),
+                          label: const Text('从剪贴板粘贴'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _pickLocalJsonFile,
+                          icon: const Icon(Icons.file_open_outlined, size: 16),
+                          label: const Text('选择本地 .json 文件'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: _contentController,
+                      maxLines: 7,
+                      decoration: const InputDecoration(
+                        labelText: '方式二：直接粘贴 JSON / Base64 / Base58 订阅文本',
+                        hintText:
+                            '{"api_site":{"demo":{"name":"示例站","api":"https://example.com/api.php/provide/vod"}}}',
+                        alignLabelWithHint: true,
+                      ),
+                    ),
+                    if (_errorText != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        _errorText!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colorScheme.error,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Chip(
+                        label: Text(parsed.formatLabel),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      Text(
+                        '发现 ${parsed.candidates.length} 个标准 JSON 源',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      if (parsed.totalSkipped > 0)
+                        Text(
+                          '（已自动跳过 ${parsed.totalSkipped} 条非标准/重复/不安全项）',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: _probing ? null : _probeAllCandidates,
+                        icon: const Icon(Icons.speed_rounded, size: 16),
+                        label: Text(_probing ? '正在并发测速…' : '一键测速校验'),
+                      ),
+                      OutlinedButton(
+                        onPressed: () {
+                          setState(() {
+                            _selectedIndices
+                              ..clear()
+                              ..addAll([
+                                for (var i = 0;
+                                    i < parsed.candidates.length;
+                                    i++)
+                                  if (!parsed.candidates[i].alreadyExists) i,
+                              ]);
+                          });
+                        },
+                        child: const Text('全选新源'),
+                      ),
+                      if (_probeStatus.values
+                          .any((s) => s == SubscriptionProbeStatus.ok))
+                        OutlinedButton(
+                          onPressed: () {
+                            setState(() {
+                              _selectedIndices
+                                ..clear()
+                                ..addAll([
+                                  for (var i = 0;
+                                      i < parsed.candidates.length;
+                                      i++)
+                                    if (_probeStatus[i] ==
+                                            SubscriptionProbeStatus.ok &&
+                                        !parsed.candidates[i].alreadyExists)
+                                      i,
+                                ]);
+                            });
+                          },
+                          child: const Text('仅选测速可用'),
+                        ),
+                      TextButton(
+                        onPressed: () =>
+                            setState(() => _selectedIndices.clear()),
+                        child: const Text('取消全选'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 320),
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: parsed.candidates.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final item = parsed.candidates[index];
+                        final checked = _selectedIndices.contains(index);
+                        final status = _probeStatus[index] ??
+                            SubscriptionProbeStatus.idle;
+                        final probeMsg = _probeMessages[index];
+
+                        return CheckboxListTile(
+                          dense: true,
+                          value: checked,
+                          onChanged: (v) {
+                            setState(() {
+                              if (v == true) {
+                                _selectedIndices.add(index);
+                              } else {
+                                _selectedIndices.remove(index);
+                              }
+                            });
+                          },
+                          title: Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  item.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              if (item.alreadyExists) ...[
+                                const SizedBox(width: 6),
+                                Text(
+                                  '已存在',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          subtitle: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                LogSanitizer.sanitize(item.url),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                              if (probeMsg != null)
+                                Text(
+                                  probeMsg,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: status == SubscriptionProbeStatus.ok
+                                        ? const Color(0xFF22C55E)
+                                        : status ==
+                                                SubscriptionProbeStatus.failed
+                                            ? colorScheme.error
+                                            : colorScheme.primary,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+      ),
+      actions: [
+        if (parsed != null)
+          TextButton(
+            onPressed: _probing ? null : () => setState(() => _parsed = null),
+            child: const Text('返回修改'),
+          ),
+        TextButton(
+          onPressed: (_fetchingUrl || _probing)
+              ? null
+              : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        if (parsed == null)
+          FilledButton.icon(
+            onPressed: _fetchingUrl ? null : _parseInput,
+            icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+            label: const Text('解析清单'),
+          )
+        else
+          FilledButton.icon(
+            onPressed: _selectedIndices.isEmpty ? null : _confirmImport,
+            icon: const Icon(Icons.check_rounded, size: 18),
+            label: Text('导入已选 (${_selectedIndices.length})'),
+          ),
       ],
     );
   }

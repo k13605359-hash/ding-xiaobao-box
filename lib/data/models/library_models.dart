@@ -36,6 +36,7 @@ class WatchHistoryEntry {
     this.lineName = '',
     required this.episodeIndex,
     this.episodeTitle = '',
+    this.episodeId = '',
     this.positionMs = 0,
     this.durationMs = 0,
     required this.updatedAt,
@@ -52,6 +53,7 @@ class WatchHistoryEntry {
   final String lineName;
   final int episodeIndex;
   final String episodeTitle;
+  final String episodeId;
   final int positionMs;
   final int durationMs;
   final DateTime updatedAt;
@@ -86,6 +88,7 @@ class WatchHistoryEntry {
     String? lineName,
     int? episodeIndex,
     String? episodeTitle,
+    String? episodeId,
     int? positionMs,
     int? durationMs,
     DateTime? updatedAt,
@@ -102,6 +105,7 @@ class WatchHistoryEntry {
       lineName: lineName ?? this.lineName,
       episodeIndex: episodeIndex ?? this.episodeIndex,
       episodeTitle: episodeTitle ?? this.episodeTitle,
+      episodeId: episodeId ?? this.episodeId,
       positionMs: positionMs ?? this.positionMs,
       durationMs: durationMs ?? this.durationMs,
       updatedAt: updatedAt ?? this.updatedAt,
@@ -120,6 +124,7 @@ class WatchHistoryEntry {
         'lineName': lineName,
         'episodeIndex': episodeIndex,
         'episodeTitle': episodeTitle,
+        if (episodeId.isNotEmpty) 'episodeId': episodeId,
         'positionMs': positionMs,
         'durationMs': durationMs,
         'updatedAt': updatedAt.toIso8601String(),
@@ -142,6 +147,7 @@ class WatchHistoryEntry {
       lineName: _str(json['lineName'], maxLength: 200),
       episodeIndex: _int(json['episodeIndex']),
       episodeTitle: _str(json['episodeTitle'], maxLength: 300),
+      episodeId: _str(json['episodeId'], maxLength: 64),
       positionMs: _int(json['positionMs']),
       durationMs: _int(json['durationMs']),
       updatedAt: _date(json['updatedAt']),

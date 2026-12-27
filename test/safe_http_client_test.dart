@@ -2,8 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ding_xiaobao_box/core/constants/app_meta.dart';
 import 'package:ding_xiaobao_box/core/network/cover_image_loader.dart';
 import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
+import 'package:ding_xiaobao_box/data/models/video_source.dart';
+import 'package:ding_xiaobao_box/data/models/vod_models.dart';
+import 'package:ding_xiaobao_box/services/vod_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -389,19 +393,90 @@ void main() {
       );
     });
   });
+
+  group('v1.1 兼容加固 · 浏览器 UA 与 VodService 详情降级/隔离探活', () {
+    test('SafeHttpClient 默认携带标准浏览器 User-Agent', () async {
+      String? seenUa;
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((_) {
+          return _FakeHttpResponse(
+            statusCode: 200,
+            bodyBytes: utf8.encode('{"code":1,"list":[]}'),
+          );
+        }, onRequestHeaders: (h) {
+          seenUa = h.value(HttpHeaders.userAgentHeader);
+        }),
+      );
+      await client.getText('https://example.com/api');
+      expect(seenUa, AppMeta.defaultBrowserUserAgent);
+    });
+
+    test('VodService.fetchDetail 在 ac=detail 失败时自动降级 ac=videolist，且不返回错片', () async {
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          final ac = uri.queryParameters['ac'];
+          if (ac == 'detail') {
+            // 模拟返回错误影片 ID（9999 而非请求的 1001）。
+            return _FakeHttpResponse(
+              statusCode: 200,
+              bodyBytes: utf8.encode(
+                '{"code":1,"list":[{"vod_id":"9999","vod_name":"错片","vod_play_from":"l1","vod_play_url":"正片\$https://example.com/wrong.m3u8"}]}',
+              ),
+            );
+          }
+          // 降级 ac=videolist 返回正确影片。
+          return _FakeHttpResponse(
+            statusCode: 200,
+            bodyBytes: utf8.encode(
+              '{"code":1,"list":[{"vod_id":"1001","vod_name":"正确影片","vod_pic":"/img/1001.jpg","vod_play_from":"l1","vod_play_url":"第1集\$https://example.com/ok.m3u8"}]}',
+            ),
+          );
+        }),
+      );
+      final service = VodService(httpClient: client);
+      final source = VideoSource(
+        id: 's1',
+        name: '兼容测试站',
+        url: 'https://api.example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 27),
+      );
+
+      final detail = await service.fetchDetail(
+        source,
+        const VodSummary(id: '1001', name: '正确影片', typeId: '1'),
+        allowLan: false,
+      );
+      expect(detail.id, '1001');
+      expect(detail.name, '正确影片');
+      expect(detail.pic, 'https://api.example.com/img/1001.jpg');
+      expect(detail.playSources.single.episodes.single.url,
+          'https://example.com/ok.m3u8');
+
+      // 独立探活测速不报错且返回毫秒延迟。
+      final probe = await service.probeSourceLatency(
+        source.url,
+        allowLan: false,
+      );
+      expect(probe.ok, isTrue);
+      expect(probe.latencyMs, isNotNull);
+    });
+  });
 }
 
 class _FakeHttpClient implements HttpClient {
-  _FakeHttpClient(this._handler);
+  _FakeHttpClient(this._handler, {this.onRequestHeaders});
 
   final _FakeHttpResponse Function(Uri uri) _handler;
+  final void Function(HttpHeaders headers)? onRequestHeaders;
 
   @override
   Duration? connectionTimeout;
 
   @override
   Future<HttpClientRequest> getUrl(Uri url) async =>
-      _FakeHttpRequest(url, _handler(url));
+      _FakeHttpRequest(url, _handler(url), onRequestHeaders: onRequestHeaders);
 
   @override
   void close({bool force = false}) {}
@@ -411,11 +486,12 @@ class _FakeHttpClient implements HttpClient {
 }
 
 class _FakeHttpRequest implements HttpClientRequest {
-  _FakeHttpRequest(this.uri, this._response);
+  _FakeHttpRequest(this.uri, this._response, {this.onRequestHeaders});
 
   @override
   final Uri uri;
   final _FakeHttpResponse _response;
+  final void Function(HttpHeaders headers)? onRequestHeaders;
 
   @override
   bool followRedirects = true;
@@ -425,6 +501,7 @@ class _FakeHttpRequest implements HttpClientRequest {
 
   @override
   Future<HttpClientResponse> close() async {
+    onRequestHeaders?.call(headers);
     if (_response.delay != null) {
       await Future<void>.delayed(_response.delay!);
     }

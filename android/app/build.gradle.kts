@@ -12,9 +12,11 @@ val keystorePropertiesFile = rootProject.file("key.properties")
 if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
+val storeFilePath = keystoreProperties.getProperty("storeFile")?.trim().orEmpty()
 val hasReleaseKeystore =
     keystorePropertiesFile.exists() &&
-    !keystoreProperties.getProperty("storeFile").isNullOrBlank() &&
+    storeFilePath.isNotEmpty() &&
+    rootProject.file(storeFilePath).exists() &&
     !keystoreProperties.getProperty("storePassword").isNullOrBlank() &&
     !keystoreProperties.getProperty("keyAlias").isNullOrBlank() &&
     !keystoreProperties.getProperty("keyPassword").isNullOrBlank()

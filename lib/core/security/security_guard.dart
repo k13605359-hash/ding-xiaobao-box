@@ -343,12 +343,16 @@ abstract final class SecurityGuard {
         );
       }
 
-      // fc00::/7 唯一本地地址（ULA）受局域网开关控制。
-      if ((raw[0] & 0xFE) == 0xFC) {
+      // 保留代理软件（Clash / Mihomo）常用 IPv6 Fake-IP 段 fc00::/18（不误拦）。
+      final isProxyIpv6FakeIp =
+          raw[0] == 0xFC && raw[1] == 0x00 && (raw[2] & 0xC0) == 0x00;
+
+      // fc00::/7 其余唯一本地地址（ULA，含 fd00::/8）受局域网开关控制。
+      if ((raw[0] & 0xFE) == 0xFC && !isProxyIpv6FakeIp) {
         if (!allowLan) {
           return SecurityCheckResult.block(
             SecurityBlockReason.lanAddressBlocked,
-            '已拦截 IPv6 内网地址（${address.address}）。如需访问，请在“源管理”中开启“允许局域网源”。',
+            '已拦截 IPv6 内网地址（${address.address}）。如需访问，请在“视频源”中开启“允许局域网源”。',
           );
         }
       }
@@ -398,6 +402,49 @@ abstract final class SecurityGuard {
       return '';
     }
     return trimmed;
+  }
+
+  /// 补全并清洗真实源常见的相对封面路径、`//img...` 无协议地址与 `mac://` 伪协议封面。
+  ///
+  /// 严禁放行 `file:`、`javascript:`、`data:` 或 Windows UNC 路径；解析后统一复过 [sanitizeHttpImageUrl]。
+  static String resolveHttpImageUrl(String? rawUrl, {Uri? baseUri}) {
+    final trimmed = (rawUrl ?? '').trim();
+    if (trimmed.isEmpty || _controlCharsRegex.hasMatch(trimmed)) {
+      return '';
+    }
+
+    final preferredScheme =
+        (baseUri != null && (baseUri.scheme == 'http' || baseUri.scheme == 'https'))
+            ? baseUri.scheme
+            : 'https';
+
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      return sanitizeHttpImageUrl(trimmed);
+    }
+    if (lower.startsWith('mac://')) {
+      return sanitizeHttpImageUrl('$preferredScheme://${trimmed.substring(6)}');
+    }
+    if (trimmed.startsWith('//')) {
+      return sanitizeHttpImageUrl('$preferredScheme:$trimmed');
+    }
+
+    // 显式拦截含其它协议前缀（file:/javascript:/data:）或 Windows UNC/设备路径。
+    if (trimmed.contains(':') || isUncOrDevicePath(trimmed)) {
+      return '';
+    }
+
+    if (baseUri != null &&
+        (baseUri.scheme == 'http' || baseUri.scheme == 'https') &&
+        baseUri.host.isNotEmpty) {
+      try {
+        final resolved = baseUri.resolve(trimmed).toString();
+        return sanitizeHttpImageUrl(resolved);
+      } catch (_) {
+        return '';
+      }
+    }
+    return '';
   }
 
   /// 校验是否为可直接交给播放内核的媒体直链（剔除网页 `.html` 等非直链）。

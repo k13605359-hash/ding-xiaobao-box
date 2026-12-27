@@ -31,11 +31,11 @@ String formatPlaybackSpeed(double speed) {
   return '${speed.toStringAsFixed(1)}x';
 }
 
-/// 通用播放器视口与控制栏（详情页与直链页共用）：
-/// - 内置移动端手势（左右滑动进度、双击 ±10s、右侧上下音量、长按 2x 加速）
-/// - 内置桌面端快捷键（Space 暂停、←/→ ±10s、↑/↓ 音量、M 静音、[ / ] 调速、F 全屏、Esc 退出、N/P 切集）
-/// - 0.5x–2.0x 倍速切换并自动记忆偏好
-/// - 通过外部 `GlobalKey<VideoState>` 保活 Video，避免跨断点缩放重建
+/// 暗黑影院级通用播放器视口与控制栏：
+/// - 即使在白天浅色模式下，视频画布与控制条始终维持高对比暗黑影院基调；
+/// - 视频表面绝不叠加实时 `BackdropFilter` 高斯模糊，确保低显存与高帧率；
+/// - 内置移动端手势与桌面端快捷键（非全屏下绝不误吞 Esc）；
+/// - 0.5x–2.0x 倍速切换并自动记忆偏好；通过外部 `GlobalKey<VideoState>` 保活渲染面。
 class PlayerViewport extends StatefulWidget {
   const PlayerViewport({
     super.key,
@@ -43,7 +43,7 @@ class PlayerViewport extends StatefulWidget {
     required this.playerController,
     required this.settingsController,
     this.statusOverride,
-    this.emptyHint = '请选择右侧/下方剧集开始播放',
+    this.emptyHint = '请选择剧集开始播放',
     this.onPreviousEpisode,
     this.onNextEpisode,
   });
@@ -61,6 +61,10 @@ class PlayerViewport extends StatefulWidget {
 }
 
 class _PlayerViewportState extends State<PlayerViewport> {
+  static const Color _theaterBarBg = Color(0xFF0B111B);
+  static const Color _theaterBorder = Color(0xFF1F2B3D);
+  static const Color _primeAccent = Color(0xFF00A8E1);
+
   String? _osdMessage;
   Timer? _osdTimer;
 
@@ -144,9 +148,6 @@ class _PlayerViewportState extends State<PlayerViewport> {
       const SingleActivator(LogicalKeyboardKey.keyF): () =>
           unawaited(widget.videoKey.currentState?.toggleFullscreen() ??
               Future<void>.value()),
-      const SingleActivator(LogicalKeyboardKey.escape): () =>
-          unawaited(widget.videoKey.currentState?.exitFullscreen() ??
-              Future<void>.value()),
       if (widget.onNextEpisode != null)
         const SingleActivator(LogicalKeyboardKey.keyN): widget.onNextEpisode!,
       if (widget.onPreviousEpisode != null)
@@ -186,18 +187,19 @@ class _PlayerViewportState extends State<PlayerViewport> {
               ),
             )
           : Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.08),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: Theme.of(context).colorScheme.outlineVariant,
-                ),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
               ),
               child: Text(
                 label,
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
     );
@@ -205,9 +207,6 @@ class _PlayerViewportState extends State<PlayerViewport> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-
     return ListenableBuilder(
       listenable: Listenable.merge(
         [widget.playerController, widget.settingsController],
@@ -226,6 +225,9 @@ class _PlayerViewportState extends State<PlayerViewport> {
           initialVolume: (player.volume / 100.0).clamp(0.0, 1.0),
           onVolumeChanged: (v) => unawaited(player.setVolume(v * 100.0)),
           brightnessGesture: false,
+          seekBarColor: Colors.white.withValues(alpha: 0.25),
+          seekBarPositionColor: _primeAccent,
+          seekBarThumbColor: Colors.white,
           bottomButtonBar: [
             const MaterialPositionIndicator(),
             const Spacer(),
@@ -247,10 +249,13 @@ class _PlayerViewportState extends State<PlayerViewport> {
           ),
         );
 
-        final desktopTheme = MaterialDesktopVideoControlsThemeData(
+        final desktopNormalTheme = MaterialDesktopVideoControlsThemeData(
           modifyVolumeOnScroll: true,
           toggleFullscreenOnDoublePress: true,
           keyboardShortcuts: shortcuts,
+          seekBarColor: Colors.white.withValues(alpha: 0.25),
+          seekBarPositionColor: _primeAccent,
+          seekBarThumbColor: Colors.white,
           bottomButtonBar: [
             const MaterialDesktopPlayOrPauseButton(),
             const MaterialDesktopVolumeButton(),
@@ -261,21 +266,30 @@ class _PlayerViewportState extends State<PlayerViewport> {
           ],
         );
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: AspectRatio(
+        // 仅在全屏控件主题下绑定 Esc 退出全屏，非全屏绝不吞掉页面 Esc 键。
+        final desktopFullscreenTheme = desktopNormalTheme.copyWith(
+          keyboardShortcuts: {
+            ...shortcuts,
+            const SingleActivator(LogicalKeyboardKey.escape): () =>
+                unawaited(widget.videoKey.currentState?.exitFullscreen() ??
+                    Future<void>.value()),
+          },
+        );
+
+        return Container(
+          decoration: BoxDecoration(
+            color: _theaterBarBg,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: _theaterBorder),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AspectRatio(
                 aspectRatio: 16 / 9,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Colors.black,
-                    border: Border.all(
-                      color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-                    ),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
+                child: ColoredBox(
+                  color: Colors.black,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -284,8 +298,8 @@ class _PlayerViewportState extends State<PlayerViewport> {
                           normal: mobileNormalTheme,
                           fullscreen: mobileFullscreenTheme,
                           child: MaterialDesktopVideoControlsTheme(
-                            normal: desktopTheme,
-                            fullscreen: desktopTheme,
+                            normal: desktopNormalTheme,
+                            fullscreen: desktopFullscreenTheme,
                             child: Video(
                               key: widget.videoKey,
                               controller: videoController,
@@ -297,19 +311,69 @@ class _PlayerViewportState extends State<PlayerViewport> {
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
-                                Icons.play_circle_outline_rounded,
-                                size: 52,
-                                color: Colors.white.withValues(alpha: 0.55),
+                              Container(
+                                width: 64,
+                                height: 64,
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.08),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.16),
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 38,
+                                  color: Colors.white,
+                                ),
                               ),
-                              const SizedBox(height: 8),
+                              const SizedBox(height: 10),
                               Text(
                                 widget.emptyHint,
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: Colors.white.withValues(alpha: 0.7),
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.72),
+                                  fontSize: 13,
                                 ),
                               ),
                             ],
+                          ),
+                        ),
+                      if (player.isOpening)
+                        Positioned(
+                          top: 12,
+                          right: 12,
+                          child: IgnorePointer(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.78),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: _primeAccent,
+                                    ),
+                                  ),
+                                  SizedBox(width: 8),
+                                  Text(
+                                    '正在加载流…',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
                       if (_osdMessage != null)
@@ -323,7 +387,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                                 vertical: 5,
                               ),
                               decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.72),
+                                color: Colors.black.withValues(alpha: 0.78),
                                 borderRadius: BorderRadius.circular(8),
                               ),
                               child: Text(
@@ -341,69 +405,75 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   ),
                 ),
               ),
-            ),
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                color: colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.4,
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
                 ),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      widget.statusOverride ?? player.statusText,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
+                decoration: const BoxDecoration(
+                  color: _theaterBarBg,
+                  border: Border(top: BorderSide(color: _theaterBorder)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        widget.statusOverride ?? player.statusText,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.76),
+                          fontSize: 12,
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 6),
-                  _buildSpeedControlButton(overlayStyle: false),
-                  if (widget.onPreviousEpisode != null)
+                    const SizedBox(width: 8),
+                    _buildSpeedControlButton(overlayStyle: false),
+                    if (widget.onPreviousEpisode != null)
+                      IconButton(
+                        tooltip: '上一集（P）',
+                        color: Colors.white,
+                        onPressed: widget.onPreviousEpisode,
+                        icon: const Icon(Icons.skip_previous_rounded),
+                      ),
                     IconButton(
-                      tooltip: '上一集（P）',
-                      onPressed: widget.onPreviousEpisode,
-                      icon: const Icon(Icons.skip_previous_rounded),
+                      tooltip: '暂停/继续（Space）',
+                      color: Colors.white,
+                      onPressed: player.isOpening ? null : player.playOrPause,
+                      icon: Icon(
+                        player.isPlaying
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                      ),
                     ),
-                  IconButton(
-                    tooltip: '暂停/继续（Space）',
-                    onPressed: player.playOrPause,
-                    icon: Icon(
-                      player.isPlaying
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                    ),
-                  ),
-                  if (widget.onNextEpisode != null)
+                    if (widget.onNextEpisode != null)
+                      IconButton(
+                        tooltip: '下一集（N）',
+                        color: Colors.white,
+                        onPressed: widget.onNextEpisode,
+                        icon: const Icon(Icons.skip_next_rounded),
+                      ),
                     IconButton(
-                      tooltip: '下一集（N）',
-                      onPressed: widget.onNextEpisode,
-                      icon: const Icon(Icons.skip_next_rounded),
+                      tooltip: player.volume <= 0 ? '取消静音（M）' : '静音（M）',
+                      color: Colors.white,
+                      onPressed: _toggleMute,
+                      icon: Icon(
+                        player.volume <= 0
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_up_rounded,
+                      ),
                     ),
-                  IconButton(
-                    tooltip: player.volume <= 0 ? '取消静音（M）' : '静音（M）',
-                    onPressed: _toggleMute,
-                    icon: Icon(
-                      player.volume <= 0
-                          ? Icons.volume_off_rounded
-                          : Icons.volume_up_rounded,
+                    IconButton(
+                      tooltip: '停止',
+                      color: Colors.white70,
+                      onPressed: player.stop,
+                      icon: const Icon(Icons.stop_rounded),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: '停止',
-                    onPressed: player.stop,
-                    icon: const Icon(Icons.stop_rounded),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         );
       },
     );

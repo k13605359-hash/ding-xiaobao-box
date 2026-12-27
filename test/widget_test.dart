@@ -1,4 +1,9 @@
 import 'package:ding_xiaobao_box/app.dart';
+import 'package:ding_xiaobao_box/data/models/video_source.dart';
+import 'package:ding_xiaobao_box/data/models/vod_models.dart';
+import 'package:ding_xiaobao_box/services/settings_service.dart';
+import 'package:ding_xiaobao_box/services/update_service.dart';
+import 'package:ding_xiaobao_box/services/vod_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,7 +13,10 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  testWidgets('首次启动展示合规免责声明，点击同意后进入主界面', (tester) async {
+  testWidgets('首次启动展示合规免责声明，点击同意后进入亚马逊风格空态首页', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
     await tester.pumpWidget(
       const DingXiaoBaoApp(
         initialDisclaimerAccepted: false,
@@ -23,11 +31,13 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('还没有配置视频源'), findsOneWidget);
+    expect(find.text('批量导入订阅清单'), findsOneWidget);
+    expect(find.byType(NavigationRail), findsNothing);
   });
 
-  testWidgets('宽屏与窄屏切换 5 个页面，跨 720px 断点不丢状态，且主题与直链校验正常',
+  testWidgets('桌面顶栏零废键交互：搜索 / 切源 / 我（主题切换+改名+设置）与窄屏跨断点保活',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(390, 844));
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
     await tester.pumpWidget(
@@ -38,157 +48,273 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.byType(NavigationBar), findsOneWidget);
+    // 默认主题跟随系统。
+    var appWidget = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(appWidget.themeMode, ThemeMode.system);
 
-    await tester.tap(find.text('搜索'));
-    await tester.pumpAndSettle();
-    expect(find.text('请先添加视频源后再搜索'), findsOneWidget);
+    // 桌面端无左侧栏，右上角 3 个实键齐全。
+    expect(find.byType(NavigationRail), findsNothing);
+    expect(find.byKey(const ValueKey('top_search_button')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_source_switcher')), findsOneWidget);
+    expect(find.byKey(const ValueKey('top_profile_button')), findsOneWidget);
 
-    await tester.tap(find.text('片库'));
+    // 点右上角「我」→ 切白天主题 → 打开「修改播放器名称与图标」并改名。
+    await tester.tap(find.byKey(const ValueKey('top_profile_button')));
     await tester.pumpAndSettle();
-    expect(find.text('暂无观看历史'), findsOneWidget);
+    expect(find.text('修改播放器名称与图标'), findsOneWidget);
 
-    await tester.tap(find.text('源管理'));
+    await tester.tap(find.text('白天'));
     await tester.pumpAndSettle();
-    expect(find.text('尚未添加任何视频源'), findsOneWidget);
-
-    await tester.tap(find.text('设置'));
-    await tester.pumpAndSettle();
-    expect(find.text('外观主题'), findsOneWidget);
-    expect(find.text('单文件 JSON 备份与恢复'), findsOneWidget);
-
-    // 切换浅色主题并验证 MaterialApp 立即生效。
-    await tester.tap(find.text('浅色'));
-    await tester.pumpAndSettle();
-    final appWidget = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    appWidget = tester.widget<MaterialApp>(find.byType(MaterialApp));
     expect(appWidget.themeMode, ThemeMode.light);
 
-    // 切回搜索输入关键词，再跨 720px 缩放验证 IndexedStack 状态不重置。
-    await tester.tap(find.text('搜索'));
+    await tester.tap(find.text('修改播放器名称与图标'));
     await tester.pumpAndSettle();
-    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.enterText(
+      find.widgetWithText(TextField, '自定义播放器名称'),
+      '小宝影院',
+    );
+    await tester.tap(find.text('保存名称'));
     await tester.pumpAndSettle();
-    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.text('小宝影院'), findsOneWidget);
+
+    // 点右上角「搜索」按钮进入搜索页，再切窄屏验证底部 NavigationBar 出现且状态不重置。
+    await tester.tap(find.byKey(const ValueKey('top_search_button')));
+    await tester.pumpAndSettle();
     expect(find.text('请先添加视频源后再搜索'), findsOneWidget);
 
     await tester.binding.setSurfaceSize(const Size(390, 844));
     await tester.pumpAndSettle();
     expect(find.byType(NavigationBar), findsOneWidget);
+    expect(find.text('请先添加视频源后再搜索'), findsOneWidget);
 
-    // 从顶部“直链”按钮打开直链播放页，验证跨断点保留与安全拦截。
-    await tester.tap(find.text('直链'));
+    // 窄屏点击顶部「我」打开 BottomSheet。
+    await tester.tap(find.byKey(const ValueKey('mobile_profile_button')));
     await tester.pumpAndSettle();
-    expect(find.text('直链播放'), findsOneWidget);
-
-    const typedUrl = 'https://example.com/live/demo.m3u8';
-    await tester.enterText(find.byType(TextField).first, typedUrl);
-    await tester.pump();
-
-    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    expect(find.text('播放设置与备份'), findsOneWidget);
+    await tester.tap(find.text('播放设置与备份'));
     await tester.pumpAndSettle();
-    expect(find.text(typedUrl), findsOneWidget);
-
-    // 验证危险协议与回环地址在 UI 层被拦截。
-    await tester.enterText(find.byType(TextField).first, 'file:///etc/passwd');
-    await tester.tap(find.text('播放'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('已拦截危险或不支持的协议'), findsOneWidget);
-
-    await tester.enterText(
-      find.byType(TextField).first,
-      'http://127.0.0.1:8080/a.m3u8',
-    );
-    await tester.tap(find.text('播放'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('已拦截本机回环地址'), findsOneWidget);
+    expect(find.text('单文件 JSON 备份与恢复'), findsOneWidget);
   });
 
-  testWidgets('M3 全闭环：导入内联 M3U → 首页浏览 → 搜索 → 详情播放/收藏 → 片库可见',
+  testWidgets('v1.1 全闭环：批量导入 MoonTV JSON → 首页 Hero 与网格 → 顶栏切源 → 搜索 → 详情自动播/收藏 → 历史/收藏可见',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1280, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    const sampleM3u = '''
-#EXTM3U
-#EXTINF:-1 group-title="央视频道",示例一台
-https://example.com/live/demo1.m3u8
-#EXTINF:-1 group-title="卫视频道",示例二台
-https://example.com/live/demo2.m3u8|User-Agent=DemoUA&Referer=https://example.com/
-''';
-
+    final fakeVod = _StubVodService();
     await tester.pumpWidget(
-      const DingXiaoBaoApp(
+      DingXiaoBaoApp(
         initialDisclaimerAccepted: true,
         enableNativePlayer: false,
+        vodService: fakeVod,
       ),
     );
     await tester.pumpAndSettle();
 
-    // 进入源管理并导入粘贴文本 M3U 源。
-    await tester.tap(find.text('源管理'));
+    // 点击「视频源」并执行批量导入 MoonTV 订阅清单。
+    await tester.tap(find.text('视频源'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('导入 M3U / M3U8 源'));
+    await tester.tap(find.text('批量导入订阅清单'));
     await tester.pumpAndSettle();
 
+    const moonSub = '''
+{
+  "api_site": {
+    "s1": {"name": "极速测试站", "api": "https://s1.example.com/api.php/provide/vod"},
+    "s2": {"name": "备用测试站", "api": "https://s2.example.com/api.php/provide/vod"}
+  }
+}
+''';
     await tester.enterText(
-      find.widgetWithText(TextField, '源名称'),
-      '测试片单',
+      find.widgetWithText(TextField, '方式二：直接粘贴 JSON / Base64 / Base58 订阅文本'),
+      moonSub,
     );
-    await tester.tap(find.text('粘贴内容'));
+    await tester.tap(find.text('解析清单'));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, '粘贴 M3U / M3U8 文本内容'),
-      sampleM3u,
-    );
-    await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
-    expect(find.text('测试片单'), findsOneWidget);
+    expect(find.text('导入已选 (2)'), findsOneWidget);
 
-    // 切回首页，确认分类分组与频道卡片渲染正常。
+    await tester.tap(find.text('导入已选 (2)'));
+    await tester.pumpAndSettle();
+    expect(find.text('极速测试站'), findsWidgets);
+
+    // 切回首页，验证宽屏 Hero「立即观看」和分类影片卡片出现。
     await tester.tap(find.text('首页'));
     await tester.pumpAndSettle();
-    expect(find.text('央视频道'), findsWidgets);
-    expect(find.text('卫视频道'), findsWidgets);
-    expect(find.text('示例一台'), findsOneWidget);
-    expect(find.text('示例二台'), findsOneWidget);
+    expect(find.text('立即观看'), findsOneWidget);
+    expect(find.text('星际测试片'), findsWidgets);
 
-    // 切到搜索页，检索“示例二台”并进入详情播放页。
-    await tester.tap(find.text('搜索'));
+    // 通过右上角快速切源菜单切换到「备用测试站」。
+    await tester.tap(find.byKey(const ValueKey('top_source_switcher')));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, '搜索关键词'),
-      '示例二台',
-    );
-    await tester.tap(find.text('搜索').last);
+    await tester.tap(find.text('备用测试站').last);
     await tester.pumpAndSettle();
-    final cardFinder = find.descendant(
-      of: find.byType(Card),
-      matching: find.text('示例二台'),
-    );
-    expect(cardFinder, findsOneWidget);
 
-    await tester.tap(cardFinder);
+    // 进入搜索并打开详情页。
+    await tester.tap(find.byKey(const ValueKey('top_search_button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, '输入片名关键词'), '星际');
+    await tester.tap(find.byKey(const ValueKey('search_submit_button')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('星际测试片').first);
     await tester.pumpAndSettle();
     expect(find.text('线路与选集'), findsOneWidget);
-
-    // 点击收藏并播放剧集（测试模式不加载原生 libmpv）。
-    await tester.tap(find.byTooltip('加入收藏'));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.widgetWithText(OutlinedButton, '示例二台'));
-    await tester.pumpAndSettle();
     expect(find.textContaining('当前为测试模式，已校验并接收直链'), findsOneWidget);
 
-    // 返回并进入“片库”，确认观看历史与收藏夹均已记录。
+    // 收藏影片后返回，通过右上角「我」打开观看历史和收藏夹核对记录。
+    await tester.tap(find.byTooltip('加入收藏'));
+    await tester.pumpAndSettle();
     await tester.pageBack();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('片库'));
+
+    await tester.tap(find.byKey(const ValueKey('top_profile_button')));
     await tester.pumpAndSettle();
     expect(find.text('观看历史 (1)'), findsOneWidget);
     expect(find.text('我的收藏 (1)'), findsOneWidget);
-
-    await tester.tap(find.text('我的收藏 (1)'));
+    await tester.tap(find.text('观看历史 (1)'));
     await tester.pumpAndSettle();
-    expect(find.text('示例二台'), findsWidgets);
+    expect(find.text('星际测试片'), findsOneWidget);
   });
+
+  testWidgets('启动检测到新版本时弹出 UpdateDialog，并在顶栏「我」显示更新徽章',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final fakeUpdate = _StubUpdateService();
+    addTearDown(fakeUpdate.dispose);
+
+    await tester.pumpWidget(
+      DingXiaoBaoApp(
+        initialDisclaimerAccepted: true,
+        enableNativePlayer: false,
+        updateService: fakeUpdate,
+        enableAutoUpdateCheck: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('发现新版本'), findsOneWidget);
+    expect(find.text('最新 v1.2.0'), findsOneWidget);
+    expect(find.text('优化画质与批量订阅测速。'), findsOneWidget);
+
+    await tester.tap(find.text('稍后提醒'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('update_badge_dot')), findsOneWidget);
+  });
+}
+
+class _StubUpdateService extends UpdateService {
+  UpdateReleaseInfo? _found;
+
+  @override
+  UpdateReleaseInfo? get availableUpdate => _found;
+
+  @override
+  Future<UpdateCheckResult> checkForUpdates({
+    required bool manual,
+    AppSettingsController? settings,
+  }) async {
+    const release = UpdateReleaseInfo(
+      version: '1.2.0',
+      tagName: 'v1.2.0',
+      title: 'v1.2.0',
+      notes: '优化画质与批量订阅测速。',
+      releasePageUrl:
+          'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.0',
+      recommendedAssetName: 'DingXiaoBaoBox-v1.2.0-windows-x64-setup.exe',
+    );
+    _found = release;
+    notifyListeners();
+    return const UpdateCheckResult(
+      status: UpdateCheckStatus.updateAvailable,
+      currentVersion: '1.1.0',
+      message: '发现新版本 v1.2.0',
+      release: release,
+      shouldPrompt: true,
+    );
+  }
+}
+
+class _StubVodService extends VodService {
+  static const _item = VodSummary(
+    id: '1001',
+    name: '星际测试片',
+    typeId: '1',
+    typeName: '科幻',
+    remarks: '更新至2集',
+  );
+
+  static const _detail = VodDetail(
+    id: '1001',
+    name: '星际测试片',
+    typeId: '1',
+    typeName: '科幻',
+    remarks: '更新至2集',
+    playSources: [
+      PlaySource(
+        name: '极速线路',
+        episodes: [
+          PlayEpisode(
+            title: '第01集',
+            url: 'https://example.com/ep01.m3u8',
+            isDirectStream: true,
+            resumeId: 'ep_01',
+          ),
+          PlayEpisode(
+            title: '第02集',
+            url: 'https://example.com/ep02.m3u8',
+            isDirectStream: true,
+            resumeId: 'ep_02',
+          ),
+        ],
+      ),
+    ],
+  );
+
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool forceRefresh = false,
+  }) async {
+    return const VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 1,
+      categories: [VodCategory(id: '1', name: '科幻')],
+      items: [_item],
+      detailsById: {'1001': _detail},
+    );
+  }
+
+  @override
+  Future<VodPageResult> search(
+    VideoSource source,
+    String keyword, {
+    int page = 1,
+    required bool allowLan,
+  }) async {
+    return const VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 1,
+      categories: [],
+      items: [_item],
+      detailsById: {'1001': _detail},
+    );
+  }
+
+  @override
+  Future<VodDetail> fetchDetail(
+    VideoSource source,
+    VodSummary summary, {
+    required bool allowLan,
+  }) async =>
+      _detail;
 }

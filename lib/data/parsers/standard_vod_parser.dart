@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../../core/security/html_sanitizer.dart';
 import '../../core/security/security_guard.dart';
 import '../models/vod_models.dart';
+import 'media_identity.dart';
 
 /// 标准影视 JSON 解析异常（面向用户白话提示）。
 class VodParseException implements Exception {
@@ -28,8 +29,8 @@ abstract final class StandardVodParser {
     return baseUri.replace(queryParameters: merged);
   }
 
-  /// 解析标准分页 JSON 响应文本（宽松容错 UTF-8 BOM 与 int/string 混用）。
-  static VodPageResult parseResponse(String rawBody) {
+  /// 解析标准分页 JSON 响应文本（宽松容错 UTF-8 BOM、int/string 混用与相对封面路径补全）。
+  static VodPageResult parseResponse(String rawBody, {Uri? baseUri}) {
     var body = rawBody;
     if (body.startsWith('\uFEFF')) {
       body = body.substring(1);
@@ -97,8 +98,9 @@ abstract final class StandardVodParser {
 
         final typeId = m['type_id']?.toString().trim() ?? '';
         final typeName = m['type_name']?.toString().trim() ?? '';
-        final pic = SecurityGuard.sanitizeHttpImageUrl(
+        final pic = SecurityGuard.resolveHttpImageUrl(
           m['vod_pic']?.toString(),
+          baseUri: baseUri,
         );
         final remarks = m['vod_remarks']?.toString().trim() ?? '';
         final time = m['vod_time']?.toString().trim() ?? '';
@@ -120,11 +122,12 @@ abstract final class StandardVodParser {
         );
 
         final playUrlRaw = m['vod_play_url']?.toString();
-        final hasDetailFields = (playUrlRaw != null && playUrlRaw.trim().isNotEmpty) ||
-            m.containsKey('vod_content') ||
-            m.containsKey('vod_blurb') ||
-            m.containsKey('vod_actor') ||
-            m.containsKey('vod_director');
+        final hasDetailFields =
+            (playUrlRaw != null && playUrlRaw.trim().isNotEmpty) ||
+                m.containsKey('vod_content') ||
+                m.containsKey('vod_blurb') ||
+                m.containsKey('vod_actor') ||
+                m.containsKey('vod_director');
 
         if (hasDetailFields) {
           final playSources = parsePlaySources(
@@ -246,6 +249,7 @@ abstract final class StandardVodParser {
             title: title,
             url: cleanUrl,
             isDirectStream: isDirect,
+            resumeId: mediaIdentity('ep', [lineName, title], uri: uri),
             httpHeaders: extracted.headers,
             blockReason: isDirect ? null : '非标准直链，暂不支持播放',
           ),

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -10,9 +11,18 @@ import '../../data/repositories/source_repository.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/backup_service.dart';
 import '../../services/settings_service.dart';
+import '../../services/update_service.dart';
+import '../widgets/app_brand_logo.dart';
+import '../widgets/brand_customize_dialog.dart';
 import '../widgets/player_viewport.dart';
+import '../widgets/update_dialog.dart';
 
-/// 设置与关于页：深浅主题、播放体验、单文件 JSON 备份导入导出、安全防线、快捷键说明与合规免责声明。
+/// 播放设置、备份与关于页（由「我」入口打开）：
+/// - 软件名称与图标自定义
+/// - 外观主题（默认跟随系统 / 白天 / 夜晚）
+/// - 播放体验（断点续播 / 自动连播 / 默认倍速）
+/// - 单文件 JSON 备份导入导出（支持官方 file_selector 一键选文件）
+/// - 安全防线、快捷键说明与开源合规免责声明
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
     super.key,
@@ -22,7 +32,7 @@ class SettingsPage extends StatefulWidget {
     required this.historyRepository,
     required this.backupService,
     required this.playerController,
-    required this.onOpenDirectPlay,
+    required this.updateService,
   });
 
   final AppSettingsController settingsController;
@@ -31,7 +41,7 @@ class SettingsPage extends StatefulWidget {
   final WatchHistoryRepository historyRepository;
   final BackupService backupService;
   final AppPlayerController playerController;
-  final VoidCallback onOpenDirectPlay;
+  final UpdateService updateService;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -43,6 +53,25 @@ class _SettingsPageState extends State<SettingsPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
+  }
+
+  Future<void> _checkUpdatesNow() async {
+    final res = await widget.updateService.checkForUpdates(
+      manual: true,
+      settings: widget.settingsController,
+    );
+    if (!mounted) return;
+    if (res.status == UpdateCheckStatus.updateAvailable &&
+        res.release != null) {
+      await UpdateDialog.show(
+        context,
+        currentVersion: res.currentVersion,
+        release: res.release!,
+        settingsController: widget.settingsController,
+      );
+      return;
+    }
+    _showSnack(res.message);
   }
 
   Future<void> _copyBackupJson() async {
@@ -71,13 +100,14 @@ class _SettingsPageState extends State<SettingsPage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text('将视频源、收藏夹、观看历史与播放偏好导出为单个 .json 文件（不含局域网安全开关）。'),
+                const Text(
+                  '将标准 JSON 视频源、收藏夹、观看历史与播放偏好导出为单个 .json 文件（不含局域网安全开关）。',
+                ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: controller,
                   decoration: InputDecoration(
                     labelText: '导出文件路径（.json）',
-                    border: const OutlineInputBorder(),
                     errorText: errorText,
                   ),
                 ),
@@ -112,6 +142,21 @@ class _SettingsPageState extends State<SettingsPage> {
 
     if (savedPath != null) {
       _showSnack('备份已导出至：$savedPath');
+    }
+  }
+
+  Future<void> _importBackupFromPicker() async {
+    try {
+      const group = XTypeGroup(label: 'JSON 备份文件', extensions: ['json']);
+      final file = await openFile(acceptedTypeGroups: const [group]);
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      final report = await widget.backupService.importFromBytes(bytes);
+      await widget.playerController
+          .setRate(widget.settingsController.playbackSpeed);
+      _showSnack(report.summary);
+    } catch (e) {
+      _showSnack('导入失败：$e');
     }
   }
 
@@ -155,7 +200,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   decoration: InputDecoration(
                     labelText: '备份 JSON 内容',
                     hintText: '{"format":"dingxiaobao-box-backup", ...}',
-                    border: const OutlineInputBorder(),
                     alignLabelWithHint: true,
                     errorText: errorText,
                   ),
@@ -196,68 +240,6 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  Future<void> _importBackupFromFile() async {
-    final controller = TextEditingController();
-    String? errorText;
-
-    final report = await showDialog<BackupImportReport>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('从本地 JSON 文件导入'),
-          content: SizedBox(
-            width: 500,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text('请输入之前导出的 .json 备份文件完整路径。'),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: controller,
-                  decoration: InputDecoration(
-                    labelText: '备份文件路径（.json）',
-                    hintText: '例如：C:\\Users\\...\\Downloads\\dingxiaobao_backup.json',
-                    border: const OutlineInputBorder(),
-                    errorText: errorText,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('取消'),
-            ),
-            FilledButton.icon(
-              onPressed: () async {
-                try {
-                  final res = await widget.backupService
-                      .importFromFile(controller.text);
-                  if (context.mounted) {
-                    Navigator.of(context).pop(res);
-                  }
-                } catch (e) {
-                  setDialogState(() => errorText = e.toString());
-                }
-              },
-              icon: const Icon(Icons.file_open_rounded, size: 18),
-              label: const Text('导入'),
-            ),
-          ],
-        ),
-      ),
-    );
-    controller.dispose();
-
-    if (report != null) {
-      await widget.playerController
-          .setRate(widget.settingsController.playbackSpeed);
-      _showSnack(report.summary);
-    }
-  }
-
   Future<void> _showDisclaimerDialog(BuildContext context) {
     return showDialog<void>(
       context: context,
@@ -284,396 +266,480 @@ class _SettingsPageState extends State<SettingsPage> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
-    return ListenableBuilder(
-      listenable: Listenable.merge([
-        widget.settingsController,
-        widget.sourceRepository,
-        widget.favoritesRepository,
-        widget.historyRepository,
-      ]),
-      builder: (context, _) {
-        final settings = widget.settingsController;
-        final cacheKb = (CoverImageLoader.instance.cachedBytes / 1024).ceil();
-        final cacheCount = CoverImageLoader.instance.cachedCount;
+    return Scaffold(
+      appBar: AppBar(title: const Text('播放设置与备份')),
+      body: ListenableBuilder(
+        listenable: Listenable.merge([
+          widget.settingsController,
+          widget.sourceRepository,
+          widget.favoritesRepository,
+          widget.historyRepository,
+          widget.updateService,
+        ]),
+        builder: (context, _) {
+          final settings = widget.settingsController;
+          final cacheKb = (CoverImageLoader.instance.cachedBytes / 1024).ceil();
+          final cacheCount = CoverImageLoader.instance.cachedCount;
 
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 920),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    '设置与关于',
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // 1. 外观与主题
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '外观主题',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 920),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // 1. 播放器名称与图标自定义
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: Row(
+                          children: [
+                            AppBrandLogo(
+                              settingsController: settings,
+                              size: 48,
                             ),
-                          ),
-                          const SizedBox(height: 12),
-                          SegmentedButton<ThemeMode>(
-                            segments: const [
-                              ButtonSegment(
-                                value: ThemeMode.dark,
-                                icon: Icon(Icons.dark_mode_outlined, size: 18),
-                                label: Text('深色'),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '播放器名称与图标',
+                                    style:
+                                        theme.textTheme.titleMedium?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '当前名称：${settings.displayAppName} · '
+                                    '${settings.customAppIconBytes != null ? "已启用自定义图标" : "默认图标"}',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              ButtonSegment(
-                                value: ThemeMode.light,
-                                icon: Icon(Icons.light_mode_outlined, size: 18),
-                                label: Text('浅色'),
+                            ),
+                            const SizedBox(width: 10),
+                            FilledButton.tonalIcon(
+                              onPressed: () => BrandCustomizeDialog.show(
+                                context,
+                                settingsController: settings,
                               ),
-                              ButtonSegment(
-                                value: ThemeMode.system,
-                                icon: Icon(Icons.brightness_auto_outlined,
-                                    size: 18),
-                                label: Text('跟随系统'),
-                              ),
-                            ],
-                            selected: {settings.themeMode},
-                            onSelectionChanged: (sel) =>
-                                settings.setThemeMode(sel.first),
-                          ),
-                        ],
+                              icon: const Icon(Icons.edit_outlined, size: 18),
+                              label: const Text('修改'),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
+                    const SizedBox(height: 14),
 
-                  // 2. 播放体验
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(18, 10, 18, 6),
-                            child: Text(
-                              '播放体验',
+                    // 2. 外观与昼夜跟随系统
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '外观主题',
                               style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w600,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
-                          ),
-                          SwitchListTile(
-                            value: settings.resumePlayback,
-                            onChanged: settings.setResumePlayback,
-                            title: const Text('断点续播'),
-                            subtitle: const Text('自动记录观看进度，再次打开时从上次位置续播。'),
-                          ),
-                          SwitchListTile(
-                            value: settings.autoPlayNext,
-                            onChanged: settings.setAutoPlayNext,
-                            title: const Text('自动连播下一集'),
-                            subtitle: const Text('当前剧集自然播放完毕后自动切换并播放下一集。'),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '默认播放倍速',
-                                  style: theme.textTheme.bodyMedium?.copyWith(
-                                    fontWeight: FontWeight.w500,
-                                  ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '默认跟随系统自动切换白天/夜晚；播放画布在白天模式下仍保持影院级暗黑背景。',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            SegmentedButton<ThemeMode>(
+                              segments: const [
+                                ButtonSegment(
+                                  value: ThemeMode.system,
+                                  icon: Icon(Icons.brightness_auto_outlined,
+                                      size: 18),
+                                  label: Text('跟随系统'),
                                 ),
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: [
-                                    for (final speed in AppSettingsController
-                                        .supportedSpeeds)
-                                      ChoiceChip(
-                                        label: Text(formatPlaybackSpeed(speed)),
-                                        selected: (settings.playbackSpeed -
-                                                    speed)
-                                                .abs() <
-                                            0.01,
-                                        onSelected: (_) async {
-                                          await settings
-                                              .setPlaybackSpeed(speed);
-                                          await widget.playerController
-                                              .setRate(speed);
-                                        },
-                                      ),
-                                  ],
+                                ButtonSegment(
+                                  value: ThemeMode.light,
+                                  icon:
+                                      Icon(Icons.light_mode_outlined, size: 18),
+                                  label: Text('白天'),
+                                ),
+                                ButtonSegment(
+                                  value: ThemeMode.dark,
+                                  icon:
+                                      Icon(Icons.dark_mode_outlined, size: 18),
+                                  label: Text('夜晚'),
+                                ),
+                              ],
+                              selected: {settings.themeMode},
+                              onSelectionChanged: (sel) =>
+                                  settings.setThemeMode(sel.first),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // 3. 播放体验
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(18, 10, 18, 6),
+                              child: Text(
+                                '播放体验',
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            SwitchListTile(
+                              value: settings.resumePlayback,
+                              onChanged: settings.setResumePlayback,
+                              title: const Text('断点续播'),
+                              subtitle: const Text(
+                                '自动记录观看进度，再次打开时从上次位置续播。',
+                              ),
+                            ),
+                            SwitchListTile(
+                              value: settings.autoPlayNext,
+                              onChanged: settings.setAutoPlayNext,
+                              title: const Text('自动连播下一集'),
+                              subtitle: const Text(
+                                '当前剧集自然播放完毕后自动切换并播放下一集。',
+                              ),
+                            ),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '默认播放倍速',
+                                    style:
+                                        theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      for (final speed in AppSettingsController
+                                          .supportedSpeeds)
+                                        ChoiceChip(
+                                          label:
+                                              Text(formatPlaybackSpeed(speed)),
+                                          selected: (settings.playbackSpeed -
+                                                      speed)
+                                                  .abs() <
+                                              0.01,
+                                          onSelected: (_) async {
+                                            await settings
+                                                .setPlaybackSpeed(speed);
+                                            await widget.playerController
+                                                .setRate(speed);
+                                          },
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // 4. 单文件 JSON 备份导入导出
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '单文件 JSON 备份与恢复',
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              '当前本机数据：视频源 ${widget.sourceRepository.sources.length} 个 · '
+                              '收藏 ${widget.favoritesRepository.items.length} 条 · '
+                              '历史 ${widget.historyRepository.items.length} 条。'
+                              '（备份纯本地操作，安全开关与本机图标路径不导出）',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 10,
+                              children: [
+                                FilledButton.icon(
+                                  onPressed: _copyBackupJson,
+                                  icon: const Icon(Icons.copy_all_rounded,
+                                      size: 18),
+                                  label: const Text('复制备份 JSON'),
+                                ),
+                                if (BackupService.supportsFileIo)
+                                  FilledButton.tonalIcon(
+                                    onPressed: _exportBackupToFile,
+                                    icon: const Icon(Icons.save_alt_rounded,
+                                        size: 18),
+                                    label: const Text('导出 JSON 文件'),
+                                  ),
+                                OutlinedButton.icon(
+                                  onPressed: _importBackupFromPicker,
+                                  icon: const Icon(Icons.file_open_outlined,
+                                      size: 18),
+                                  label: const Text('选择文件导入'),
+                                ),
+                                OutlinedButton.icon(
+                                  onPressed: _importBackupFromJsonText,
+                                  icon: const Icon(
+                                      Icons.content_paste_go_rounded,
+                                      size: 18),
+                                  label: const Text('粘贴 JSON 恢复'),
                                 ),
                               ],
                             ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // 5. 安全与缓存
+                    Card(
+                      child: Column(
+                        children: [
+                          SwitchListTile(
+                            value: settings.allowLanSources,
+                            onChanged: settings.setAllowLanSources,
+                            secondary: Icon(
+                              settings.allowLanSources
+                                  ? Icons.lan_outlined
+                                  : Icons.shield_outlined,
+                            ),
+                            title: const Text('允许局域网源（默认关闭）'),
+                            subtitle: const Text(
+                              '仅放行 192.168.x.x / 10.x / 172.16-31.x；回环与链路本地地址始终强制拦截。',
+                            ),
+                          ),
+                          const Divider(height: 1),
+                          ListTile(
+                            leading:
+                                const Icon(Icons.cleaning_services_outlined),
+                            title: const Text('清除封面内存缓存'),
+                            subtitle:
+                                Text('当前已缓存 $cacheCount 张（约 $cacheKb KB）'),
+                            trailing: OutlinedButton(
+                              onPressed: () {
+                                CoverImageLoader.instance.clear();
+                                setState(() {});
+                                _showSnack('已清空封面内存缓存。');
+                              },
+                              child: const Text('清理'),
+                            ),
                           ),
                         ],
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
+                    const SizedBox(height: 14),
 
-                  // 3. 单文件 JSON 备份导入导出
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '单文件 JSON 备份与恢复',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            '当前本机数据：视频源 ${widget.sourceRepository.sources.length} 个 · '
-                            '收藏 ${widget.favoritesRepository.items.length} 条 · '
-                            '历史 ${widget.historyRepository.items.length} 条。'
-                            '（备份纯本地操作，安全开关不导出也不导入）',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Wrap(
-                            spacing: 10,
-                            runSpacing: 10,
-                            children: [
-                              FilledButton.icon(
-                                onPressed: _copyBackupJson,
-                                icon: const Icon(Icons.copy_all_rounded,
-                                    size: 18),
-                                label: const Text('复制备份 JSON'),
+                    // 6. 快捷键与手势
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '快捷键与手势操作',
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
                               ),
-                              if (BackupService.supportsFileIo)
-                                FilledButton.tonalIcon(
-                                  onPressed: _exportBackupToFile,
-                                  icon: const Icon(Icons.save_alt_rounded,
-                                      size: 18),
-                                  label: const Text('导出 JSON 文件'),
-                                ),
-                              OutlinedButton.icon(
-                                onPressed: _importBackupFromJsonText,
-                                icon: const Icon(Icons.content_paste_go_rounded,
-                                    size: 18),
-                                label: const Text('粘贴 JSON 恢复'),
-                              ),
-                              if (BackupService.supportsFileIo)
-                                OutlinedButton.icon(
-                                  onPressed: _importBackupFromFile,
-                                  icon: const Icon(Icons.file_open_outlined,
-                                      size: 18),
-                                  label: const Text('从文件导入'),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // 4. 安全与工具
-                  Card(
-                    child: Column(
-                      children: [
-                        SwitchListTile(
-                          value: settings.allowLanSources,
-                          onChanged: settings.setAllowLanSources,
-                          secondary: Icon(
-                            settings.allowLanSources
-                                ? Icons.lan_outlined
-                                : Icons.shield_outlined,
-                          ),
-                          title: const Text('允许局域网源（默认关闭）'),
-                          subtitle: const Text(
-                            '仅放行 192.168.x.x / 10.x / 172.16-31.x；回环与链路本地地址始终强制拦截。',
-                          ),
-                        ),
-                        const Divider(height: 1),
-                        ListTile(
-                          leading: const Icon(Icons.cleaning_services_outlined),
-                          title: const Text('清除封面内存缓存'),
-                          subtitle: Text('当前已缓存 $cacheCount 张（约 $cacheKb KB）'),
-                          trailing: OutlinedButton(
-                            onPressed: () {
-                              CoverImageLoader.instance.clear();
-                              setState(() {});
-                              _showSnack('已清空封面内存缓存。');
-                            },
-                            child: const Text('清理'),
-                          ),
-                        ),
-                        const Divider(height: 1),
-                        ListTile(
-                          leading: const Icon(Icons.link_rounded),
-                          title: const Text('直链播放验证'),
-                          subtitle: const Text('直接输入单个 http(s):// .m3u8 或 .mp4 播放。'),
-                          trailing: OutlinedButton(
-                            onPressed: widget.onOpenDirectPlay,
-                            child: const Text('打开'),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // 5. 快捷操作与手势说明
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '快捷键与手势操作',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
                             ),
-                          ),
-                          const SizedBox(height: 10),
-                          const _InfoRow(
-                            label: '桌面快捷键',
-                            value: 'Space 播放/暂停 ｜ ← / → 快退/快进 10 秒（Shift ±30 秒）｜ '
-                                '↑ / ↓ 音量 ±5% ｜ M 静音 ｜ [ / ] 倍速 ｜ F / Esc 全屏 ｜ P / N 上/下一集',
-                          ),
-                          const SizedBox(height: 8),
-                          const _InfoRow(
-                            label: '触屏手势',
-                            value: '左右滑动调进度 ｜ 双击左右 ±10 秒 ｜ 右侧上下调音量 ｜ 长按 2.0x 临时加速',
-                          ),
-                        ],
+                            const SizedBox(height: 10),
+                            const _InfoRow(
+                              label: '桌面快捷键',
+                              value:
+                                  'Space 播放/暂停 ｜ ← / → 快退/快进 10 秒（Shift ±30 秒）｜ '
+                                  '↑ / ↓ 音量 ±5% ｜ M 静音 ｜ [ / ] 倍速 ｜ F / Esc 全屏 ｜ P / N 上/下一集',
+                            ),
+                            const SizedBox(height: 8),
+                            const _InfoRow(
+                              label: '触屏手势',
+                              value:
+                                  '左右滑动调进度 ｜ 双击左右 ±10 秒 ｜ 右侧上下调音量 ｜ 长按 2.0x 临时加速',
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
+                    const SizedBox(height: 14),
 
-                  // 6. 关于、6 道安全防线与免责声明
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(12),
-                                child: Image.asset(
-                                  'assets/icon/app_icon.png',
-                                  width: 52,
-                                  height: 52,
-                                  errorBuilder: (_, __, ___) => Icon(
-                                    Icons.play_circle_fill_rounded,
-                                    size: 48,
-                                    color: colorScheme.primary,
+                    // 7. 关于、6 道安全防线与免责声明
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                AppBrandLogo(
+                                  settingsController: settings,
+                                  size: 52,
+                                ),
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '${settings.displayAppName} v${AppMeta.appVersion}',
+                                        style:
+                                            theme.textTheme.titleLarge?.copyWith(
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '${AppMeta.appEnglishName} · 开源跨平台通用标准 JSON 视频播放器',
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(
+                                          color: colorScheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
+                              ],
+                            ),
+                            const Divider(height: 24),
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              value: settings.autoCheckUpdate,
+                              onChanged: settings.setAutoCheckUpdate,
+                              title: const Text('启动时自动检查更新'),
+                              subtitle: const Text(
+                                '每 12 小时静默对比 GitHub Releases 最新正式版，不上传任何个人或设备信息。',
                               ),
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      '${AppMeta.appName} v${AppMeta.appVersion}',
-                                      style:
-                                          theme.textTheme.titleLarge?.copyWith(
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      '${AppMeta.appEnglishName} · 开源跨平台通用标准协议视频播放器',
-                                      style:
-                                          theme.textTheme.bodyMedium?.copyWith(
-                                        color: colorScheme.onSurfaceVariant,
-                                      ),
-                                    ),
-                                  ],
+                            ),
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              leading: const Icon(
+                                Icons.system_update_alt_rounded,
+                              ),
+                              title: Text(
+                                widget.updateService.availableUpdate != null
+                                    ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
+                                    : '版本更新检查',
+                              ),
+                              subtitle: Text(
+                                widget.updateService.lastStatusMessage ??
+                                    '当前版本 v${AppMeta.appVersion}',
+                              ),
+                              trailing: FilledButton.tonal(
+                                onPressed: widget.updateService.checking
+                                    ? null
+                                    : _checkUpdatesNow,
+                                child: Text(
+                                  widget.updateService.checking
+                                      ? '检查中…'
+                                      : '检查更新',
                                 ),
                               ),
-                            ],
-                          ),
-                          const Divider(height: 24),
-                          const _InfoRow(
-                            label: '技术栈',
-                            value: 'Flutter 3.35.7 + media_kit',
-                          ),
-                          const SizedBox(height: 6),
-                          const _InfoRow(
-                            label: '开源协议',
-                            value: AppMeta.licenseName,
-                          ),
-                          const SizedBox(height: 6),
-                          const _InfoRow(
-                            label: '代码仓库',
-                            value: AppMeta.repoUrl,
-                          ),
-                          const Divider(height: 24),
-                          Text(
-                            '6 道客户端真安全防线',
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
                             ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '1. 纯数据解析，无 JS 沙箱或 WebView 脚本执行。\n'
-                            '2. 严格 http/https 白名单 + 内核协议收紧（禁 file://）+ ytdl=no + 播放前 DNS 内网 IP 校验；局域网源开关：${settings.allowLanSources ? "已开启" : "已关闭（默认隔离）"}。\n'
-                            '3. 接口与封面均走 SafeHttpClient（10 秒超时、最多 3 次逐跳校验重定向、响应/封面体积硬上限），简介剥离全部 HTML/script。\n'
-                            '4. 最小权限（Android 仅 INTERNET）、零遥测、配置与历史收藏纯本地存储。\n'
-                            '5. 干净供应链：零新增第三方依赖，安装包由 GitHub Actions 从零编译。\n'
-                            '6. 日志与报错自动脱敏 token / key / auth / pwd 及 URL 账号密码。',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                              height: 1.65,
+                            const Divider(height: 24),
+                            const _InfoRow(
+                              label: '技术栈',
+                              value:
+                                  'Flutter 3.35.7 + media_kit + file_selector / path_provider（官方包）',
                             ),
-                          ),
-                          const Divider(height: 24),
-                          Text(
-                            '开源合规免责声明',
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
+                            const SizedBox(height: 6),
+                            const _InfoRow(
+                              label: '开源协议',
+                              value: AppMeta.licenseName,
                             ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            AppMeta.complianceDisclaimerText,
-                            style: theme.textTheme.bodySmall
-                                ?.copyWith(height: 1.65),
-                          ),
-                          const SizedBox(height: 12),
-                          OutlinedButton.icon(
-                            onPressed: () => _showDisclaimerDialog(context),
-                            icon: const Icon(Icons.article_outlined, size: 18),
-                            label: const Text('弹窗重阅完整声明'),
-                          ),
-                        ],
+                            const SizedBox(height: 6),
+                            const _InfoRow(
+                              label: '代码仓库',
+                              value: AppMeta.repoUrl,
+                            ),
+                            const Divider(height: 24),
+                            Text(
+                              '6 道客户端真安全防线',
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              '1. 纯数据解析，无 JS/JAR 插件沙箱或 WebView 脚本执行。\n'
+                              '2. 严格 http/https 白名单 + 内核协议收紧（禁 file://）+ ytdl=no + 播放与重连 Fail-Closed DNS 校验；局域网源开关：${settings.allowLanSources ? "已开启" : "已关闭（默认隔离）"}。\n'
+                              '3. 接口、批量订阅与封面均走 SafeHttpClient（10 秒超时、最多 3 次逐跳校验重定向、体积上限），简介剥离全部 HTML/script。\n'
+                              '4. 最小权限（Android 仅 INTERNET，选图走系统 SAF 零额外存储权限）、零遥测、全部数据纯本地存储。\n'
+                              '5. 干净供应链：仅依赖 Flutter 官方插件与 media_kit，安装包由 GitHub Actions 从零编译。\n'
+                              '6. 日志与报错自动脱敏 token / key / auth / pwd 及 URL 账号密码。',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                                height: 1.65,
+                              ),
+                            ),
+                            const Divider(height: 24),
+                            Text(
+                              '开源合规免责声明',
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              AppMeta.complianceDisclaimerText,
+                              style: theme.textTheme.bodySmall
+                                  ?.copyWith(height: 1.65),
+                            ),
+                            const SizedBox(height: 12),
+                            OutlinedButton.icon(
+                              onPressed: () => _showDisclaimerDialog(context),
+                              icon:
+                                  const Icon(Icons.article_outlined, size: 18),
+                              label: const Text('弹窗重阅完整声明'),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

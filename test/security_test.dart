@@ -8,7 +8,7 @@ import 'package:ding_xiaobao_box/services/app_player_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  group('SecurityGuard · docs/m2-prep-brief.md §2.3 全部 13 条攻击/边界用例', () {
+  group('SecurityGuard · 全部 13 条攻击/边界用例', () {
     test('#1 拒绝 file:///etc/passwd', () {
       final res = SecurityGuard.checkUrl('file:///etc/passwd', allowLan: true);
       expect(res.allowed, isFalse);
@@ -140,8 +140,8 @@ void main() {
     });
   });
 
-  group('SecurityGuard · IPv6 与混淆 IPv4 加固', () {
-    test('拦截 IPv6 回环 / 链路本地 / 映射回环与 ULA', () {
+  group('SecurityGuard · IPv6、混淆 IPv4 与代理 Fake-IP', () {
+    test('拦截 IPv6 回环 / 链路本地 / 映射回环与普通 ULA，放行代理 fc00::/18 Fake-IP', () {
       expect(
         SecurityGuard.checkUrl('http://[::1]:8080/a.m3u8', allowLan: true)
             .allowed,
@@ -164,8 +164,21 @@ void main() {
         isFalse,
       );
       expect(
+        SecurityGuard.checkUrl('http://[fc00:4000::1]/a.m3u8').allowed,
+        isFalse,
+      );
+      expect(
         SecurityGuard.checkUrl('http://[fd00::1]/a.m3u8', allowLan: true)
             .allowed,
+        isTrue,
+      );
+      // 代理软件 IPv6 Fake-IP (fc00::/18) 默认放行不误拦。
+      expect(
+        SecurityGuard.checkUrl('https://[fc00::1234]/a.m3u8').allowed,
+        isTrue,
+      );
+      expect(
+        SecurityGuard.checkUrl('https://[fc00:0:3fff::1]/a.m3u8').allowed,
         isTrue,
       );
     });
@@ -246,7 +259,7 @@ void main() {
       );
     });
 
-    test('脱敏错误文本中的多个敏感参数和 M3U pipe 头', () {
+    test('脱敏错误文本中的多个敏感参数和附加头', () {
       const msg =
           '失败：https://example.com/live?auth=abc&api_key=xyz&pg=1|Cookie=sid123&Referer=https://example.com/';
       final sanitized = LogSanitizer.sanitize(msg);
@@ -257,7 +270,7 @@ void main() {
     });
   });
 
-  group('AppPlayerController · M3 安全加固（播放前 DNS 校验与代次防竞态）', () {
+  group('AppPlayerController · 安全加固、leavePage 隔离与软解告警过滤', () {
     setUp(() {
       TestWidgetsFlutterBinding.ensureInitialized();
     });
@@ -298,7 +311,7 @@ void main() {
       expect(allowed, isTrue);
     });
 
-    test('快速连续切集时，旧请求解析慢于新请求不会覆盖当前播放项', () async {
+    test('非法 URL 不会破坏当前已在播的合法流，且快速切集不会旧覆盖新', () async {
       final slowCompleter = Completer<List<InternetAddress>>();
       final controller = AppPlayerController(
         enableNativePlayer: false,
@@ -327,10 +340,70 @@ void main() {
       expect(secondOk, isTrue);
       expect(firstOk, isFalse);
       expect(controller.currentTitle, '第2集');
+
+      // 传入非法地址被拦截，当前合法流元信息保持不被清空。
+      final badOk = await controller.openRemoteStream(
+        'file:///etc/passwd',
+        allowLan: true,
+      );
+      expect(badOk, isFalse);
+      expect(controller.currentTitle, '第2集');
       expect(controller.currentUrlSanitized, contains('ep2.m3u8'));
     });
 
-    test('M4 P1：播放前 DNS 超时、报错或返回空列表时必须 Fail-Closed 拦截', () async {
+    test('leavePage(owner) 仅停止本页会话，绝不误杀已接管的新详情页', () async {
+      final controller = AppPlayerController(enableNativePlayer: false);
+      addTearDown(controller.disposeOnce);
+
+      final ownerA = Object();
+      final ownerB = Object();
+
+      await controller.openRemoteStream(
+        'https://example.com/movieA.m3u8',
+        title: '影片A',
+        allowLan: false,
+        callbackOwner: ownerA,
+      );
+      await controller.openRemoteStream(
+        'https://example.com/movieB.m3u8',
+        title: '影片B',
+        allowLan: false,
+        callbackOwner: ownerB,
+      );
+
+      // 旧页 A 销毁触发 leavePage(ownerA) -> 不影响正在播的影片 B。
+      await controller.leavePage(ownerA);
+      expect(controller.currentTitle, '影片B');
+      expect(controller.hasActiveMedia, isTrue);
+
+      // 当前页 B 离开触发 leavePage(ownerB) -> 彻底清空状态杜绝残影。
+      await controller.leavePage(ownerB);
+      expect(controller.currentTitle, isEmpty);
+      expect(controller.hasActiveMedia, isFalse);
+      expect(controller.isPlaying, isFalse);
+    });
+
+    test('过滤 libmpv 软硬解回退非致命告警，起播期间保护快捷键操作', () async {
+      expect(
+        AppPlayerController.isRecoverableWarning(
+          'vd: Using hardware decoding (d3d11va) failed, falling back to software',
+        ),
+        isTrue,
+      );
+      expect(
+        AppPlayerController.isRecoverableWarning('Failed to open https://...'),
+        isFalse,
+      );
+
+      final controller = AppPlayerController(enableNativePlayer: false);
+      addTearDown(controller.disposeOnce);
+      controller.debugOpening = true;
+      final beforeStatus = controller.statusText;
+      await controller.playOrPause();
+      expect(controller.statusText, beforeStatus);
+    });
+
+    test('播放前 DNS 超时、报错或返回空列表时必须 Fail-Closed 拦截', () async {
       final emptyDnsController = AppPlayerController(
         enableNativePlayer: false,
         hostLookup: (_) async => const <InternetAddress>[],
@@ -375,7 +448,7 @@ void main() {
       expect(timeoutDnsController.statusText, contains('超时'));
     });
 
-    test('M4 P1：断流重连前复检 DNS，拦截 TTL=0 DNS Rebinding 切往 127.0.0.1', () async {
+    test('断流重连前复检 DNS，拦截 TTL=0 DNS Rebinding 切往 127.0.0.1', () async {
       var lookupCount = 0;
       final controller = AppPlayerController(
         enableNativePlayer: false,
@@ -401,7 +474,7 @@ void main() {
       expect(controller.statusText, contains('回环地址'));
     });
 
-    test('M4 P1：_handleCompleted 按代次去重，且在 stop() 或重连中绝不误触发连播', () async {
+    test('_handleCompleted 按代次去重，且在 stop() 或重连中绝不误触发连播', () async {
       final controller = AppPlayerController(enableNativePlayer: false);
       addTearDown(controller.disposeOnce);
 
@@ -412,20 +485,17 @@ void main() {
         onCompleted: () => completedCalls += 1,
       );
 
-      // 模拟重连期间收到异常 completed 事件 -> 必须忽略。
       controller.debugRetrying = true;
       controller.debugEmitCompleted();
       await Future<void>.delayed(Duration.zero);
       expect(completedCalls, 0);
 
-      // 恢复正常状态后连续两次 completed -> 同代次仅触发 1 次。
       controller.debugRetrying = false;
       controller.debugEmitCompleted();
       controller.debugEmitCompleted();
       await Future<void>.delayed(Duration.zero);
       expect(completedCalls, 1);
 
-      // 重新打开新流后主动 stop()，随后收到残留 completed -> 绝不触发。
       await controller.openRemoteStream(
         'https://example.com/ep2.m3u8',
         allowLan: false,
@@ -437,21 +507,21 @@ void main() {
       expect(completedCalls, 1);
     });
 
-    test('M4 P1：SecurityGuard.isUncOrDevicePath 精准拦截 Windows UNC 与设备路径', () {
+    test('SecurityGuard.isUncOrDevicePath 精准拦截 Windows UNC 与设备路径', () {
       expect(
-        SecurityGuard.isUncOrDevicePath(r'\\attacker\share\evil.m3u'),
+        SecurityGuard.isUncOrDevicePath(r'\\attacker\share\evil.json'),
         isTrue,
       );
       expect(
-        SecurityGuard.isUncOrDevicePath('//attacker/share/evil.m3u8'),
+        SecurityGuard.isUncOrDevicePath('//attacker/share/evil.json'),
         isTrue,
       );
       expect(
-        SecurityGuard.isUncOrDevicePath(r'\/attacker\share\evil.m3u'),
+        SecurityGuard.isUncOrDevicePath(r'\/attacker\share\evil.json'),
         isTrue,
       );
       expect(
-        SecurityGuard.isUncOrDevicePath(r'\\?\UNC\attacker\share\evil.m3u'),
+        SecurityGuard.isUncOrDevicePath(r'\\?\UNC\attacker\share\evil.json'),
         isTrue,
       );
       expect(
@@ -459,15 +529,15 @@ void main() {
         isTrue,
       );
       expect(
-        SecurityGuard.isUncOrDevicePath('file:///C:/videos/list.m3u'),
+        SecurityGuard.isUncOrDevicePath('file:///C:/backup.json'),
         isTrue,
       );
       expect(
-        SecurityGuard.isUncOrDevicePath(r'D:\videos\playlist.m3u8'),
+        SecurityGuard.isUncOrDevicePath(r'D:\backups\box.json'),
         isFalse,
       );
       expect(
-        SecurityGuard.isUncOrDevicePath('/storage/emulated/0/Download/tv.m3u'),
+        SecurityGuard.isUncOrDevicePath('/storage/emulated/0/Download/box.json'),
         isFalse,
       );
     });

@@ -1,19 +1,37 @@
-import 'package:flutter/material.dart' show ThemeMode;
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show ThemeMode;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/constants/app_meta.dart';
+import '../core/network/cover_image_loader.dart';
+import '../core/security/security_guard.dart';
 
-/// 应用级设置控制器：安全开关、激活源、主题与播放偏好（全部纯本地存储）。
+/// 应用级设置控制器：安全开关、激活源、主题（默认跟随系统）、播放偏好及软件自身名称/图标自定义。
 class AppSettingsController extends ChangeNotifier {
+  AppSettingsController({Directory? iconStorageDirOverride})
+      : _iconStorageDirOverride = iconStorageDirOverride;
+
   static const List<double> supportedSpeeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+  static const int maxCustomNameLength = 24;
+  static const int maxCustomIconBytes = 2 * 1024 * 1024;
+
+  final Directory? _iconStorageDirOverride;
 
   bool _allowLanSources = false;
   String? _activeSourceId;
-  ThemeMode _themeMode = ThemeMode.dark;
+  ThemeMode _themeMode = ThemeMode.system;
   bool _autoPlayNext = true;
   bool _resumePlayback = true;
   double _playbackSpeed = 1.0;
+  String _customAppName = '';
+  String? _customAppIconPath;
+  Uint8List? _customAppIconBytes;
+  bool _autoCheckUpdate = true;
+  String _ignoredUpdateVersion = '';
+  int _lastUpdateCheckMs = 0;
   bool _loaded = false;
 
   bool get allowLanSources => _allowLanSources;
@@ -22,6 +40,27 @@ class AppSettingsController extends ChangeNotifier {
   bool get autoPlayNext => _autoPlayNext;
   bool get resumePlayback => _resumePlayback;
   double get playbackSpeed => _playbackSpeed;
+
+  /// 用户自定义的软件名称原始值（为空表示使用默认名称）。
+  String get customAppName => _customAppName;
+
+  /// 实际显示在顶栏、标题栏与关于页的软件名称。
+  String get displayAppName =>
+      _customAppName.trim().isEmpty ? AppMeta.appName : _customAppName.trim();
+
+  /// 自定义图标本机路径（仅保存在本机，绝不随备份导出）。
+  String? get customAppIconPath => _customAppIconPath;
+
+  /// 预校验后的自定义图标光栅字节（为空时展示默认内置图标）。
+  Uint8List? get customAppIconBytes => _customAppIconBytes;
+
+  bool get hasCustomBranding =>
+      _customAppName.trim().isNotEmpty || _customAppIconBytes != null;
+
+  bool get autoCheckUpdate => _autoCheckUpdate;
+  String get ignoredUpdateVersion => _ignoredUpdateVersion;
+  int get lastUpdateCheckMs => _lastUpdateCheckMs;
+
   bool get loaded => _loaded;
 
   Future<void> load() async {
@@ -35,15 +74,56 @@ class AppSettingsController extends ChangeNotifier {
     _resumePlayback = prefs.getBool(AppMeta.resumePlaybackPrefsKey) ?? true;
     _playbackSpeed =
         normalizeSpeed(prefs.getDouble(AppMeta.playbackSpeedPrefsKey) ?? 1.0);
+    _customAppName =
+        _sanitizeCustomName(prefs.getString(AppMeta.customAppNamePrefsKey));
+    _autoCheckUpdate = prefs.getBool(AppMeta.autoCheckUpdatePrefsKey) ?? true;
+    _ignoredUpdateVersion =
+        (prefs.getString(AppMeta.ignoredUpdateVersionPrefsKey) ?? '').trim();
+    _lastUpdateCheckMs = prefs.getInt(AppMeta.lastUpdateCheckMsPrefsKey) ?? 0;
+
+    final savedIconPath = prefs.getString(AppMeta.customAppIconPathPrefsKey);
+    _customAppIconPath = null;
+    _customAppIconBytes = null;
+    if (savedIconPath != null &&
+        savedIconPath.trim().isNotEmpty &&
+        !SecurityGuard.isUncOrDevicePath(savedIconPath)) {
+      try {
+        final file = File(savedIconPath);
+        if (await file.exists()) {
+          final size = await file.length();
+          if (size > 0 && size <= maxCustomIconBytes) {
+            final bytes = await file.readAsBytes();
+            if (CoverImageLoader.hasValidImageMagicBytes(bytes)) {
+              _customAppIconPath = savedIconPath;
+              _customAppIconBytes = bytes;
+            }
+          }
+        }
+      } catch (_) {
+        // 图标文件丢失或损坏时安全回退默认图标。
+      }
+    }
+
     _loaded = true;
     notifyListeners();
   }
 
+  /// 解析主题模式；未设置或无效时默认跟随系统（昼夜自动切换）。
   static ThemeMode parseThemeMode(String? raw) {
     return ThemeMode.values.firstWhere(
       (m) => m.name == raw,
-      orElse: () => ThemeMode.dark,
+      orElse: () => ThemeMode.system,
     );
+  }
+
+  static String _sanitizeCustomName(String? raw) {
+    final clean = (raw ?? '')
+        .replaceAll(RegExp(r'[\r\n\0]'), ' ')
+        .trim();
+    if (clean.isEmpty) return '';
+    return clean.length > maxCustomNameLength
+        ? clean.substring(0, maxCustomNameLength)
+        : clean;
   }
 
   /// 将任意倍速吸附到受支持的最近档位（0.5x–2.0x）。
@@ -66,9 +146,7 @@ class AppSettingsController extends ChangeNotifier {
   }
 
   Future<void> setAllowLanSources(bool value) async {
-    if (_allowLanSources == value) {
-      return;
-    }
+    if (_allowLanSources == value) return;
     _allowLanSources = value;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
@@ -77,9 +155,7 @@ class AppSettingsController extends ChangeNotifier {
 
   Future<void> setActiveSourceId(String? id) async {
     final normalized = (id != null && id.isNotEmpty) ? id : null;
-    if (_activeSourceId == normalized) {
-      return;
-    }
+    if (_activeSourceId == normalized) return;
     _activeSourceId = normalized;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
@@ -123,12 +199,170 @@ class AppSettingsController extends ChangeNotifier {
     await prefs.setDouble(AppMeta.playbackSpeedPrefsKey, normalized);
   }
 
-  /// 备份导出：仅包含体验偏好；安全开关（局域网源）刻意不导出，防导入时被静默开启。
+  /// 修改软件显示名称（传入空字符串或与默认名一致时恢复默认）。
+  Future<void> setCustomAppName(String value) async {
+    final sanitized = _sanitizeCustomName(value);
+    final stored = sanitized == AppMeta.appName ? '' : sanitized;
+    if (_customAppName == stored) return;
+    _customAppName = stored;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    if (stored.isEmpty) {
+      await prefs.remove(AppMeta.customAppNamePrefsKey);
+    } else {
+      await prefs.setString(AppMeta.customAppNamePrefsKey, stored);
+    }
+  }
+
+  /// 从已读取的图片字节设置软件自定义图标：
+  /// - 校验 ≤ 2 MB 与真实光栅图片魔数（PNG / JPEG / WEBP / GIF / BMP / ICO）
+  /// - 拷贝到应用私有目录，重启后原图移动/删除也不失效
+  Future<String?> setCustomAppIconFromBytes(
+    Uint8List bytes, {
+    String? fileName,
+  }) async {
+    if (bytes.isEmpty) {
+      return '所选图片文件为空，请重新选择。';
+    }
+    if (bytes.length > maxCustomIconBytes) {
+      return '图片超过 2 MB 上限，请选择更小的 PNG / JPG / WEBP 图标。';
+    }
+    if (!CoverImageLoader.hasValidImageMagicBytes(bytes)) {
+      return '文件不是有效的图片格式（仅支持 PNG / JPG / WEBP / GIF / BMP / ICO）。';
+    }
+
+    final ext = _detectImageExtension(bytes, fileName: fileName);
+    final baseDir =
+        _iconStorageDirOverride ?? await getApplicationSupportDirectory();
+    final brandDir = Directory('${baseDir.path}${Platform.pathSeparator}brand');
+    await brandDir.create(recursive: true);
+
+    final targetPath =
+        '${brandDir.path}${Platform.pathSeparator}custom_app_icon.$ext';
+    final oldPath = _customAppIconPath;
+    await File(targetPath).writeAsBytes(bytes, flush: true);
+
+    if (oldPath != null &&
+        oldPath != targetPath &&
+        !SecurityGuard.isUncOrDevicePath(oldPath)) {
+      try {
+        final oldFile = File(oldPath);
+        if (await oldFile.exists()) {
+          await oldFile.delete();
+        }
+      } catch (_) {}
+    }
+
+    _customAppIconPath = targetPath;
+    _customAppIconBytes = Uint8List.fromList(bytes);
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(AppMeta.customAppIconPathPrefsKey, targetPath);
+    return null;
+  }
+
+  /// 仅清除自定义图标，恢复默认应用图标。
+  Future<void> clearCustomAppIcon() async {
+    final oldPath = _customAppIconPath;
+    _customAppIconPath = null;
+    _customAppIconBytes = null;
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(AppMeta.customAppIconPathPrefsKey);
+    if (oldPath != null && !SecurityGuard.isUncOrDevicePath(oldPath)) {
+      try {
+        final oldFile = File(oldPath);
+        if (await oldFile.exists()) {
+          await oldFile.delete();
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// 一键恢复默认播放器名称与图标。
+  Future<void> resetBranding() async {
+    await setCustomAppName('');
+    await clearCustomAppIcon();
+  }
+
+  Future<void> setAutoCheckUpdate(bool value) async {
+    if (_autoCheckUpdate == value) return;
+    _autoCheckUpdate = value;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppMeta.autoCheckUpdatePrefsKey, value);
+  }
+
+  Future<void> setIgnoredUpdateVersion(String version) async {
+    final clean = version.trim();
+    if (_ignoredUpdateVersion == clean) return;
+    _ignoredUpdateVersion = clean;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    if (clean.isEmpty) {
+      await prefs.remove(AppMeta.ignoredUpdateVersionPrefsKey);
+    } else {
+      await prefs.setString(AppMeta.ignoredUpdateVersionPrefsKey, clean);
+    }
+  }
+
+  Future<void> setLastUpdateCheckMs(int epochMs) async {
+    _lastUpdateCheckMs = epochMs;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(AppMeta.lastUpdateCheckMsPrefsKey, epochMs);
+  }
+
+  static String _detectImageExtension(Uint8List bytes, {String? fileName}) {
+    if (bytes.length >= 8 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return 'png';
+    }
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return 'jpg';
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45) {
+      return 'webp';
+    }
+    if (bytes.length >= 6 && bytes[0] == 0x47 && bytes[1] == 0x49) {
+      return 'gif';
+    }
+    if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+      return 'bmp';
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x00 &&
+        bytes[1] == 0x00 &&
+        bytes[2] == 0x01 &&
+        bytes[3] == 0x00) {
+      return 'ico';
+    }
+    final lower = (fileName ?? '').toLowerCase();
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'jpg';
+    if (lower.endsWith('.webp')) return 'webp';
+    return 'png';
+  }
+
+  /// 备份导出：包含体验偏好与自定义软件名；安全开关与本机图标路径刻意不导出。
   Map<String, dynamic> toBackupJson() => {
         'themeMode': _themeMode.name,
         'autoPlayNext': _autoPlayNext,
         'resumePlayback': _resumePlayback,
         'playbackSpeed': _playbackSpeed,
+        'autoCheckUpdate': _autoCheckUpdate,
+        if (_customAppName.isNotEmpty) 'customAppName': _customAppName,
       };
 
   Future<void> applyBackupJson(Map<String, dynamic> json) async {
@@ -147,6 +381,14 @@ class AppSettingsController extends ChangeNotifier {
     final speed = json['playbackSpeed'];
     if (speed is num) {
       await setPlaybackSpeed(speed.toDouble());
+    }
+    final autoUpdate = json['autoCheckUpdate'];
+    if (autoUpdate is bool) {
+      await setAutoCheckUpdate(autoUpdate);
+    }
+    final brandName = json['customAppName'];
+    if (brandName is String) {
+      await setCustomAppName(brandName);
     }
   }
 }

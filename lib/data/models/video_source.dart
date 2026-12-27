@@ -1,78 +1,58 @@
 import '../../core/security/log_sanitizer.dart';
 
-/// 支持的标准视频源类型。
+/// 支持的视频源类型（v1.1 聚焦标准 JSON 目录协议）。
 enum VideoSourceType {
   standardJson,
-  m3uPlaylist,
 }
 
-/// M3U / M3U8 源的输入方式。
-enum M3uInputMode {
-  url,
-  inlineText,
-  localFile,
-}
-
-/// 用户本地配置的单个视频源。
+/// 用户本地配置的单个标准 JSON 视频源。
 class VideoSource {
   const VideoSource({
     required this.id,
     required this.name,
-    required this.type,
-    this.m3uInputMode = M3uInputMode.url,
-    this.url = '',
-    this.inlineContent,
-    this.localFilePath,
+    this.type = VideoSourceType.standardJson,
+    required this.url,
     required this.createdAt,
   });
 
   final String id;
   final String name;
   final VideoSourceType type;
-  final M3uInputMode m3uInputMode;
   final String url;
-  final String? inlineContent;
-  final String? localFilePath;
   final DateTime createdAt;
 
-  /// 是否为绑定本机磁盘路径的 M3U 本地文件源（不可跨设备备份导出/导入）。
-  bool get isLocalFileSource =>
-      type == VideoSourceType.m3uPlaylist &&
-      m3uInputMode == M3uInputMode.localFile;
+  /// 供界面安全展示的脱敏地址。
+  String get displayLocation => LogSanitizer.sanitize(url);
 
-  String get displayLocation {
-    if (type == VideoSourceType.standardJson) {
-      return LogSanitizer.sanitize(url);
-    }
-    switch (m3uInputMode) {
-      case M3uInputMode.url:
-        return LogSanitizer.sanitize(url);
-      case M3uInputMode.localFile:
-        return '本地文件：${localFilePath ?? ''}';
-      case M3uInputMode.inlineText:
-        final len = inlineContent?.length ?? 0;
-        return '粘贴文本（$len 字符）';
-    }
+  /// 规范化 URL 键（用于批量导入去重）。
+  static String normalizedUrlKey(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return trimmed.toLowerCase();
+    final normalizedPath = uri.path.endsWith('/') && uri.path.length > 1
+        ? uri.path.substring(0, uri.path.length - 1)
+        : uri.path;
+    final clean = uri.replace(
+      scheme: uri.scheme.toLowerCase(),
+      host: uri.host.toLowerCase(),
+      path: normalizedPath,
+      fragment: '',
+    );
+    return clean.toString();
   }
 
   VideoSource copyWith({
     String? id,
     String? name,
     VideoSourceType? type,
-    M3uInputMode? m3uInputMode,
     String? url,
-    String? inlineContent,
-    String? localFilePath,
     DateTime? createdAt,
   }) {
     return VideoSource(
       id: id ?? this.id,
       name: name ?? this.name,
       type: type ?? this.type,
-      m3uInputMode: m3uInputMode ?? this.m3uInputMode,
       url: url ?? this.url,
-      inlineContent: inlineContent ?? this.inlineContent,
-      localFilePath: localFilePath ?? this.localFilePath,
       createdAt: createdAt ?? this.createdAt,
     );
   }
@@ -82,46 +62,43 @@ class VideoSource {
       'id': id,
       'name': name,
       'type': type.name,
-      'm3uInputMode': m3uInputMode.name,
       'url': url,
-      if (inlineContent != null) 'inlineContent': inlineContent,
-      if (localFilePath != null) 'localFilePath': localFilePath,
       'createdAt': createdAt.toIso8601String(),
     };
   }
 
-  /// 导出备份专用序列化：强制剥离 `localFilePath`，防止泄漏本机用户名/目录结构。
-  Map<String, dynamic> toBackupJson() {
-    return {
-      'id': id,
-      'name': name,
-      'type': type.name,
-      'm3uInputMode': m3uInputMode.name,
-      'url': url,
-      if (inlineContent != null) 'inlineContent': inlineContent,
-      'createdAt': createdAt.toIso8601String(),
-    };
+  /// 备份导出专用序列化（仅含标准 JSON 源字段，不含任何本机文件路径）。
+  Map<String, dynamic> toBackupJson() => toJson();
+
+  /// 安全反序列化：平滑跳过旧版本残留的 `m3uPlaylist` 或无有效地址条目，升级不闪退。
+  static VideoSource? tryFromJson(Map<String, dynamic> json) {
+    final rawType = json['type']?.toString().trim() ?? '';
+    if (rawType.isNotEmpty && rawType != VideoSourceType.standardJson.name) {
+      return null;
+    }
+    final id = json['id']?.toString().trim() ?? '';
+    final url = json['url']?.toString().trim() ?? '';
+    if (id.isEmpty || url.isEmpty) {
+      return null;
+    }
+    final rawName = json['name']?.toString().trim() ?? '';
+    return VideoSource(
+      id: id,
+      name: rawName.isEmpty ? '未命名源' : rawName,
+      type: VideoSourceType.standardJson,
+      url: url,
+      createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
+          DateTime.now(),
+    );
   }
 
   factory VideoSource.fromJson(Map<String, dynamic> json) {
-    final typeName = json['type']?.toString() ?? '';
-    final type = VideoSourceType.values.firstWhere(
-      (e) => e.name == typeName,
-      orElse: () => VideoSourceType.standardJson,
-    );
-    final modeName = json['m3uInputMode']?.toString() ?? '';
-    final mode = M3uInputMode.values.firstWhere(
-      (e) => e.name == modeName,
-      orElse: () => M3uInputMode.url,
-    );
+    final rawName = json['name']?.toString().trim() ?? '';
     return VideoSource(
-      id: json['id']?.toString() ?? '',
-      name: json['name']?.toString() ?? '未命名源',
-      type: type,
-      m3uInputMode: mode,
-      url: json['url']?.toString() ?? '',
-      inlineContent: json['inlineContent']?.toString(),
-      localFilePath: json['localFilePath']?.toString(),
+      id: json['id']?.toString().trim() ?? '',
+      name: rawName.isEmpty ? '未命名源' : rawName,
+      type: VideoSourceType.standardJson,
+      url: json['url']?.toString().trim() ?? '',
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
           DateTime.now(),
     );

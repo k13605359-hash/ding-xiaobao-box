@@ -17,6 +17,7 @@ class PlayEpisode {
     required this.title,
     required this.url,
     required this.isDirectStream,
+    this.resumeId = '',
     this.httpHeaders = const {},
     this.blockReason,
   });
@@ -24,6 +25,9 @@ class PlayEpisode {
   final String title;
   final String url;
   final bool isDirectStream;
+
+  /// 用于断点续播稳健匹配剧集的本地稳定标识（剧集重排时不误匹配）。
+  final String resumeId;
   final Map<String, String> httpHeaders;
   final String? blockReason;
 }

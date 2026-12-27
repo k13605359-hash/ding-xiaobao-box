@@ -21,10 +21,9 @@ typedef PlaybackProgressCallback = FutureOr<void> Function(
 /// - 遵循 media_kit 1.2.6 避坑规范（全局复用单一 Player，防 Windows #1449 重复 dispose）。
 /// - 严格收紧 protocolWhitelist 为 ['tcp', 'tls', 'http', 'https', 'crypto']，防恶意 m3u8 借 libmpv 读本机文件。
 /// - 显式 ytdl=no，封死 mpv ytdl_hook 换行注入（CVE-2026-123095）。
-/// - 交给 libmpv 前预解析 DNS 并校验全部 IP（防域名指向内网/回环）。
-///   边界说明：libmpv 内部 HTTP 302 跟随不经过本校验（内核能力边界，M2 二审已明示）。
-/// - openRemoteStream 代次计数防切集竞态；处理生命周期恢复与退出前 stop()+dispose()。
-/// - 弱网出错时最多自动重连 3 次（退避 + 点播续播）。
+/// - 交给 libmpv 前预解析 DNS 并 Fail-Closed 校验全部 IP；断流重连前二次复检 DNS 并恢复倍速。
+/// - 顺序 stop-before-open 与 owner 隔离 `leavePage(owner)`，杜绝跨片残影、并发 stop 竞态与误杀新片。
+/// - 过滤 libmpv 软硬解回退等可恢复告警日志，绝不因非致命 error 日志误杀正常播放流。
 class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   AppPlayerController({
     required this.enableNativePlayer,
@@ -36,6 +35,17 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   static const Duration dnsCheckTimeout = Duration(seconds: 6);
   static const Duration progressReportInterval = Duration(seconds: 5);
+
+  /// libmpv 常见可恢复解码/音频回退日志特征（不应触发断流重连或中断播放）。
+  static const List<String> _recoverableLogHints = [
+    'hwdec',
+    'd3d11va',
+    'dxva2',
+    'mediacodec',
+    'falling back to software',
+    'hardware decoding',
+    'unsupported pixel format',
+  ];
 
   final bool enableNativePlayer;
   final HostLookup _hostLookup;
@@ -50,6 +60,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool _manualStop = false;
   bool _wasPlayingBeforePause = false;
   bool _retrying = false;
+  bool _opening = false;
+  bool _hasNativeStream = false;
   int _retryCount = 0;
   int _openGeneration = 0;
   int _activeGeneration = 0;
@@ -62,7 +74,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   double _rate = 1.0;
   double _volume = 100.0;
   double _volumeBeforeMute = 100.0;
-  String _statusText = '就绪：请输入标准视频直链或从片源选择剧集播放。';
+  String _statusText = '就绪：请从片库选择影片剧集开始播放。';
   String _currentTitle = '';
   String _currentUrlSanitized = '';
 
@@ -80,6 +92,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   VideoController? get videoController => _videoController;
   bool get isPlaying => _isPlaying;
   bool get isBuffering => _isBuffering;
+  bool get isOpening => _opening;
   Duration get position => _position;
   Duration get duration => _duration;
   double get rate => _rate;
@@ -89,6 +102,18 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   String get currentUrlSanitized => _currentUrlSanitized;
   bool get hasActiveMedia =>
       _currentUrlSanitized.isNotEmpty || _activeCleanUrl != null;
+
+  /// 判断 libmpv 报错日志是否为可恢复软解回退告警。
+  @visibleForTesting
+  static bool isRecoverableWarning(String error) {
+    final lower = error.toLowerCase();
+    for (final hint in _recoverableLogHints) {
+      if (lower.contains(hint)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   void _ensureInitialized() {
     if (!enableNativePlayer || _disposed || _player != null) {
@@ -122,7 +147,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       player.stream.playing.listen((playing) {
         if (_disposed) return;
         _isPlaying = playing;
-        if (!playing) {
+        if (playing) {
+          _retryCount = 0;
+        } else if (!_opening) {
           unawaited(_reportProgress(force: true));
         }
         notifyListeners();
@@ -155,7 +182,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }),
       player.stream.error.listen((error) {
         if (_disposed || error.isEmpty) return;
+        // 忽略硬解回退软解等非致命告警，绝不误杀正常播放流。
+        if (isRecoverableWarning(error)) {
+          return;
+        }
         final safeError = LogSanitizer.sanitize(error);
+        // 正在起播或已稳定播放中收到的非致命网络瞬断日志不直接中断播放。
+        if (_opening || _isPlaying) {
+          return;
+        }
         _statusText = '播放异常：$safeError';
         notifyListeners();
         unawaited(_maybeRetryAfterError(safeError));
@@ -168,8 +203,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 校验并播放远程直链（所有播放入口统一走此方法，确保安全防线不被绕过）。
   ///
-  /// [startPosition] 断点续播起点；[onProgress] 每 5 秒及暂停/停止/切换时回报进度；
-  /// [onCompleted] 自然播完时回调（用于自动连播下一集）。
+  /// 严格顺序：先完成 URL / 直链 / DNS 安全校验（校验不通过绝不误停当前正在播的合法流），
+  /// 再刷盘旧进度、顺序停止旧原生流，最后配置请求头并打开新媒体。
   Future<bool> openRemoteStream(
     String rawUrl, {
     String? title,
@@ -184,12 +219,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed) {
       return false;
     }
-    final generation = ++_openGeneration;
 
     final extracted = StreamUrlExtractor.extract(rawUrl);
     final cleanUrl = extracted.url;
     if (cleanUrl.isEmpty) {
-      _statusText = '提示：播放地址为空，请先输入或选择有效的视频直链。';
+      _statusText = '提示：播放地址为空，请先选择有效的剧集。';
       notifyListeners();
       return false;
     }
@@ -207,8 +241,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
 
+    final generation = ++_openGeneration;
+
     // DNS 前置校验（Fail-Closed）：域名解析失败/超时或解析到回环/链路本地/保留（及未授权局域网）地址时一律拦截。
-    // 测试模式下仅在显式注入 hostLookup 时执行，避免离线单测依赖外网 DNS。
     final host = securityCheck.normalizedUri!.host;
     if ((enableNativePlayer || _customHostLookup) &&
         !SecurityGuard.isIpLiteral(host)) {
@@ -231,6 +266,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       ...extracted.headers,
       ...httpHeaders,
     });
+    final effectiveHeaders = Map<String, String>.unmodifiable({
+      'User-Agent': AppMeta.defaultBrowserUserAgent,
+      ...mergedHeaders,
+    });
     final sanitized = LogSanitizer.sanitize(cleanUrl);
 
     // 切换前先把上一段播放的进度落盘，再挂接新回调与活跃代次。
@@ -242,10 +281,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _onCompleted = onCompleted;
     _callbackOwner = callbackOwner;
     _activeGeneration = generation;
+    _completedGeneration = -1;
     _lastProgressReport = DateTime.fromMillisecondsSinceEpoch(0);
 
     _activeCleanUrl = cleanUrl;
-    _activeHeaders = mergedHeaders;
+    _activeHeaders = effectiveHeaders;
     _activeAllowLan = allowLan;
     _currentTitle = (title ?? '').trim();
     _currentUrlSanitized = sanitized;
@@ -258,11 +298,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     if (!enableNativePlayer) {
+      _isPlaying = true;
       _statusText = '当前为测试模式，已校验并接收直链：$sanitized';
       notifyListeners();
       return true;
     }
 
+    _opening = true;
+    _isPlaying = false;
+    _isBuffering = true;
     try {
       _ensureInitialized();
       _statusText = '正在加载：$sanitized';
@@ -270,11 +314,19 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _nativeConfigured;
       if (_disposed || generation != _openGeneration) return false;
 
-      // 显式写入/清空 mpv user-agent 与 referrer，避免上一片请求头残留。
+      // 顺序停止旧流再开新流，彻底避免并发 stop 竞态与上一片尾帧残留。
+      if (_hasNativeStream && _player != null) {
+        await _player!.stop();
+        _hasNativeStream = false;
+        if (_disposed || generation != _openGeneration) return false;
+      }
+
+      // 显式写入有效默认浏览器 UA 并重置 referrer，防 CDN 403 与跨片请求头污染。
       final platform = _player!.platform;
       if (platform is NativePlayer) {
-        final ua = mergedHeaders['User-Agent'] ?? '';
-        final ref = mergedHeaders['Referer'] ?? '';
+        final ua = effectiveHeaders['User-Agent'] ??
+            AppMeta.defaultBrowserUserAgent;
+        final ref = effectiveHeaders['Referer'] ?? '';
         await platform.setProperty('user-agent', ua);
         await platform.setProperty('referrer', ref);
       }
@@ -283,22 +335,31 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       final start = (startPosition != null && startPosition > Duration.zero)
           ? startPosition
           : null;
-      // 始终显式传 httpHeaders（空 Map 而非 null），避免 media_kit Media.cache 复用旧头。
       await _player!.open(
-        Media(cleanUrl, httpHeaders: mergedHeaders, start: start),
+        Media(cleanUrl, httpHeaders: effectiveHeaders, start: start),
       );
       if (_disposed || generation != _openGeneration) return false;
+      _hasNativeStream = true;
       await _player!.setRate(_rate);
+      if (_disposed || generation != _openGeneration) return false;
+      _isPlaying = _player!.state.playing;
       return true;
     } catch (e) {
       if (_disposed || generation != _openGeneration) return false;
       _statusText = '启动播放失败：${LogSanitizer.sanitize(e.toString())}';
       notifyListeners();
       return false;
+    } finally {
+      if (generation == _openGeneration) {
+        _opening = false;
+        if (!_disposed) {
+          notifyListeners();
+        }
+      }
     }
   }
 
-  /// DNS 前置与重连安全校验（Fail-Closed：超时、异常或空解析结果均拒绝放行，防慢速 DNS / Rebinding 绕过）。
+  /// DNS 前置与重连安全校验（Fail-Closed：超时、异常或空解析结果均拒绝放行）。
   Future<SecurityCheckResult> _checkHostResolution(
     String host, {
     required bool allowLan,
@@ -327,7 +388,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// 重连前复检目标 URL 与最新 DNS 解析结果，防止 TTL=0 的 DNS Rebinding 在断流重连时指向内网。
+  /// 重连前复检目标 URL 与最新 DNS 解析结果，防 TTL=0 的 DNS Rebinding 指向内网。
   Future<SecurityCheckResult> _verifyReconnectSafety(
     String targetUrl, {
     required bool allowLan,
@@ -373,7 +434,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// 立即同步触发最后一次进度保存、解绑页面回调（防页面退出后残留引用或误连播），并等待落盘完成。
+  /// 立即同步触发最后一次进度保存、解绑页面回调，并等待落盘完成。
   Future<void> flushAndClearCallbacks({Object? owner}) async {
     if (owner != null && _callbackOwner != owner) {
       return;
@@ -392,8 +453,45 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  /// 离开影片详情页时安全释放本页占用的播放会话：
+  /// - 若已有新页面接管播放（`owner` 不匹配），绝不误杀新页面的流；
+  /// - 否则立即落盘进度、解绑回调、清空状态并彻底 `stop()` 原生内核，杜绝跨片残影与僵尸转圈。
+  Future<void> leavePage(Object owner) async {
+    if (_disposed || _callbackOwner != owner) {
+      return;
+    }
+    _manualStop = true;
+    _activeGeneration = 0;
+    final leaveGeneration = ++_openGeneration;
+    _opening = false;
+    await flushAndClearCallbacks(owner: owner);
+    if (_disposed || _openGeneration != leaveGeneration) {
+      return;
+    }
+
+    _activeCleanUrl = null;
+    _currentTitle = '';
+    _currentUrlSanitized = '';
+    _isPlaying = false;
+    _isBuffering = false;
+    _position = Duration.zero;
+    _duration = Duration.zero;
+    _statusText = '就绪：请从片库选择影片剧集开始播放。';
+    notifyListeners();
+
+    final player = _player;
+    if (player != null) {
+      try {
+        await player.stop();
+      } catch (_) {}
+      if (!_disposed && _openGeneration == leaveGeneration) {
+        _hasNativeStream = false;
+      }
+    }
+  }
+
   void _handleCompleted() {
-    if (_disposed || _manualStop || _retrying) {
+    if (_disposed || _manualStop || _retrying || _opening) {
       return;
     }
     if (_activeGeneration == 0 ||
@@ -437,7 +535,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   @visibleForTesting
   set debugRetrying(bool value) => _retrying = value;
 
-  /// 测试辅助：校验当前活跃流重连前的 DNS / URL 安全性（覆盖无原生内核环境下的 Rebinding 单测）。
+  /// 测试辅助：模拟起播进行中状态（验证快捷键保护）。
+  @visibleForTesting
+  set debugOpening(bool value) => _opening = value;
+
+  /// 测试辅助：校验当前活跃流重连前的 DNS / URL 安全性。
   @visibleForTesting
   Future<bool> debugVerifyActiveReconnectSafety() async {
     final activeUrl = _activeCleanUrl;
@@ -462,6 +564,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed ||
         _manualStop ||
         _retrying ||
+        _opening ||
         activeUrl == null ||
         player == null ||
         _retryCount >= 3) {
@@ -500,14 +603,23 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _statusText = '重连已拦截：${safety.message}';
         notifyListeners();
         await player.stop();
+        _hasNativeStream = false;
         return;
       }
       await player.open(Media(activeUrl, httpHeaders: _activeHeaders));
+      if (_disposed ||
+          _manualStop ||
+          generation != _openGeneration ||
+          _activeCleanUrl != activeUrl) {
+        return;
+      }
+      _hasNativeStream = true;
+      await player.setRate(_rate);
       if (lastPosition > Duration.zero && knownDuration > Duration.zero) {
         await player.seek(lastPosition);
       }
     } catch (e) {
-      if (!_disposed) {
+      if (!_disposed && generation == _openGeneration) {
         _statusText = '重连失败：${LogSanitizer.sanitize(e.toString())}';
         notifyListeners();
       }
@@ -517,9 +629,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> playOrPause() async {
+    if (_opening) return;
     final player = _player;
     if (player == null) {
-      _statusText = '提示：当前没有正在播放的媒体，请先点击“播放”。';
+      _statusText = '提示：当前没有正在播放的媒体，请先选择剧集。';
       notifyListeners();
       return;
     }
@@ -535,6 +648,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> seekRelative(Duration delta) async {
+    if (_opening) return;
     final player = _player;
     if (player == null) return;
     var target = player.state.position + delta;
@@ -572,13 +686,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _manualStop = true;
     _activeGeneration = 0;
     _openGeneration += 1;
+    _opening = false;
     await flushAndClearCallbacks();
     final player = _player;
     if (player != null) {
       await player.stop();
+      _hasNativeStream = false;
     }
     if (_disposed) return;
     _isPlaying = false;
+    _isBuffering = false;
     _statusText = '已停止播放。';
     notifyListeners();
   }
@@ -629,6 +746,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final flushFuture = flushAndClearCallbacks();
     _disposed = true;
     _activeGeneration = 0;
+    _opening = false;
     WidgetsBinding.instance.removeObserver(this);
     await flushFuture;
 
@@ -640,6 +758,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final player = _player;
     _player = null;
     _videoController = null;
+    _hasNativeStream = false;
     if (player != null) {
       try {
         await player.stop();

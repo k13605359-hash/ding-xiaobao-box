@@ -1,10 +1,10 @@
 <div align="center">
   <img src="assets/icon/app_icon.png" alt="丁小宝盒子 Logo" width="96" height="96" />
   <h1>丁小宝盒子（DingXiaoBao Box）</h1>
-  <p><strong>开源 · 纯净 · 安全优先的跨平台通用标准协议视频播放器</strong></p>
+  <p><strong>开源 · 纯净 · 安全优先的跨平台通用标准 JSON 协议视频播放器</strong></p>
   <p>
     <a href="https://github.com/k13605359-hash/ding-xiaobao-box/actions/workflows/build.yml"><img src="https://github.com/k13605359-hash/ding-xiaobao-box/actions/workflows/build.yml/badge.svg" alt="Build Status" /></a>
-    <a href="https://github.com/k13605359-hash/ding-xiaobao-box/releases"><img src="https://img.shields.io/badge/release-v1.0.0-06b6d4" alt="Release v1.0.0" /></a>
+    <a href="https://github.com/k13605359-hash/ding-xiaobao-box/releases"><img src="https://img.shields.io/badge/version-v1.1.0-00A8E1" alt="Version v1.1.0" /></a>
     <img src="https://img.shields.io/badge/Flutter-3.35.7-02569B?logo=flutter" alt="Flutter 3.35.7" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License" /></a>
   </p>
@@ -12,21 +12,20 @@
 
 ---
 
-**丁小宝盒子（DingXiaoBao Box）** 是一款基于 **Flutter `3.35.7` + `media_kit`（`libmpv`）** 从零原创构建的跨平台通用视频播放器框架。软件**不内置任何视频源**，专注为标准协议（通用分页影视 JSON 目录与 M3U / M3U8 列表）提供流畅的跨端播放体验与严格的客户端安全隔离。
+**丁小宝盒子（DingXiaoBao Box）** 是一款基于 **Flutter `3.35.7` + `media_kit`（`libmpv`）** 从零原创构建的跨平台通用视频播放器框架。软件**不内置任何视频源**，100% 聚焦通用标准影视 JSON 目录协议与批量 JSON 订阅清单，提供影院级跨端播放体验与严格的客户端安全隔离。
 
 ## 核心特性
 
-- **双标准协议原生解析**（详见 [`docs/protocol-v1.md`](docs/protocol-v1.md)）
-  - **通用标准分页影视 JSON 接口**：支持分类筛选、分页浏览、关键词搜索与 `$$$ / # / $` 多线路选集解析，自动容错参数拼接、UTF-8 BOM 及非标准响应头。
-  - **标准 M3U / M3U8 播放列表**：支持远程链接、粘贴文本与本地 `.m3u` / `.m3u8` 文件导入，自动识别多频道分组片单与独立单流 HLS 影片，支持 `|User-Agent=...&Referer=...` 请求头语法。
-  - **一键直链播放**：顶部/侧栏随时输入单个 `http(s)://` `.m3u8` 或 `.mp4` 直链验证播放。
-- **跨端自适应界面**
-  - 桌面宽屏（`≥ 720px`）自动切换左侧 `NavigationRail` + 详情双栏布局，手机/平板窄屏切换底部 `NavigationBar`；跨断点缩放或旋转屏幕时不断播、不丢状态。
-  - 支持**深色 / 浅色 / 跟随系统**三种外观主题实时切换。
+- **100% 聚焦标准 JSON 协议与批量订阅**（详见 [`docs/protocol-v1.md`](docs/protocol-v1.md)）
+  - **单源标准分页影视 JSON 接口**：支持分类筛选、分页浏览、关键词搜索、`$$$ / # / $` 多线路选集解析，自动补全相对/`//`/`mac://` 封面地址、容错参数拼接与详情接口降级兜底。
+  - **批量订阅清单导入**：支持远程链接、粘贴文本或本地 `.json` 文件，自动识别明文 JSON / Base64 / Base58 封装，兼容 MoonTV `api_site` 与 TVBox `sites`（仅保留标准 `type: 1` / `/provide/vod` 接口，自动跳过非标准与 JS/JAR 爬虫插件），内置并发测速与勾选预览。
+- **亚马逊 Prime Video 风格跨端界面**
+  - 桌面宽屏（`≥ 720px`）采用全宽顶部通栏导航（`首页`、`视频源` + 右上角 `搜索`、`快速切源`、`我`），无多余侧栏与废键；移动窄屏适配底部导航与带安全区的底部弹窗。
+  - **默认跟随系统昼夜切换**（午夜深海蓝黑 `#00050D` 夜晚模式 + 柔和浅灰 `#F5F5F7` 白天模式）；白天模式下播放画布仍维持影院暗黑底色，视频表面零实时高斯模糊。
+  - 支持软件级自定义**播放器名称与本地图标**（经 Flutter 官方 `file_selector` 一键选图，支持一键恢复默认）。
 - **顺手完整的观影体验**
-  - **观看历史与断点续播**：每 5 秒及暂停/切集/退出时自动保存进度，重进详情页一键定位续播。
-  - **自然完播自动连播**：当前集播放完毕后自动切换并播放同线路下一集（可随时开关）。
-  - **本地收藏夹 & 单文件 JSON 备份**：一键收藏常看条目；支持将视频源、收藏夹、观看历史与播放偏好导出为单个 `.json` 文件或剪贴板文本，跨设备安全合并恢复。
+  - **进详情自动播放 & 4 列紧凑选集**：无历史记录自动开播首集，有记录按稳定剧集标识精准断点续播；退出详情页安全清停防跨片残影；4 列紧凑选集网格支持一键「正序 / 倒序」与自动连播下一集。
+  - **本地收藏夹 & 单文件 JSON 备份**：一键收藏常看条目；支持导出/导入单个 `.json` 备份文件（兼容官方文件选择器与剪贴板），跨设备安全合并恢复。
   - **全套交互控制**：`0.5x–2.0x` 倍速切换并自动记忆偏好，移动端触屏手势 + 桌面端完整键盘快捷键。
 
 ## 客户端安全防线
@@ -95,7 +94,7 @@ flutter build apk --release --split-per-abi
 
 ## 开源合规免责声明
 
-> 本软件为开源通用视频播放器框架，仅提供本地界面与标准协议（JSON / M3U / M3U8）解析能力，不内置、不提供、不托管也不推荐任何视频源或媒体内容。所有视频源均由用户自行导入，其合法性、版权授权及观看行为产生的全部法律责任由用户自行承担。本软件严禁用于任何侵犯著作权或违反所在地法律法规的用途。继续使用即表示您已阅读并同意本声明。
+> 本软件为开源通用视频播放器框架，仅提供本地界面与标准 JSON 协议解析能力，不内置、不提供、不托管也不推荐任何视频源或媒体内容。所有视频源均由用户自行导入，其合法性、版权授权及观看行为产生的全部法律责任由用户自行承担。本软件严禁用于任何侵犯著作权或违反所在地法律法规的用途。继续使用即表示您已阅读并同意本声明。
 
 ## 开源协议
 
