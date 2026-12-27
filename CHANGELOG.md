@@ -4,7 +4,7 @@
 
 ---
 
-## [1.1.0] - 2026-12-27 (待本地验收后发版)
+## [1.1.0] - 2026-12-28
 
 ### 视觉与交互重构（亚马逊 Prime Video 风格）
 - **全新顶栏通栏架构**：桌面宽屏取消左侧边栏，升级为亚马逊 Prime Video 风格全宽顶栏（主导航仅保留 `首页` 与 `视频源`，右上角 3 个实功能入口 `搜索`、`快速切源`、`我`）；移动端采用底部导航 + 带安全区内边距的底部弹窗，彻底清零冗余与无效按钮。
@@ -20,7 +20,8 @@
 ### 底层兼容、稳定性与 CI 加固
 - **真实源兼容增强**：`SafeHttpClient` 与 `AppPlayerController` 启用标准浏览器 `User-Agent`；`StandardVodParser` 自动补全 `//`、相对路径与 `mac://` 封面地址；`VodService.fetchDetail` 增加 `ac=videolist` 与源内缓存降级兜底且严禁跨片错配；`SecurityGuard` 放行代理软件 IPv6 Fake-IP（`fc00::/18`）。
 - **播放器状态机加固**：落地顺序停播防并发竞态、`leavePage(owner)` 彻底解决跨片尾帧/转圈残影、过滤 libmpv 软硬解回退告警防误杀正常播放、起播中保护快捷键防卡死、断流重连恢复倍速，以及非全屏下绝不误吞 `Esc` 键。
-- **备份与 CI 细节收口**：`BackupService` 读写与环境变量路径补齐 UNC 拦截、`exclusive: true` 防误覆盖与毫秒级文件名，支持官方文件选择器一键导入；`build.yml` 与 `build.gradle.kts` 补齐 Android 签名 `.properties` 特殊字符转义、`storeFile.exists()` 核验与 `if: always()` 密钥文件清理。
+- **备份与 CI 细节收口**：`BackupService` 读写与环境变量路径补齐 UNC 拦截、`exclusive: true` 防误覆盖与毫秒级文件名，支持官方文件选择器一键导入、超 200 源完整回读、跨设备同址去重与历史/收藏重映射，以及同 ID 异址隔离防串片；`build.yml` 与 `build.gradle.kts` 补齐 Android 签名 `.properties` 特殊字符转义、UTF-8 读取、`storeFile.exists()` 核验与 `if: always()` 密钥文件清理。
+- **全仓三轮深度审查收口（84/84 自动化测试）**：修复横屏小窗免责声明与首页空态滚动防溢、720px/390px/640×320 窄屏零溢出、百集长剧选集限高懒加载、切集失败保留原选中态、剧集删改重排防串进度、编辑换站点自动隔离源 ID、自定义图标首帧解码验图与按可见字符安全截断，以及 Android 更新弹窗按运行架构 `Abi` 精准匹配对应 APK。
 
 ---
 
