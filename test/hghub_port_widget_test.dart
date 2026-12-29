@@ -13,6 +13,7 @@ import 'package:ding_xiaobao_box/ui/pages/library_page.dart';
 import 'package:ding_xiaobao_box/ui/pages/search_page.dart';
 import 'package:ding_xiaobao_box/ui/pages/settings_page.dart';
 import 'package:ding_xiaobao_box/ui/pages/sources_page.dart';
+import 'package:ding_xiaobao_box/ui/pages/vod_detail_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -282,6 +283,103 @@ void main() {
     expect(find.text('动漫源'), findsOneWidget);
     expect(find.text('主力源'), findsNothing);
   });
+
+  testWidgets('P1-1：目标源已有旧历史时换源仍对齐当前集数与进度', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final source = VideoSource(
+      id: 'src_b',
+      name: '源B',
+      url: 'https://b.example.com/api.php/provide/vod',
+      createdAt: DateTime.utc(2026, 12, 27),
+    );
+    const summary = VodSummary(id: 'vb', name: '换源对齐剧', typeId: '1');
+    final detail = VodDetail(
+      id: 'vb',
+      name: '换源对齐剧',
+      typeId: '1',
+      playSources: [
+        PlaySource(
+          name: '主线',
+          episodes: [
+            for (var i = 1; i <= 8; i++)
+              PlayEpisode(
+                title: '第0$i集',
+                url: 'https://example.com/b$i.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep_b$i',
+              ),
+          ],
+        ),
+      ],
+    );
+
+    final player = AppPlayerController(enableNativePlayer: false);
+    final settings = AppSettingsController();
+    final history = WatchHistoryRepository();
+    final favorites = FavoritesRepository();
+    addTearDown(() async {
+      await player.disposeOnce();
+      settings.dispose();
+      history.dispose();
+      favorites.dispose();
+    });
+    await Future.wait([settings.load(), history.load(), favorites.load()]);
+    await history.upsert(
+      WatchHistoryEntry(
+        sourceId: 'src_b',
+        sourceName: '源B',
+        vodId: 'vb',
+        vodName: '换源对齐剧',
+        lineIndex: 0,
+        lineName: '主线',
+        episodeIndex: 2,
+        episodeTitle: '第03集',
+        episodeId: 'ep_b3',
+        positionMs: 45000,
+        durationMs: 1200000,
+        updatedAt: DateTime.utc(2026, 12, 20),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: VodDetailPage(
+          source: source,
+          summary: summary,
+          vodService: _DetailOnlyVodService(detail),
+          playerController: player,
+          settingsController: settings,
+          historyRepository: history,
+          favoritesRepository: favorites,
+          autoPlayOnOpen: true,
+          alignEpisodeTitle: '第08集',
+          alignEpisodeIndex: 7,
+          inheritPosition: const Duration(minutes: 12),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(player.currentTitle, contains('第08集'));
+    expect(player.currentUrlSanitized, contains('b8.m3u8'));
+    expect(player.position, const Duration(minutes: 12));
+    expect(player.currentTitle, isNot(contains('第03集')));
+  });
+}
+
+class _DetailOnlyVodService extends VodService {
+  _DetailOnlyVodService(this.detail);
+  final VodDetail detail;
+
+  @override
+  Future<VodDetail> fetchDetail(
+    VideoSource source,
+    VodSummary summary, {
+    required bool allowLan,
+  }) async =>
+      detail;
 }
 
 class _SilentVodService extends VodService {

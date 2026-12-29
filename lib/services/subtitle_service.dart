@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -54,10 +53,7 @@ class SubtitleService {
     if (bytes.length > SubtitleParser.maxSubtitleBytes) {
       throw const FormatException('字幕超过 2 MB 安全上限。');
     }
-    var text = utf8.decode(bytes, allowMalformed: true);
-    if (text.startsWith('\uFEFF')) {
-      text = text.substring(1);
-    }
+    final text = SubtitleParser.decodeBytes(bytes);
     return SubtitleParser.toWebVtt(text);
   }
 }

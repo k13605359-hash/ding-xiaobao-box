@@ -86,6 +86,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
   String? _episodeHint;
   WatchHistoryEntry? _savedHistory;
   bool _hasPlayedInSession = false;
+  bool _switchingSource = false;
 
   @override
   void initState() {
@@ -164,7 +165,13 @@ class _VodDetailPageState extends State<VodDetailPage> {
         widget.source.id,
         detail.id,
       );
-      final initialLine = _resolveInitialLineIndex(detail, saved);
+      final switchingSource = widget.alignEpisodeTitle != null ||
+          widget.alignEpisodeIndex != null;
+      // 换源时忽略目标源旧历史，避免把当前集数/进度覆盖成目标源上次看到的位置。
+      final initialLine = _resolveInitialLineIndex(
+        detail,
+        switchingSource ? null : saved,
+      );
       setState(() {
         _detail = detail;
         _savedHistory = saved;
@@ -175,29 +182,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
       if (detail.playSources.isEmpty) return;
       final line = detail.playSources[initialLine];
 
-      // 1) 从历史续播入口进入或自动起播开启且存在历史记录：精准恢复集数与进度。
-      if (saved != null && (widget.autoResume || widget.autoPlayOnOpen)) {
-        final matchedIdx = _resolveHistoryEpisodeIndex(line, saved);
-        if (matchedIdx != null) {
-          final ep = line.episodes[matchedIdx];
-          final resumePos =
-              widget.settingsController.resumePlayback && saved.canResume
-                  ? saved.position
-                  : null;
-          unawaited(
-            _selectEpisode(
-              initialLine,
-              matchedIdx,
-              ep,
-              startPosition: resumePos,
-            ),
-          );
-          return;
-        }
-      }
-
-      // 2) 换源进入时按集数/标题对齐，并继承断点进度。
-      if (widget.alignEpisodeTitle != null || widget.alignEpisodeIndex != null) {
+      // 1) 换源进入时优先按集数/标题对齐，并继承断点进度。
+      if (switchingSource) {
         final aligned = SourceSwitchService.resolveAlignedEpisodeIndex(
           line: line,
           currentTitle: widget.alignEpisodeTitle ?? '',
@@ -212,6 +198,29 @@ class _VodDetailPageState extends State<VodDetailPage> {
               aligned,
               line.episodes[aligned],
               startPosition: widget.inheritPosition,
+            ),
+          );
+          return;
+        }
+      }
+
+      // 2) 从历史续播入口进入或自动起播开启且存在历史记录：精准恢复集数与进度。
+      if (!switchingSource &&
+          saved != null &&
+          (widget.autoResume || widget.autoPlayOnOpen)) {
+        final matchedIdx = _resolveHistoryEpisodeIndex(line, saved);
+        if (matchedIdx != null) {
+          final ep = line.episodes[matchedIdx];
+          final resumePos =
+              widget.settingsController.resumePlayback && saved.canResume
+                  ? saved.position
+                  : null;
+          unawaited(
+            _selectEpisode(
+              initialLine,
+              matchedIdx,
+              ep,
+              startPosition: resumePos,
             ),
           );
           return;
@@ -481,6 +490,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
   }
 
   Future<void> _openSourceSwitch() async {
+    if (_switchingSource) return;
     final sources = widget.sourceRepository?.sources ?? const <VideoSource>[];
     if (sources.length < 2) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -488,6 +498,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       );
       return;
     }
+    _switchingSource = true;
     final title = _detail?.name ?? widget.summary.name;
     final switcher = SourceSwitchService(
       aggregateSearch: widget.aggregateSearchService ??
@@ -495,12 +506,33 @@ class _VodDetailPageState extends State<VodDetailPage> {
       associations: widget.associationRepository,
     );
 
-    if (!mounted) return;
+    if (!mounted) {
+      _switchingSource = false;
+      return;
+    }
+
+    BuildContext? loadingDialogContext;
+    var loadingDialogOpen = false;
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (context) => const Center(child: CircularProgressIndicator()),
-    );
+      builder: (dialogContext) {
+        loadingDialogContext = dialogContext;
+        loadingDialogOpen = true;
+        return const Center(child: CircularProgressIndicator());
+      },
+    ).whenComplete(() {
+      loadingDialogOpen = false;
+    });
+
+    void closeLoadingDialog() {
+      final dialogContext = loadingDialogContext;
+      if (!loadingDialogOpen || dialogContext == null || !dialogContext.mounted) {
+        return;
+      }
+      Navigator.of(dialogContext).pop();
+      loadingDialogOpen = false;
+    }
 
     List<SourceSwitchCandidate> candidates = const [];
     try {
@@ -511,15 +543,19 @@ class _VodDetailPageState extends State<VodDetailPage> {
         allowLan: widget.settingsController.allowLanSources,
       );
     } catch (e) {
-      if (mounted) Navigator.of(context).pop();
+      closeLoadingDialog();
+      _switchingSource = false;
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('换源检索失败：$e')),
       );
       return;
     }
-    if (!mounted) return;
-    Navigator.of(context).pop();
+    closeLoadingDialog();
+    if (!mounted) {
+      _switchingSource = false;
+      return;
+    }
 
     final chosen = await showModalBottomSheet<SourceSwitchCandidate>(
       context: context,
@@ -565,7 +601,10 @@ class _VodDetailPageState extends State<VodDetailPage> {
         );
       },
     );
-    if (chosen == null || !mounted) return;
+    if (chosen == null || !mounted) {
+      _switchingSource = false;
+      return;
+    }
 
     await widget.associationRepository?.rememberPair(
       title: title,
@@ -594,29 +633,36 @@ class _VodDetailPageState extends State<VodDetailPage> {
         ? widget.playerController.position
         : _savedHistory?.position;
 
-    if (!mounted) return;
-    await Navigator.of(context).pushReplacement(
-      MaterialPageRoute<void>(
-        builder: (_) => VodDetailPage(
-          source: chosen.source,
-          summary: chosen.summary,
-          vodService: widget.vodService,
-          playerController: widget.playerController,
-          settingsController: widget.settingsController,
-          historyRepository: widget.historyRepository,
-          favoritesRepository: widget.favoritesRepository,
-          sourceRepository: widget.sourceRepository,
-          followRepository: widget.followRepository,
-          associationRepository: widget.associationRepository,
-          aggregateSearchService: widget.aggregateSearchService,
-          subtitleService: widget.subtitleService,
-          autoPlayOnOpen: true,
-          inheritPosition: inherit,
-          alignEpisodeTitle: playingTitle,
-          alignEpisodeIndex: playingIndex,
+    if (!mounted) {
+      _switchingSource = false;
+      return;
+    }
+    try {
+      await Navigator.of(context).pushReplacement(
+        MaterialPageRoute<void>(
+          builder: (_) => VodDetailPage(
+            source: chosen.source,
+            summary: chosen.summary,
+            vodService: widget.vodService,
+            playerController: widget.playerController,
+            settingsController: widget.settingsController,
+            historyRepository: widget.historyRepository,
+            favoritesRepository: widget.favoritesRepository,
+            sourceRepository: widget.sourceRepository,
+            followRepository: widget.followRepository,
+            associationRepository: widget.associationRepository,
+            aggregateSearchService: widget.aggregateSearchService,
+            subtitleService: widget.subtitleService,
+            autoPlayOnOpen: true,
+            inheritPosition: inherit,
+            alignEpisodeTitle: playingTitle,
+            alignEpisodeIndex: playingIndex,
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _switchingSource = false;
+    }
   }
 
   @override

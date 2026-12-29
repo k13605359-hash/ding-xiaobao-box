@@ -261,6 +261,7 @@ class BackupService {
           if (existingByUrl.id != source.id) {
             sourceIdRemap[source.id] = existingByUrl.id;
           }
+          await sourceRepository.mergeSourceTags(existingByUrl.id, source.tags);
           skipped += 1;
           continue;
         }

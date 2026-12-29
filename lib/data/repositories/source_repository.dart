@@ -75,6 +75,23 @@ class SourceRepository extends ChangeNotifier {
     await _persist();
   }
 
+  /// 将备份中的标签合并进已有同源（去重并遵守上限），不覆盖源身份。
+  Future<void> mergeSourceTags(String sourceId, Iterable<String> tags) async {
+    final idx = _sources.indexWhere((s) => s.id == sourceId);
+    if (idx == -1) return;
+    final merged = VideoSource.normalizeTags([
+      ..._sources[idx].tags,
+      ...tags,
+    ]);
+    if (merged.length == _sources[idx].tags.length &&
+        merged.every(_sources[idx].tags.contains)) {
+      return;
+    }
+    _sources[idx] = _sources[idx].copyWith(tags: merged);
+    notifyListeners();
+    await _persist();
+  }
+
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(AppMeta.sourcesPrefsKey);

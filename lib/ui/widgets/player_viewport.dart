@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../../core/security/security_guard.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
@@ -242,16 +243,24 @@ class _PlayerViewportState extends State<PlayerViewport> {
     );
     controller.dispose();
     if (url == null || url.isEmpty) return;
+    final generation = widget.playerController.playbackGeneration;
+    final playingUrl = widget.playerController.currentUrlSanitized;
     try {
       final service = widget.subtitleService ?? SubtitleService();
       final vtt = await service.loadRemote(
         url,
         allowLan: widget.settingsController.allowLanSources,
       );
+      if (!mounted) return;
+      if (widget.playerController.playbackGeneration != generation ||
+          widget.playerController.currentUrlSanitized != playingUrl) {
+        return;
+      }
       await widget.playerController.loadExternalSubtitleData(
         vtt,
         title: '远程字幕',
       );
+      if (!mounted) return;
       _showOsd('已加载远程字幕');
     } catch (e) {
       if (!mounted) return;
@@ -269,6 +278,25 @@ class _PlayerViewportState extends State<PlayerViewport> {
       );
       final file = await openFile(acceptedTypeGroups: const [group]);
       if (file == null) return;
+      final localPath = file.path.trim();
+      if (localPath.isNotEmpty && SecurityGuard.isUncOrDevicePath(localPath)) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('字幕仅支持本机文件，不支持网络共享路径。')),
+        );
+        return;
+      }
+      if (localPath.isNotEmpty) {
+        final service = widget.subtitleService ?? SubtitleService();
+        final vtt = await service.loadLocalFile(localPath);
+        if (!mounted) return;
+        await widget.playerController.loadExternalSubtitleData(
+          vtt,
+          title: file.name,
+        );
+        _showOsd('已加载本地字幕');
+        return;
+      }
       final bytes = await readPickedFile(file, maxBytes: 2 * 1024 * 1024);
       if (bytes == null) {
         if (!mounted) return;

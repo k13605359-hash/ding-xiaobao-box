@@ -74,6 +74,7 @@ class _BrowsePageState extends State<BrowsePage> {
   bool _crossSourceMode = false;
   List<AggregatedSearchHit> _crossSourceItems = const [];
   bool _crossSourceLoading = false;
+  int _crossSourceSeq = 0;
 
   @override
   void initState() {
@@ -271,7 +272,15 @@ class _BrowsePageState extends State<BrowsePage> {
     final sources = _homeTagFilter == null
         ? widget.sourceRepository.sources
         : widget.sourceRepository.sourcesWithTag(_homeTagFilter);
-    if (sources.isEmpty) return;
+    final requestSeq = ++_crossSourceSeq;
+    if (sources.isEmpty) {
+      setState(() {
+        _crossSourceMode = true;
+        _crossSourceItems = const [];
+        _crossSourceLoading = false;
+      });
+      return;
+    }
     setState(() {
       _crossSourceMode = true;
       _crossSourceLoading = true;
@@ -290,6 +299,7 @@ class _BrowsePageState extends State<BrowsePage> {
             page: 1,
             allowLan: widget.settingsController.allowLanSources,
           );
+          if (requestSeq != _crossSourceSeq) return;
           for (final item in page.items.take(8)) {
             hits.add(
               SearchSourceHit(
@@ -306,7 +316,7 @@ class _BrowsePageState extends State<BrowsePage> {
     await Future.wait([
       for (var i = 0; i < 4 && i < sources.length; i++) worker(),
     ]);
-    if (!mounted) return;
+    if (!mounted || requestSeq != _crossSourceSeq) return;
     setState(() {
       _crossSourceItems = AggregateSearchService.aggregateHits(
         hits,
@@ -332,9 +342,11 @@ class _BrowsePageState extends State<BrowsePage> {
                 label: Text(_crossSourceMode ? '返回当前源' : '跨源最新'),
                 onPressed: () {
                   if (_crossSourceMode) {
+                    _crossSourceSeq += 1;
                     setState(() {
                       _crossSourceMode = false;
                       _crossSourceItems = const [];
+                      _crossSourceLoading = false;
                     });
                     return;
                   }
@@ -345,7 +357,12 @@ class _BrowsePageState extends State<BrowsePage> {
                 FilterChip(
                   label: const Text('全部标签'),
                   selected: _homeTagFilter == null,
-                  onSelected: (_) => setState(() => _homeTagFilter = null),
+                  onSelected: (_) {
+                    setState(() => _homeTagFilter = null);
+                    if (_crossSourceMode) {
+                      unawaited(_loadCrossSourceLatest());
+                    }
+                  },
                 ),
               for (final tag in tags)
                 FilterChip(
@@ -358,6 +375,9 @@ class _BrowsePageState extends State<BrowsePage> {
                     if (matched.isNotEmpty) {
                       widget.settingsController
                           .setActiveSourceId(matched.first.id);
+                    }
+                    if (_crossSourceMode) {
+                      unawaited(_loadCrossSourceLatest());
                     }
                   },
                 ),

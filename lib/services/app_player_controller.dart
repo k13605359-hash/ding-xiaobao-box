@@ -116,6 +116,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   String get currentUrlSanitized => _currentUrlSanitized;
   bool get hasActiveMedia =>
       _currentUrlSanitized.isNotEmpty || _activeCleanUrl != null;
+  int get playbackGeneration => _openGeneration;
   List<SubtitleTrack> get subtitleTracks =>
       List<SubtitleTrack>.unmodifiable(_subtitleTracks);
   SubtitleTrack get selectedSubtitle => _selectedSubtitle;
@@ -156,10 +157,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         await platform.setProperty('ytdl', 'no');
         await platform.setProperty('network-timeout', '15');
         await platform.setProperty('cache-secs', '30');
-        await platform.setProperty(
-          'stream-lavf-o',
-          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
-        );
         await _applyNativeProxy(platform);
       }();
     }
@@ -984,6 +981,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _appliedProxyUrl = proxy;
     try {
       await platform.setProperty('http-proxy', proxy);
+    } catch (_) {}
+    try {
+      // mpv 仅在 http-proxy 非空时传给 FFmpeg；关闭模式必须用 stream-lavf-o
+      // 显式写入空 http_proxy，覆盖进程内 http_proxy/https_proxy 环境变量。
+      await platform.setProperty(
+        'stream-lavf-o',
+        NetworkProxyRuntime.mediaKitLavfOptions(),
+      );
     } catch (_) {}
   }
 

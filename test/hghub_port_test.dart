@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
 import 'package:ding_xiaobao_box/data/models/library_models.dart';
 import 'package:ding_xiaobao_box/data/models/search_models.dart';
@@ -286,6 +288,20 @@ void main() {
       );
     });
 
+    test('字幕字节可识别 UTF-16 BOM 与 GBK 中文', () {
+      final utf16 = Uint8List.fromList([
+        0xFF,
+        0xFE,
+        0x4B,
+        0x6D,
+        0xD5,
+        0x8B,
+      ]);
+      expect(SubtitleParser.decodeBytes(utf16), '测试');
+      final gbk = Uint8List.fromList([0xB2, 0xE2, 0xCA, 0xD4]);
+      expect(SubtitleParser.decodeBytes(gbk), '测试');
+    });
+
     test('测试模式下可加载外部字幕并开关字幕轨', () async {
       final player = AppPlayerController(enableNativePlayer: false);
       addTearDown(player.disposeOnce);
@@ -326,6 +342,39 @@ void main() {
       final reloaded = AppSettingsController();
       await reloaded.load();
       expect(reloaded.proxy.mode, NetworkProxyMode.off);
+    });
+
+    test('关闭代理时 libmpv 通过 stream-lavf-o 强制直连，IPv6 主机加方括号', () {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.off),
+      );
+      expect(NetworkProxyRuntime.mediaKitProxyUrl(), isEmpty);
+      expect(
+        NetworkProxyRuntime.mediaKitLavfOptions(),
+        contains('http_proxy='),
+      );
+      expect(
+        NetworkProxyRuntime.findProxy(Uri.parse('https://example.com')),
+        'DIRECT',
+      );
+
+      expect(NetworkProxySettings.sanitizeHost('bad host!'), isEmpty);
+      expect(NetworkProxySettings.sanitizeHost('evil.com;drop'), isEmpty);
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(
+          mode: NetworkProxyMode.custom,
+          host: '2001:db8::1',
+          port: 7890,
+        ),
+      );
+      expect(
+        NetworkProxyRuntime.mediaKitProxyUrl(),
+        'http://[2001:db8::1]:7890',
+      );
+      expect(
+        NetworkProxyRuntime.findProxy(Uri.parse('https://example.com')),
+        'PROXY [2001:db8::1]:7890',
+      );
     });
 
     test('视频源标签可规范化、筛选并随 JSON 持久化', () async {
@@ -426,6 +475,78 @@ void main() {
       expect(exported, contains('"follows"'));
       expect(exported, contains('"searchHistory"'));
     });
+
+    test('导入同 URL 既有源时合并备份标签且不覆盖源身份', () async {
+      final src = SourceRepository();
+      final fav = FavoritesRepository();
+      final hist = WatchHistoryRepository();
+      final settings = AppSettingsController();
+      await Future.wait([src.load(), fav.load(), hist.load(), settings.load()]);
+      await src.addSource(
+        VideoSource(
+          id: 'local_src',
+          name: '本地源',
+          url: 'https://same.example.com/api.php/provide/vod',
+          createdAt: DateTime.utc(2026, 12, 27),
+          tags: const ['主力'],
+        ),
+      );
+      final backup = BackupService(
+        sourceRepository: src,
+        favorites: fav,
+        history: hist,
+        settings: settings,
+      );
+      const incoming = '''
+{
+  "format": "dingxiaobao-box-backup",
+  "schemaVersion": 1,
+  "sources": [
+    {
+      "id": "remote_src",
+      "name": "备份源",
+      "type": "standardJson",
+      "url": "https://same.example.com/api.php/provide/vod",
+      "createdAt": "2026-12-27T00:00:00.000Z",
+      "tags": ["4K", "主力"]
+    }
+  ],
+  "favorites": [],
+  "history": []
+}
+''';
+      await backup.importJson(incoming);
+      expect(src.sources, hasLength(1));
+      expect(src.sources.single.id, 'local_src');
+      expect(src.sources.single.tags, ['主力', '4K']);
+    });
+  });
+
+  group('追更取消竞态', () {
+    test('检查过程中取消追更后不会把条目写回列表', () async {
+      final sources = SourceRepository();
+      final follows = FollowRepository();
+      await Future.wait([sources.load(), follows.load()]);
+      await sources.addSource(_source('s1', '源1'));
+      final entry = FollowEntry(
+        sourceId: 's1',
+        sourceName: '源1',
+        vodId: 'v1',
+        vodName: '测试影片',
+        knownEpisodeCount: 2,
+        addedAt: DateTime.utc(2026, 12, 27),
+      );
+      await follows.upsert(entry);
+
+      final vod = _CancelDuringCheckVodService(follows);
+      final service = FollowUpdateService(
+        vodService: vod,
+        follows: follows,
+        sources: sources,
+      );
+      await service.checkAll(allowLan: false);
+      expect(follows.items, isEmpty);
+    });
   });
 }
 
@@ -445,6 +566,38 @@ WatchHistoryEntry _history(String vodId) => WatchHistoryEntry(
       episodeIndex: 0,
       updatedAt: DateTime.utc(2026, 12, 27),
     );
+
+class _CancelDuringCheckVodService extends VodService {
+  _CancelDuringCheckVodService(this.follows);
+  final FollowRepository follows;
+
+  @override
+  Future<VodDetail> fetchDetail(
+    VideoSource source,
+    VodSummary summary, {
+    required bool allowLan,
+  }) async {
+    await follows.remove(LibraryKeys.of(source.id, summary.id));
+    return const VodDetail(
+      id: 'v1',
+      name: '测试影片',
+      typeId: '1',
+      remarks: '更新至3集',
+      playSources: [
+        PlaySource(
+          name: '主线',
+          episodes: [
+            PlayEpisode(
+              title: '第01集',
+              url: 'https://example.com/1.m3u8',
+              isDirectStream: true,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
 
 class _SelectiveVodService extends VodService {
   @override

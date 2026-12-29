@@ -832,7 +832,9 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
         ),
         const SizedBox(height: 4),
         Text(
-          '接口、封面与播放拉流共用此配置。安全校验（协议白名单、DNS 内网拦截、重定向复检）始终生效。',
+          '接口、封面与播放拉流共用此配置。安全校验（协议白名单、DNS 内网拦截、重定向复检）始终生效。'
+          '「跟随系统」读取 HTTP_PROXY / HTTPS_PROXY 等环境变量；开启代理后，目标域名由代理端解析。'
+          '「关闭代理」会强制直连，并通过播放内核 stream-lavf-o 覆盖环境变量中的代理。',
           style: theme.textTheme.bodySmall?.copyWith(
             color: theme.colorScheme.onSurfaceVariant,
           ),

@@ -91,6 +91,43 @@ class _SearchPageState extends State<SearchPage> {
     if (mounted) setState(() {});
   }
 
+  void _invalidateSearch() {
+    _requestSeq += 1;
+  }
+
+  List<AggregatedSearchHit> _mergeHits(
+    List<AggregatedSearchHit> existing,
+    List<AggregatedSearchHit> incoming,
+  ) {
+    final merged = <String, AggregatedSearchHit>{
+      for (final hit in existing) hit.titleKey: hit,
+    };
+    for (final hit in incoming) {
+      final prev = merged[hit.titleKey];
+      if (prev == null) {
+        merged[hit.titleKey] = hit;
+        continue;
+      }
+      final hits = [...prev.hits];
+      final seen = {for (final item in prev.hits) '${item.source.id}|${item.summary.id}'};
+      for (final item in hit.hits) {
+        if (seen.add('${item.source.id}|${item.summary.id}')) {
+          hits.add(item);
+        }
+      }
+      merged[hit.titleKey] = AggregatedSearchHit(
+        titleKey: prev.titleKey,
+        displayName: prev.displayName,
+        pic: prev.pic.isNotEmpty ? prev.pic : hit.pic,
+        remarks: prev.remarks.isNotEmpty ? prev.remarks : hit.remarks,
+        typeName: prev.typeName.isNotEmpty ? prev.typeName : hit.typeName,
+        hits: hits,
+        score: prev.score > hit.score ? prev.score : hit.score,
+      );
+    }
+    return AggregateSearchService.sortHits(merged.values.toList(), _sort);
+  }
+
   VideoSource? get _activeSource {
     final sources = widget.sourceRepository.sources;
     if (sources.isEmpty) {
@@ -177,7 +214,7 @@ class _SearchPageState extends State<SearchPage> {
       await widget.searchHistoryRepository?.add(keyword);
       if (!mounted || requestSeq != _requestSeq) return;
       setState(() {
-        _hits = append ? [..._hits, ...result.hits] : result.hits;
+        _hits = append ? _mergeHits(_hits, result.hits) : result.hits;
         _failures = result.failures;
         _page = result.page;
         _pageCount = result.pageCount;
@@ -294,23 +331,26 @@ class _SearchPageState extends State<SearchPage> {
                         key: const ValueKey('search_scope_all'),
                         label: const Text('全部源'),
                         selected: _scope == SearchScopeKind.allSources,
-                        onSelected: (_) => setState(
-                          () => _scope = SearchScopeKind.allSources,
-                        ),
+                        onSelected: (_) => setState(() {
+                          _invalidateSearch();
+                          _scope = SearchScopeKind.allSources;
+                        }),
                       ),
                       ChoiceChip(
                         key: const ValueKey('search_scope_current'),
                         label: const Text('当前源'),
                         selected: _scope == SearchScopeKind.currentSource,
-                        onSelected: (_) => setState(
-                          () => _scope = SearchScopeKind.currentSource,
-                        ),
+                        onSelected: (_) => setState(() {
+                          _invalidateSearch();
+                          _scope = SearchScopeKind.currentSource;
+                        }),
                       ),
                       ChoiceChip(
                         key: const ValueKey('search_scope_selected'),
                         label: const Text('多选源'),
                         selected: _scope == SearchScopeKind.selectedSources,
                         onSelected: (_) => setState(() {
+                          _invalidateSearch();
                           _scope = SearchScopeKind.selectedSources;
                           if (_manualSourceIds.isEmpty) {
                             _manualSourceIds.addAll(sources.map((s) => s.id));
@@ -328,13 +368,19 @@ class _SearchPageState extends State<SearchPage> {
                         FilterChip(
                           label: const Text('全部标签'),
                           selected: _tagFilter == null,
-                          onSelected: (_) => setState(() => _tagFilter = null),
+                          onSelected: (_) => setState(() {
+                            _invalidateSearch();
+                            _tagFilter = null;
+                          }),
                         ),
                         for (final tag in tags)
                           FilterChip(
                             label: Text(tag),
                             selected: _tagFilter == tag,
-                            onSelected: (_) => setState(() => _tagFilter = tag),
+                            onSelected: (_) => setState(() {
+                              _invalidateSearch();
+                              _tagFilter = tag;
+                            }),
                           ),
                       ],
                     ),
@@ -350,6 +396,7 @@ class _SearchPageState extends State<SearchPage> {
                             label: Text(source.name),
                             selected: _manualSourceIds.contains(source.id),
                             onSelected: (v) => setState(() {
+                              _invalidateSearch();
                               if (v) {
                                 _manualSourceIds.add(source.id);
                               } else {
@@ -380,9 +427,12 @@ class _SearchPageState extends State<SearchPage> {
                                     tooltip: '清空',
                                     onPressed: () {
                                       _queryController.clear();
+                                      _invalidateSearch();
                                       setState(() {
                                         _hits = const [];
                                         _searched = false;
+                                        _loading = false;
+                                        _loadingMore = false;
                                         _errorMessage = null;
                                         _failures = const [];
                                       });

@@ -71,17 +71,30 @@ class NetworkProxySettings {
     }
     if (host.startsWith('[') && host.contains(']')) {
       host = host.substring(1, host.indexOf(']'));
-    } else {
+    } else if (InternetAddress.tryParse(host)?.type != InternetAddressType.IPv6) {
       final colon = host.lastIndexOf(':');
       if (colon > 0 && host.indexOf(':') == colon) {
         host = host.substring(0, colon);
       }
     }
     if (host.isEmpty || host.length > 253) return '';
-    if (host.contains('..') || host.startsWith('.') || host.endsWith('.')) {
-      return '';
-    }
+    if (!_isValidHost(host)) return '';
     return host;
+  }
+
+  static bool _isValidHost(String host) {
+    final ip = InternetAddress.tryParse(host);
+    if (ip != null) return true;
+    if (host.contains('..') || host.startsWith('.') || host.endsWith('.')) {
+      return false;
+    }
+    final labels = host.split('.');
+    if (labels.isEmpty) return false;
+    final labelRe = RegExp(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$');
+    for (final label in labels) {
+      if (label.isEmpty || !labelRe.hasMatch(label)) return false;
+    }
+    return true;
   }
 
   static int sanitizePort(Object? raw) {
@@ -100,12 +113,23 @@ class NetworkProxySettings {
       port: sanitizePort(json['port']),
     );
   }
+
+  /// IPv6 主机在 URL / PAC 中必须加方括号。
+  static String formatHostForUrl(String host) {
+    if (host.contains(':') && !host.startsWith('[')) {
+      return '[$host]';
+    }
+    return host;
+  }
 }
 
 /// 进程内当前代理快照。SafeHttpClient 每次建连时读取，变更即时生效。
 abstract final class NetworkProxyRuntime {
   static NetworkProxySettings _current = NetworkProxySettings.defaults;
   static int _generation = 0;
+
+  static const String reconnectLavfOptions =
+      'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5';
 
   static NetworkProxySettings get current => _current;
   static int get generation => _generation;
@@ -122,20 +146,22 @@ abstract final class NetworkProxyRuntime {
         return 'DIRECT';
       case NetworkProxyMode.custom:
         if (!_current.isCustomReady) return 'DIRECT';
-        return 'PROXY ${_current.host}:${_current.port}';
+        return 'PROXY ${NetworkProxySettings.formatHostForUrl(_current.host)}:${_current.port}';
       case NetworkProxyMode.system:
         return HttpClient.findProxyFromEnvironment(uri);
     }
   }
 
-  /// 供 media_kit / libmpv `http-proxy` 使用；空串表示不走自定义代理。
+  /// 供 media_kit / libmpv `http-proxy` 使用。
+  /// 关闭模式返回空串；mpv 仅在非空时把该值传给 FFmpeg，因此必须同时写
+  /// [mediaKitLavfOptions] 里的 `http_proxy=` 才能覆盖进程环境变量。
   static String mediaKitProxyUrl() {
     switch (_current.mode) {
       case NetworkProxyMode.off:
         return '';
       case NetworkProxyMode.custom:
         if (!_current.isCustomReady) return '';
-        return 'http://${_current.host}:${_current.port}';
+        return 'http://${NetworkProxySettings.formatHostForUrl(_current.host)}:${_current.port}';
       case NetworkProxyMode.system:
         final env = Platform.environment;
         final raw = (env['https_proxy'] ??
@@ -148,7 +174,25 @@ abstract final class NetworkProxyRuntime {
         final uri = Uri.tryParse(raw.contains('://') ? raw : 'http://$raw');
         if (uri == null || uri.host.isEmpty) return '';
         final port = uri.hasPort ? uri.port : 8080;
-        return 'http://${uri.host}:$port';
+        return 'http://${NetworkProxySettings.formatHostForUrl(uri.host)}:$port';
+    }
+  }
+
+  /// 供 libmpv `stream-lavf-o` 使用。关闭模式显式写入空 `http_proxy`，
+  /// 覆盖 FFmpeg 读取的 `http_proxy` / `https_proxy` 环境变量，强制直连。
+  static String mediaKitLavfOptions() {
+    switch (_current.mode) {
+      case NetworkProxyMode.off:
+        return '$reconnectLavfOptions,http_proxy=';
+      case NetworkProxyMode.custom:
+        if (!_current.isCustomReady) {
+          return '$reconnectLavfOptions,http_proxy=';
+        }
+        return '$reconnectLavfOptions,http_proxy=${mediaKitProxyUrl()}';
+      case NetworkProxyMode.system:
+        final url = mediaKitProxyUrl();
+        if (url.isEmpty) return reconnectLavfOptions;
+        return '$reconnectLavfOptions,http_proxy=$url';
     }
   }
 }

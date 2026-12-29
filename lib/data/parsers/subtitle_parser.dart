@@ -1,6 +1,81 @@
-/// 字幕文本识别、SRT→WebVTT 转换与体积校验。
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'gbk_table.dart';
+
+/// 字幕文本识别、编码探测、SRT→WebVTT 转换与体积校验。
 abstract final class SubtitleParser {
   static const int maxSubtitleBytes = 2 * 1024 * 1024;
+
+  /// 按 UTF-8 / UTF-16 BOM / GBK 顺序解码字幕字节。
+  static String decodeBytes(Uint8List bytes) {
+    if (bytes.isEmpty) {
+      throw const FormatException('字幕内容为空。');
+    }
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xEF &&
+        bytes[1] == 0xBB &&
+        bytes[2] == 0xBF) {
+      return utf8.decode(bytes.sublist(3), allowMalformed: false);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+      return _decodeUtf16(bytes.sublist(2), littleEndian: true);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+      return _decodeUtf16(bytes.sublist(2), littleEndian: false);
+    }
+    try {
+      return utf8.decode(bytes, allowMalformed: false);
+    } on FormatException {
+      final gbk = decodeGbk(bytes);
+      if (gbk != null) return gbk;
+      throw const FormatException(
+        '字幕编码无法识别，请使用 UTF-8、UTF-16 或 GBK 后重新导入。',
+      );
+    }
+  }
+
+  static String _decodeUtf16(Uint8List bytes, {required bool littleEndian}) {
+    if (bytes.length.isOdd) {
+      throw const FormatException('UTF-16 字幕字节长度无效。');
+    }
+    final units = <int>[];
+    for (var i = 0; i < bytes.length; i += 2) {
+      final unit = littleEndian
+          ? bytes[i] | (bytes[i + 1] << 8)
+          : (bytes[i] << 8) | bytes[i + 1];
+      units.add(unit);
+    }
+    return String.fromCharCodes(units);
+  }
+
+  /// 纯 Dart GBK 解码；遇到无法映射的字节时返回 null。
+  static String? decodeGbk(Uint8List bytes) {
+    final codes = <int>[];
+    var i = 0;
+    while (i < bytes.length) {
+      final b = bytes[i];
+      if (b <= 0x7F) {
+        codes.add(b);
+        i += 1;
+        continue;
+      }
+      if (i + 1 >= bytes.length) return null;
+      final lead = b;
+      final trail = bytes[i + 1];
+      if (lead < 0x81 || lead > 0xFE || trail == 0x7F || trail < 0x40) {
+        return null;
+      }
+      final trailIndex = trail < 0x7F ? trail - 0x40 : trail - 0x41;
+      final index = (lead - 0x81) * 190 + trailIndex;
+      if (index < 0 || index >= kGbkToUnicode.length) return null;
+      final mapped = kGbkToUnicode[index];
+      if (mapped == 0) return null;
+      codes.add(mapped);
+      i += 2;
+    }
+    return String.fromCharCodes(codes);
+  }
 
   static bool looksLikeWebVtt(String text) {
     final trimmed = text.trimLeft();

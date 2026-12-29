@@ -150,6 +150,10 @@ class FollowUpdateService {
           );
           final stats = inspectDetail(detail);
           final hasUpdate = detectUpdate(entry, detail);
+          if (!follows.contains(entry.key)) {
+            checked += 1;
+            continue;
+          }
           await follows.upsert(
             entry.copyWith(
               vodName: detail.name,
