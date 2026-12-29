@@ -91,6 +91,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   final List<SubtitleTrack> _subtitleTracks = [];
   SubtitleTrack _selectedSubtitle = SubtitleTrack.no();
+  SubtitleTrack? _rememberedSubtitle;
+  ({String vtt, String title})? _activeExternalSubtitle;
+  bool _awaitingExternalTrackSync = false;
   bool _subtitlesEnabled = true;
   String _externalSubtitleTitle = '';
   String _appliedProxyUrl = '';
@@ -115,7 +118,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   String get currentTitle => _currentTitle;
   String get currentUrlSanitized => _currentUrlSanitized;
   bool get hasActiveMedia =>
-      _currentUrlSanitized.isNotEmpty || _activeCleanUrl != null;
+      !_manualStop &&
+      (_currentUrlSanitized.isNotEmpty || _activeCleanUrl != null);
   int get playbackGeneration => _openGeneration;
   List<SubtitleTrack> get subtitleTracks =>
       List<SubtitleTrack>.unmodifiable(_subtitleTracks);
@@ -199,18 +203,38 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       player.stream.error.listen(_handleStreamError),
       player.stream.tracks.listen((tracks) {
         if (_disposed) return;
+        final incoming = tracks.subtitle
+            .where((t) => t.id != 'auto' && t.id != 'no')
+            .toList();
         _subtitleTracks
           ..clear()
-          ..addAll(
-            tracks.subtitle.where(
-              (t) => t.id != 'auto' && t.id != 'no',
-            ),
+          ..addAll(incoming);
+        if (_awaitingExternalTrackSync && incoming.isNotEmpty) {
+          final title = _externalSubtitleTitle;
+          final matched = incoming.lastWhere(
+            (t) => title.isNotEmpty && t.title == title,
+            orElse: () => incoming.last,
           );
+          _selectedSubtitle = matched;
+          _rememberedSubtitle = matched;
+          _awaitingExternalTrackSync = false;
+        }
         notifyListeners();
       }),
       player.stream.track.listen((track) {
         if (_disposed) return;
-        _selectedSubtitle = track.subtitle;
+        final sub = track.subtitle;
+        _selectedSubtitle = sub;
+        if (sub.id != 'no' && sub.id.isNotEmpty && sub.id != 'auto') {
+          SubtitleTrack? matched;
+          for (final item in _subtitleTracks) {
+            if (item.id == sub.id) {
+              matched = item;
+              break;
+            }
+          }
+          _rememberedSubtitle = matched ?? sub;
+        }
         notifyListeners();
       }),
     ]);
@@ -339,9 +363,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final request = (owner: callbackOwner, token: Object());
     _pendingOpen = request;
 
-    // DNS 前置校验（Fail-Closed）：域名解析失败/超时或解析到回环/链路本地/保留（及未授权局域网）地址时一律拦截。
-    final host = securityCheck.normalizedUri!.host;
+    // 直连时执行本机 DNS 前置校验（Fail-Closed）；实际走代理时由代理端解析目标域名，
+    // 跳过本机 DNS 预检但始终保留上方 SecurityGuard.checkUrl 对 IP 字面量与内网主机的拦截。
+    final targetUri = securityCheck.normalizedUri!;
+    final host = targetUri.host;
+    final proxied = NetworkProxyRuntime.isProxied(targetUri);
     if ((enableNativePlayer || _customHostLookup) &&
+        !proxied &&
         !SecurityGuard.isIpLiteral(host)) {
       final dnsCheck = await _checkHostResolution(
         host,
@@ -397,6 +425,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _pendingPlayingError = null;
     _position = startPosition ?? Duration.zero;
     _duration = Duration.zero;
+    _resetSubtitleState();
     if (rate != null) {
       _rate = rate;
     }
@@ -438,7 +467,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         final ref = effectiveHeaders['Referer'] ?? '';
         await platform.setProperty('user-agent', ua);
         await platform.setProperty('referrer', ref);
-        await _applyNativeProxy(platform);
+        await _applyNativeProxy(platform, targetUri: targetUri);
       }
       if (_disposed || generation != _openGeneration) return false;
 
@@ -527,8 +556,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (!urlCheck.allowed || urlCheck.normalizedUri == null) {
       return urlCheck;
     }
-    final host = urlCheck.normalizedUri!.host;
+    final targetUri = urlCheck.normalizedUri!;
+    final host = targetUri.host;
+    final proxied = NetworkProxyRuntime.isProxied(targetUri);
     if ((enableNativePlayer || _customHostLookup) &&
+        !proxied &&
         !SecurityGuard.isIpLiteral(host)) {
       return _checkHostResolution(
         host,
@@ -785,6 +817,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         await _stopNativeSerialized(player);
         return;
       }
+      final platform = player.platform;
+      if (platform is NativePlayer) {
+        await _applyNativeProxy(platform, targetUri: Uri.tryParse(activeUrl));
+      }
+      if (_disposed ||
+          _manualStop ||
+          generation != _openGeneration ||
+          _activeCleanUrl != activeUrl) {
+        return;
+      }
       _pendingOpenError = null;
       _pendingPlayingError = null;
       _hasNativeStream = true;
@@ -798,6 +840,18 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await player.setRate(_rate);
       if (lastPosition > Duration.zero && knownDuration > Duration.zero) {
         await player.seek(lastPosition);
+      }
+      final ext = _activeExternalSubtitle;
+      if (_subtitlesEnabled && ext != null) {
+        final track = SubtitleTrack.data(
+          ext.vtt,
+          title: ext.title,
+          language: 'und',
+        );
+        _selectedSubtitle = track;
+        _rememberedSubtitle = track;
+        _awaitingExternalTrackSync = true;
+        await player.setSubtitleTrack(track);
       }
     } catch (e) {
       if (!_disposed && generation == _openGeneration) {
@@ -880,6 +934,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
     _isPlaying = false;
     _isBuffering = false;
+    _activeCleanUrl = null;
+    _currentUrlSanitized = '';
+    _resetSubtitleState();
     _statusText = '已停止播放。';
     notifyListeners();
 
@@ -964,72 +1021,142 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     super.dispose();
   }
 
-  /// 代理变更后立即写入播放内核，后续拉流走新代理；安全 DNS 校验仍在 open 前执行。
+  void _resetSubtitleState() {
+    _subtitleTracks.clear();
+    _selectedSubtitle = SubtitleTrack.no();
+    _rememberedSubtitle = null;
+    _externalSubtitleTitle = '';
+    _activeExternalSubtitle = null;
+    _awaitingExternalTrackSync = false;
+  }
+
+  /// 代理变更后写入播放内核（按当前目标流动态切换 stream-lavf-o 与 demuxer-lavf-o），
+  /// 新请求与下次起播即生效。
   Future<void> applyNetworkProxy() async {
-    _appliedProxyUrl = NetworkProxyRuntime.mediaKitProxyUrl();
-    notifyListeners();
+    final targetUri =
+        _activeCleanUrl != null ? Uri.tryParse(_activeCleanUrl!) : null;
     final player = _player;
-    if (player == null) return;
+    if (player == null) {
+      _appliedProxyUrl = NetworkProxyRuntime.mediaKitProxyUrlFor(targetUri);
+      notifyListeners();
+      return;
+    }
     final platform = player.platform;
     if (platform is NativePlayer) {
-      await _applyNativeProxy(platform);
+      await _applyNativeProxy(platform, targetUri: targetUri);
+      notifyListeners();
+    } else {
+      _appliedProxyUrl = NetworkProxyRuntime.mediaKitProxyUrlFor(targetUri);
+      notifyListeners();
     }
   }
 
-  Future<void> _applyNativeProxy(NativePlayer platform) async {
-    final proxy = NetworkProxyRuntime.mediaKitProxyUrl();
-    _appliedProxyUrl = proxy;
+  Future<bool> _applyNativeProxy(
+    NativePlayer platform, {
+    Uri? targetUri,
+  }) async {
+    final proxy = NetworkProxyRuntime.mediaKitProxyUrlFor(targetUri);
+    final streamLavf = NetworkProxyRuntime.mediaKitLavfOptionsFor(targetUri);
+    final demuxerLavf =
+        NetworkProxyRuntime.mediaKitDemuxerLavfOptionsFor(targetUri);
+    var ok = true;
     try {
       await platform.setProperty('http-proxy', proxy);
-    } catch (_) {}
+    } catch (_) {
+      ok = false;
+    }
     try {
-      // mpv 仅在 http-proxy 非空时传给 FFmpeg；关闭模式必须用 stream-lavf-o
-      // 显式写入空 http_proxy，覆盖进程内 http_proxy/https_proxy 环境变量。
-      await platform.setProperty(
-        'stream-lavf-o',
-        NetworkProxyRuntime.mediaKitLavfOptions(),
-      );
-    } catch (_) {}
+      // 不走代理时写入 http_proxy=none（非空值可随 ffio_copy_url_options 透传至 HLS 分片），
+      // 彻底覆盖进程内 http_proxy / https_proxy 环境变量。
+      await platform.setProperty('stream-lavf-o', streamLavf);
+    } catch (_) {
+      ok = false;
+    }
+    try {
+      // 方案 A 动态切换 demuxer-lavf-o：仅实际走代理时允许 httpproxy，直连切回严格白名单；
+      // 绝不放行 file / data / ftp / smb。
+      await platform.setProperty('demuxer-lavf-o', demuxerLavf);
+    } catch (_) {
+      ok = false;
+    }
+    if (ok) {
+      _appliedProxyUrl = proxy;
+    }
+    return ok;
   }
 
   Future<void> setSubtitlesEnabled(bool enabled) async {
     _subtitlesEnabled = enabled;
-    notifyListeners();
-    final player = _player;
-    if (player == null) return;
     if (!enabled) {
-      await player.setSubtitleTrack(SubtitleTrack.no());
+      _selectedSubtitle = SubtitleTrack.no();
+      notifyListeners();
+      await _player?.setSubtitleTrack(SubtitleTrack.no());
       return;
     }
-    if (_selectedSubtitle.id != 'no' && _selectedSubtitle.id.isNotEmpty) {
-      await player.setSubtitleTrack(_selectedSubtitle);
-    } else {
-      await player.setSubtitleTrack(SubtitleTrack.auto());
+    // 优先复用已同步的 mpv 数字 id 轨道（零新增临时文件，避免 FIX-06/09 冲突）。
+    final remembered = _rememberedSubtitle;
+    if (remembered != null &&
+        remembered.id != 'no' &&
+        remembered.id.isNotEmpty &&
+        (!enableNativePlayer ||
+            _subtitleTracks.any((t) => t.id == remembered.id))) {
+      _selectedSubtitle = remembered;
+      notifyListeners();
+      await _player?.setSubtitleTrack(remembered);
+      return;
     }
+    // 仅当重连清轨或尚无有效数字 id 时才重挂外挂字幕。
+    final ext = _activeExternalSubtitle;
+    if (ext != null) {
+      final track = SubtitleTrack.data(
+        ext.vtt,
+        title: ext.title,
+        language: 'und',
+      );
+      _selectedSubtitle = track;
+      _rememberedSubtitle = track;
+      _awaitingExternalTrackSync = true;
+      notifyListeners();
+      await _player?.setSubtitleTrack(track);
+      return;
+    }
+    notifyListeners();
+    await _player?.setSubtitleTrack(SubtitleTrack.auto());
   }
 
   Future<void> selectSubtitleTrack(SubtitleTrack track) async {
     _selectedSubtitle = track;
     _subtitlesEnabled = track.id != 'no';
+    if (track.id != 'no' && track.id.isNotEmpty) {
+      _rememberedSubtitle = track;
+    }
     notifyListeners();
     await _player?.setSubtitleTrack(track);
   }
 
   /// 加载已规范为 WebVTT / SRT 的字幕文本（不把远程 URL 直接交给播放内核）。
-  Future<void> loadExternalSubtitleData(
+  /// 返回 true 表示已成功写入播放器（或测试模式已受理）；原生模式下无就绪播放器或无活动媒体时返回 false。
+  Future<bool> loadExternalSubtitleData(
     String raw, {
     String title = '外部字幕',
   }) async {
+    if (enableNativePlayer && (_player == null || !hasActiveMedia)) {
+      return false;
+    }
     final vtt = SubtitleParser.toWebVtt(raw);
     final track = SubtitleTrack.data(vtt, title: title, language: 'und');
     _externalSubtitleTitle = title;
+    _activeExternalSubtitle = (vtt: vtt, title: title);
     _selectedSubtitle = track;
+    _rememberedSubtitle = track;
     _subtitlesEnabled = true;
+    _awaitingExternalTrackSync = true;
     if (!_subtitleTracks.any((t) => t.title == title && t.id == track.id)) {
       _subtitleTracks.add(track);
     }
     notifyListeners();
     await _player?.setSubtitleTrack(track);
+    return true;
   }
 
   /// 测试辅助：注入内置字幕轨列表。

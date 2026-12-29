@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:ding_xiaobao_box/core/constants/app_meta.dart';
 import 'package:ding_xiaobao_box/core/network/cover_image_loader.dart';
+import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
 import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
 import 'package:ding_xiaobao_box/data/models/video_source.dart';
 import 'package:ding_xiaobao_box/data/models/vod_models.dart';
@@ -14,6 +15,52 @@ void main() {
   final publicIp = [InternetAddress('93.184.216.34')];
 
   group('SafeHttpClient · 重定向 SSRF 防护与资源限制', () {
+    setUp(() {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.off),
+      );
+    });
+    tearDown(() {
+      NetworkProxyRuntime.apply(NetworkProxySettings.defaults);
+    });
+
+    test('走自定义代理时域名跳过本机 DNS 预检，但回环/内网 IP 字面量仍强制拦截', () async {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(
+          mode: NetworkProxyMode.custom,
+          host: '127.0.0.1',
+          port: 7890,
+        ),
+      );
+      var dnsCalled = false;
+      final client = SafeHttpClient(
+        dnsLookup: (_) async {
+          dnsCalled = true;
+          throw const SocketException('dns unreachable');
+        },
+        httpClientFactory: () => _FakeHttpClient((_) {
+          return _FakeHttpResponse(
+            statusCode: 200,
+            headers: const {},
+            bodyBytes: utf8.encode('{"ok":true}'),
+          );
+        }),
+      );
+
+      final res = await client.getText('https://proxied.example.com/api');
+      expect(res.body, '{"ok":true}');
+      expect(dnsCalled, isFalse);
+
+      await expectLater(
+        () => client.getText('http://127.0.0.1:8080/api', allowLan: true),
+        throwsA(isA<SafeHttpException>()),
+      );
+      await expectLater(
+        () => client.getText('http://192.168.1.10/api', allowLan: false),
+        throwsA(isA<SafeHttpException>()),
+      );
+    });
+
     test('302 重定向到 127.0.0.1 必须被拦截', () async {
       final client = SafeHttpClient(
         dnsLookup: (_) async => publicIp,

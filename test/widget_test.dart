@@ -436,6 +436,7 @@ class _StubVodService extends VodService {
     int page = 1,
     required bool allowLan,
     bool forceRefresh = false,
+    Duration? timeout,
   }) async {
     return const VodPageResult(
       page: 1,
@@ -454,6 +455,7 @@ class _StubVodService extends VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    Duration? timeout,
   }) async {
     return const VodPageResult(
       page: 1,

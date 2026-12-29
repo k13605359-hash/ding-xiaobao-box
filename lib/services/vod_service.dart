@@ -58,6 +58,7 @@ class VodService {
     int page = 1,
     required bool allowLan,
     bool forceRefresh = false,
+    Duration? timeout,
   }) async {
     if (forceRefresh) {
       clearCache(source.id);
@@ -71,7 +72,12 @@ class VodService {
 
     VodPageResult result;
     try {
-      result = await _requestJson(source.url, params, allowLan: allowLan);
+      result = await _requestJson(
+        source.url,
+        params,
+        allowLan: allowLan,
+        timeout: timeout,
+      );
     } on SafeHttpException {
       rethrow;
     } catch (_) {
@@ -84,6 +90,7 @@ class VodService {
         source.url,
         fallbackParams,
         allowLan: allowLan,
+        timeout: timeout,
       );
     }
 
@@ -129,6 +136,7 @@ class VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    Duration? timeout,
   }) async {
     final trimmed = keyword.trim();
     if (trimmed.isEmpty) {
@@ -148,6 +156,7 @@ class VodService {
         source.url,
         {'ac': 'videolist', 'wd': trimmed, 'pg': page.toString()},
         allowLan: allowLan,
+        timeout: timeout,
       );
     } on SafeHttpException {
       rethrow;
@@ -156,6 +165,7 @@ class VodService {
         source.url,
         {'ac': 'list', 'wd': trimmed, 'pg': page.toString()},
         allowLan: allowLan,
+        timeout: timeout,
       );
     }
     _storeDetails((id: source.id, url: source.url), result.detailsById);

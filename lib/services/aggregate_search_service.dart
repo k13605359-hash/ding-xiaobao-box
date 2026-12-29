@@ -22,9 +22,11 @@ class AggregateSearchService {
     required List<VideoSource> sources,
     required String keyword,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     int page = 1,
     SearchSortKind sort = SearchSortKind.relevance,
     String? filterSourceId,
+    Map<String, int>? knownSourcePageCounts,
   }) async {
     final trimmed = keyword.trim();
     if (trimmed.isEmpty || sources.isEmpty) {
@@ -41,11 +43,41 @@ class AggregateSearchService {
     for (final source in sources) {
       unique.putIfAbsent(source.id, () => source);
     }
-    final targets = unique.values.toList(growable: false);
+    final targets = <VideoSource>[];
+    for (final source in unique.values) {
+      if (page > 1 && knownSourcePageCounts != null) {
+        final knownPages = knownSourcePageCounts[source.id];
+        if (knownPages != null && page > knownPages) {
+          continue;
+        }
+      }
+      targets.add(source);
+    }
+
+    final sourcePageCounts = <String, int>{
+      if (knownSourcePageCounts != null) ...knownSourcePageCounts,
+    };
+    var maxPageCount = 1;
+    for (final source in unique.values) {
+      final known = sourcePageCounts[source.id];
+      if (known != null && known > maxPageCount) {
+        maxPageCount = known;
+      }
+    }
+
+    if (targets.isEmpty) {
+      return AggregateSearchResult(
+        hits: const [],
+        failures: const [],
+        searchedSourceCount: 0,
+        page: page,
+        pageCount: maxPageCount,
+        sourcePageCounts: Map<String, int>.unmodifiable(sourcePageCounts),
+      );
+    }
 
     final rawHits = <SearchSourceHit>[];
     final failures = <SourceSearchFailure>[];
-    var maxPageCount = 1;
     var cursor = 0;
     final workers = concurrency.clamp(1, 8);
 
@@ -55,15 +87,18 @@ class AggregateSearchService {
         if (idx >= targets.length) return;
         cursor += 1;
         final source = targets[idx];
+        final effectiveAllowLan = allowLanProvider?.call() ?? allowLan;
         try {
           final result = await vodService
               .search(
                 source,
                 trimmed,
                 page: page,
-                allowLan: allowLan,
+                allowLan: effectiveAllowLan,
+                timeout: perSourceTimeout,
               )
               .timeout(perSourceTimeout);
+          sourcePageCounts[source.id] = result.pageCount;
           if (result.pageCount > maxPageCount) {
             maxPageCount = result.pageCount;
           }
@@ -114,6 +149,7 @@ class AggregateSearchService {
       searchedSourceCount: targets.length,
       page: page,
       pageCount: maxPageCount,
+      sourcePageCounts: Map<String, int>.unmodifiable(sourcePageCounts),
     );
   }
 
@@ -217,6 +253,7 @@ class AggregateSearchService {
       searchedSourceCount: 1,
       page: page.page,
       pageCount: page.pageCount,
+      sourcePageCounts: {source.id: page.pageCount},
     );
   }
 }

@@ -5,15 +5,27 @@ abstract final class TitleNormalizer {
     "'"
     r']+',
   );
+  static const String _suffixPattern =
+      r'(?:第\s*\d+\s*[集话回期]|更新至?\s*\d+\s*集|全\s*\d+\s*集|完结|高清|超清|蓝光|国语|粤语|中字|中英双字|双语|原声|4k|1080p|720p)';
+  static final RegExp _trailingBracketedHint = RegExp(
+    r'[\s\-_.:：·•]*[（(\[【<《]\s*(?:' +
+        _suffixPattern +
+        r'\s*)+[）)\]】>》]\s*$',
+  );
   static final RegExp _episodeHint = RegExp(
-    r'(第\s*\d+\s*[集话回期]|更新至?\s*\d+\s*集|全\s*\d+\s*集|完结|高清|蓝光|国语|粤语|中字)$',
+    r'[\s\-_.:：·•]*(?:' + _suffixPattern + r')\s*$',
   );
 
-  /// 去掉空白、标点与常见备注后缀，便于跨源同名聚合。
+  /// 去掉空白、标点与常见备注后缀（含带括号画质/语言后缀），便于跨源同名聚合。
   static String normalize(String raw) {
     var text = raw.trim().toLowerCase();
     if (text.isEmpty) return '';
-    text = text.replaceAll(_episodeHint, '');
+    while (true) {
+      final before = text;
+      text = text.replaceFirst(_trailingBracketedHint, '').trimRight();
+      text = text.replaceFirst(_episodeHint, '').trimRight();
+      if (text == before) break;
+    }
     text = text.replaceAll(_noise, '');
     return text;
   }

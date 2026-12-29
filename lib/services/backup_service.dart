@@ -266,11 +266,22 @@ class BackupService {
           continue;
         }
 
-        // 若同批内已有相同地址，同样合并映射。
+        // 若同批内已有相同地址，合并双方标签并重映射 ID。
         final batchId = batchUrlToId[urlKey];
         if (batchId != null) {
           if (batchId != source.id) {
             sourceIdRemap[source.id] = batchId;
+          }
+          if (source.tags.isNotEmpty) {
+            final idx = toInsert.indexWhere((s) => s.id == batchId);
+            if (idx != -1) {
+              toInsert[idx] = toInsert[idx].copyWith(
+                tags: VideoSource.normalizeTags([
+                  ...toInsert[idx].tags,
+                  ...source.tags,
+                ]),
+              );
+            }
           }
           skipped += 1;
           continue;

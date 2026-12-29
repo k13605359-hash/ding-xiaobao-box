@@ -87,6 +87,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
   WatchHistoryEntry? _savedHistory;
   bool _hasPlayedInSession = false;
   bool _switchingSource = false;
+  bool _searchingSwitch = false;
 
   @override
   void initState() {
@@ -168,36 +169,64 @@ class _VodDetailPageState extends State<VodDetailPage> {
       final switchingSource = widget.alignEpisodeTitle != null ||
           widget.alignEpisodeIndex != null;
       // 换源时忽略目标源旧历史，避免把当前集数/进度覆盖成目标源上次看到的位置。
+      if (widget.followRepository?.isFollowed(widget.source.id, detail.id) ==
+          true) {
+        unawaited(
+          widget.followRepository!.syncSeenSnapshot(
+            FollowUpdateService.snapshotFromDetail(
+              sourceId: widget.source.id,
+              sourceName: widget.source.name,
+              detail: detail,
+            ),
+          ),
+        );
+      }
+
       final initialLine = _resolveInitialLineIndex(
         detail,
         switchingSource ? null : saved,
       );
+      final alignedTarget = (switchingSource && detail.playSources.isNotEmpty)
+          ? SourceSwitchService.resolveAlignedTarget(
+              detail,
+              currentTitle: widget.alignEpisodeTitle ?? '',
+              currentIndex: widget.alignEpisodeIndex ?? 0,
+            )
+          : null;
+      final effectiveLine = alignedTarget?.lineIndex ?? initialLine;
+
       setState(() {
         _detail = detail;
         _savedHistory = saved;
-        _selectedLineIndex = initialLine;
+        _selectedLineIndex = effectiveLine;
         _loading = false;
       });
 
       if (detail.playSources.isEmpty) return;
-      final line = detail.playSources[initialLine];
+      final line = detail.playSources[effectiveLine];
 
-      // 1) 换源进入时优先按集数/标题对齐，并继承断点进度。
-      if (switchingSource) {
-        final aligned = SourceSwitchService.resolveAlignedEpisodeIndex(
-          line: line,
-          currentTitle: widget.alignEpisodeTitle ?? '',
-          currentIndex: widget.alignEpisodeIndex ?? 0,
-        );
-        if (aligned >= 0 &&
-            aligned < line.episodes.length &&
-            line.episodes[aligned].isDirectStream) {
+      // 1) 换源进入时优先跨线路按标题/集数对齐；仅精确命中才继承旧进度，缺集回退时从头播且不污染历史。
+      if (switchingSource && alignedTarget != null) {
+        final epIdx = alignedTarget.episodeIndex;
+        if (epIdx >= 0 &&
+            epIdx < line.episodes.length &&
+            line.episodes[epIdx].isDirectStream) {
+          final targetEp = line.episodes[epIdx];
+          if (!alignedTarget.exactMatched && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('目标源暂缺对应剧集，已从头播放${targetEp.title}。'),
+              ),
+            );
+          }
           unawaited(
             _selectEpisode(
-              initialLine,
-              aligned,
-              line.episodes[aligned],
-              startPosition: widget.inheritPosition,
+              effectiveLine,
+              epIdx,
+              targetEp,
+              startPosition:
+                  alignedTarget.exactMatched ? widget.inheritPosition : null,
+              forceFromStart: !alignedTarget.exactMatched,
             ),
           );
           return;
@@ -498,41 +527,16 @@ class _VodDetailPageState extends State<VodDetailPage> {
       );
       return;
     }
-    _switchingSource = true;
+    setState(() {
+      _switchingSource = true;
+      _searchingSwitch = true;
+    });
     final title = _detail?.name ?? widget.summary.name;
     final switcher = SourceSwitchService(
       aggregateSearch: widget.aggregateSearchService ??
           AggregateSearchService(vodService: widget.vodService),
       associations: widget.associationRepository,
     );
-
-    if (!mounted) {
-      _switchingSource = false;
-      return;
-    }
-
-    BuildContext? loadingDialogContext;
-    var loadingDialogOpen = false;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) {
-        loadingDialogContext = dialogContext;
-        loadingDialogOpen = true;
-        return const Center(child: CircularProgressIndicator());
-      },
-    ).whenComplete(() {
-      loadingDialogOpen = false;
-    });
-
-    void closeLoadingDialog() {
-      final dialogContext = loadingDialogContext;
-      if (!loadingDialogOpen || dialogContext == null || !dialogContext.mounted) {
-        return;
-      }
-      Navigator.of(dialogContext).pop();
-      loadingDialogOpen = false;
-    }
 
     List<SourceSwitchCandidate> candidates = const [];
     try {
@@ -541,33 +545,44 @@ class _VodDetailPageState extends State<VodDetailPage> {
         currentSource: widget.source,
         title: title,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
       );
     } catch (e) {
-      closeLoadingDialog();
-      _switchingSource = false;
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('换源检索失败：$e')),
-      );
+      if (mounted) {
+        setState(() {
+          _switchingSource = false;
+          _searchingSwitch = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('换源检索失败：$e')),
+        );
+      } else {
+        _switchingSource = false;
+        _searchingSwitch = false;
+      }
       return;
     }
-    closeLoadingDialog();
     if (!mounted) {
       _switchingSource = false;
+      _searchingSwitch = false;
       return;
     }
+    setState(() => _searchingSwitch = false);
 
     final chosen = await showModalBottomSheet<SourceSwitchCandidate>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (context) {
+      builder: (sheetCtx) {
+        final maxHeight =
+            (MediaQuery.of(sheetCtx).size.height * 0.65).clamp(240.0, 440.0);
         return SafeArea(
-          child: SizedBox(
-            height: 420,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
             child: candidates.isEmpty
                 ? const Center(child: Text('未在其他源找到匹配作品'))
                 : ListView.separated(
+                    shrinkWrap: true,
                     itemCount: candidates.length,
                     separatorBuilder: (_, _) => const Divider(height: 1),
                     itemBuilder: (context, index) {
@@ -589,6 +604,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                         ),
                         title: Text(item.summary.name),
                         subtitle: Text(
+                          '${item.isAssociated ? '已关联 · ' : ''}'
                           '${item.source.name}'
                           '${item.episodeHint.isNotEmpty ? ' · ${item.episodeHint}' : ''}'
                           ' · 匹配度 ${item.score}',
@@ -602,7 +618,11 @@ class _VodDetailPageState extends State<VodDetailPage> {
       },
     );
     if (chosen == null || !mounted) {
-      _switchingSource = false;
+      if (mounted) {
+        setState(() => _switchingSource = false);
+      } else {
+        _switchingSource = false;
+      }
       return;
     }
 
@@ -661,7 +681,11 @@ class _VodDetailPageState extends State<VodDetailPage> {
         ),
       );
     } finally {
-      _switchingSource = false;
+      if (mounted) {
+        setState(() => _switchingSource = false);
+      } else {
+        _switchingSource = false;
+      }
     }
   }
 
@@ -695,9 +719,15 @@ class _VodDetailPageState extends State<VodDetailPage> {
           ),
           actions: [
             IconButton(
-              tooltip: '换源',
-              onPressed: _openSourceSwitch,
-              icon: const Icon(Icons.swap_horiz_rounded),
+              tooltip: _searchingSwitch ? '正在检索备用源…' : '换源',
+              onPressed: _switchingSource ? null : _openSourceSwitch,
+              icon: _searchingSwitch
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.swap_horiz_rounded),
             ),
             if (widget.followRepository != null)
               ListenableBuilder(
@@ -706,8 +736,10 @@ class _VodDetailPageState extends State<VodDetailPage> {
                   final followed = widget.followRepository!
                       .isFollowed(widget.source.id, vodId);
                   return IconButton(
-                    tooltip: followed ? '取消追更' : '加入追更',
-                    onPressed: _toggleFollow,
+                    tooltip: _detail == null
+                        ? '等待详情加载完成'
+                        : (followed ? '取消追更' : '加入追更'),
+                    onPressed: _detail == null ? null : _toggleFollow,
                     icon: Icon(
                       followed
                           ? Icons.notifications_active_rounded

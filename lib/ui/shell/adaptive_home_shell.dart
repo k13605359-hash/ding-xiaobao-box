@@ -154,6 +154,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       favoritesRepository: widget.favoritesRepository,
       followRepository: widget.followRepository,
       associationRepository: widget.associationRepository,
+      aggregateSearchService: widget.aggregateSearchService,
+      subtitleService: widget.subtitleService,
       refreshSignal: _browseRefreshSignal,
       onOpenSources: () => _selectTab(_sourcesIndex),
       onOpenBatchImport: () {
@@ -179,6 +181,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       followRepository: widget.followRepository,
       associationRepository: widget.associationRepository,
       aggregateSearchService: widget.aggregateSearchService,
+      subtitleService: widget.subtitleService,
       onOpenSources: () => _selectTab(_sourcesIndex),
     ),
   ];
@@ -228,6 +231,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           followUpdateService: widget.followUpdateService,
           associationRepository: widget.associationRepository,
           aggregateSearchService: widget.aggregateSearchService,
+          subtitleService: widget.subtitleService,
           initialTab: initialTab,
         ),
       ),

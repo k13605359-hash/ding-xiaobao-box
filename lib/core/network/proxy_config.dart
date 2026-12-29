@@ -39,6 +39,18 @@ class NetworkProxySettings {
     );
   }
 
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is NetworkProxySettings &&
+        other.mode == mode &&
+        other.host == host &&
+        other.port == port;
+  }
+
+  @override
+  int get hashCode => Object.hash(mode, host, port);
+
   Map<String, dynamic> toJson() => {
         'mode': mode.name,
         if (host.trim().isNotEmpty) 'host': host.trim(),
@@ -131,6 +143,13 @@ abstract final class NetworkProxyRuntime {
   static const String reconnectLavfOptions =
       'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5';
 
+  /// 严格直连协议白名单（绝不放行 file / data / ftp / smb）。
+  static const String strictProtocolWhitelist = 'tcp,tls,http,https,crypto';
+
+  /// 实际走 HTTP 代理时的协议白名单：仅额外允许 httpproxy 以建立 HTTPS CONNECT 隧道。
+  static const String proxyProtocolWhitelist =
+      'tcp,tls,http,https,crypto,httpproxy';
+
   static NetworkProxySettings get current => _current;
   static int get generation => _generation;
 
@@ -140,7 +159,10 @@ abstract final class NetworkProxyRuntime {
   }
 
   /// 供 `HttpClient.findProxy` 使用的 PAC 风格指令。
-  static String findProxy(Uri uri) {
+  static String findProxy(
+    Uri uri, {
+    Map<String, String>? environment,
+  }) {
     switch (_current.mode) {
       case NetworkProxyMode.off:
         return 'DIRECT';
@@ -148,51 +170,133 @@ abstract final class NetworkProxyRuntime {
         if (!_current.isCustomReady) return 'DIRECT';
         return 'PROXY ${NetworkProxySettings.formatHostForUrl(_current.host)}:${_current.port}';
       case NetworkProxyMode.system:
-        return HttpClient.findProxyFromEnvironment(uri);
+        return HttpClient.findProxyFromEnvironment(
+          uri,
+          environment: environment,
+        );
     }
   }
 
-  /// 供 media_kit / libmpv `http-proxy` 使用。
-  /// 关闭模式返回空串；mpv 仅在非空时把该值传给 FFmpeg，因此必须同时写
-  /// [mediaKitLavfOptions] 里的 `http_proxy=` 才能覆盖进程环境变量。
-  static String mediaKitProxyUrl() {
+  /// 判断目标 URI 在当前配置下是否实际经由 HTTP 代理转发。
+  static bool isProxied(
+    Uri uri, {
+    Map<String, String>? environment,
+  }) {
+    return findProxy(uri, environment: environment)
+        .trimLeft()
+        .toUpperCase()
+        .startsWith('PROXY ');
+  }
+
+  /// 判断主机名是否命中环境变量中的 no_proxy / NO_PROXY。
+  static bool _matchesNoProxy(String host, Map<String, String> env) {
+    final normalizedHost = host.trim().toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+    if (normalizedHost.isEmpty) return false;
+    final raw = (env['no_proxy'] ?? env['NO_PROXY'] ?? '').trim();
+    if (raw.isEmpty) return false;
+    for (final part in raw.split(',')) {
+      final token = part.trim().toLowerCase();
+      if (token.isEmpty) continue;
+      if (token == '*') return true;
+      final suffix = token.startsWith('.') ? token.substring(1) : token;
+      if (suffix.isEmpty) continue;
+      if (normalizedHost == suffix || normalizedHost.endsWith('.$suffix')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 供 media_kit / libmpv `http-proxy` 使用（按目标 URI 协议与 NO_PROXY 精细解析）。
+  /// 仅接受 http / https 代理（遇到 socks5:// 等不支持协议时返回空串，绝不误改写为 http://）。
+  static String mediaKitProxyUrlFor(
+    Uri? targetUri, {
+    Map<String, String>? environment,
+  }) {
     switch (_current.mode) {
       case NetworkProxyMode.off:
         return '';
       case NetworkProxyMode.custom:
         if (!_current.isCustomReady) return '';
-        return 'http://${NetworkProxySettings.formatHostForUrl(_current.host)}:${_current.port}';
+        final safeHost = NetworkProxySettings.sanitizeHost(_current.host);
+        final safePort = NetworkProxySettings.sanitizePort(_current.port);
+        if (safeHost.isEmpty || safePort == 0) return '';
+        return 'http://${NetworkProxySettings.formatHostForUrl(safeHost)}:$safePort';
       case NetworkProxyMode.system:
-        final env = Platform.environment;
-        final raw = (env['https_proxy'] ??
-                env['HTTPS_PROXY'] ??
-                env['http_proxy'] ??
-                env['HTTP_PROXY'] ??
-                '')
+        final env = environment ?? Platform.environment;
+        if (targetUri != null && _matchesNoProxy(targetUri.host, env)) {
+          return '';
+        }
+        final scheme = targetUri?.scheme.toLowerCase();
+        final raw = (scheme == 'http'
+                ? (env['http_proxy'] ?? env['HTTP_PROXY'] ?? '')
+                : (env['https_proxy'] ??
+                    env['HTTPS_PROXY'] ??
+                    env['http_proxy'] ??
+                    env['HTTP_PROXY'] ??
+                    ''))
             .trim();
         if (raw.isEmpty) return '';
-        final uri = Uri.tryParse(raw.contains('://') ? raw : 'http://$raw');
+        final hasScheme = raw.contains('://');
+        final proxyScheme = hasScheme
+            ? raw.substring(0, raw.indexOf('://')).toLowerCase()
+            : 'http';
+        // libmpv / FFmpeg http_proxy 仅支持 HTTP(S) 代理；遇到 socks5:// 等不强行改写。
+        if (proxyScheme != 'http' && proxyScheme != 'https') {
+          return '';
+        }
+        final uri = Uri.tryParse(hasScheme ? raw : 'http://$raw');
         if (uri == null || uri.host.isEmpty) return '';
-        final port = uri.hasPort ? uri.port : 8080;
-        return 'http://${NetworkProxySettings.formatHostForUrl(uri.host)}:$port';
+        // 严格过滤 host，杜绝逗号/换行注入 stream-lavf-o / demuxer-lavf-o。
+        if (uri.host.contains(',') || RegExp(r'[\r\n\0\s]').hasMatch(uri.host)) {
+          return '';
+        }
+        final safeHost = NetworkProxySettings.sanitizeHost(uri.host);
+        if (safeHost.isEmpty) return '';
+        // uri.port 对显式 :80 / :443 与缺省端口均给出正确协议默认端口（80 / 443），避免被误改为 8080。
+        final safePort = NetworkProxySettings.sanitizePort(uri.port);
+        if (safePort == 0) return '';
+        return 'http://${NetworkProxySettings.formatHostForUrl(safeHost)}:$safePort';
     }
   }
 
-  /// 供 libmpv `stream-lavf-o` 使用。关闭模式显式写入空 `http_proxy`，
-  /// 覆盖 FFmpeg 读取的 `http_proxy` / `https_proxy` 环境变量，强制直连。
-  static String mediaKitLavfOptions() {
-    switch (_current.mode) {
-      case NetworkProxyMode.off:
-        return '$reconnectLavfOptions,http_proxy=';
-      case NetworkProxyMode.custom:
-        if (!_current.isCustomReady) {
-          return '$reconnectLavfOptions,http_proxy=';
-        }
-        return '$reconnectLavfOptions,http_proxy=${mediaKitProxyUrl()}';
-      case NetworkProxyMode.system:
-        final url = mediaKitProxyUrl();
-        if (url.isEmpty) return reconnectLavfOptions;
-        return '$reconnectLavfOptions,http_proxy=$url';
+  /// 兼容无参调用。
+  static String mediaKitProxyUrl({Map<String, String>? environment}) =>
+      mediaKitProxyUrlFor(null, environment: environment);
+
+  /// 供 libmpv `stream-lavf-o` 使用。
+  /// 当不走代理（关闭代理、未就绪自定义、无系统代理或命中 NO_PROXY）时显式写入
+  /// `http_proxy=none`：该非空值会被 FFmpeg `ffio_copy_url_options` 复制到全部 HLS 分片，
+  /// 且不以 `http://` 开头，从而在顶层与 HLS 分片同时压制进程环境变量代理。
+  static String mediaKitLavfOptionsFor(
+    Uri? targetUri, {
+    Map<String, String>? environment,
+  }) {
+    final url = mediaKitProxyUrlFor(targetUri, environment: environment);
+    if (url.isEmpty) {
+      return '$reconnectLavfOptions,http_proxy=none';
     }
+    return '$reconnectLavfOptions,http_proxy=$url';
+  }
+
+  /// 兼容无参调用。
+  static String mediaKitLavfOptions({Map<String, String>? environment}) =>
+      mediaKitLavfOptionsFor(null, environment: environment);
+
+  /// 供 libmpv `demuxer-lavf-o` 整串重写使用（方案 A 动态切换）：
+  /// - 仅在本次目标实际走代理时临时加入 `httpproxy`（满足 HTTPS HLS CONNECT 隧道）；
+  /// - 直连 / 关闭代理 / 命中 NO_PROXY 时双向切回严格白名单 `tcp,tls,http,https,crypto`；
+  /// - 同步写入 `http_proxy` 覆盖 HLS demuxer 上下文，防止分片漏读环境变量代理；
+  /// - 绝不放行 file / data / ftp / smb。
+  static String mediaKitDemuxerLavfOptionsFor(
+    Uri? targetUri, {
+    Map<String, String>? environment,
+  }) {
+    final url = mediaKitProxyUrlFor(targetUri, environment: environment);
+    final whitelist =
+        url.isNotEmpty ? proxyProtocolWhitelist : strictProtocolWhitelist;
+    final proxyOpt = url.isNotEmpty ? 'http_proxy=$url' : 'http_proxy=none';
+    return 'seg_max_retry=5,strict=experimental,allowed_extensions=ALL,'
+        'protocol_whitelist=[$whitelist],$proxyOpt';
   }
 }

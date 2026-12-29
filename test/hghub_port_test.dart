@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
@@ -548,7 +550,447 @@ void main() {
       expect(follows.items, isEmpty);
     });
   });
+
+  group('PR1-FIX 回归 · 代理规则、动态白名单与局域网实时撤销', () {
+    test('FIX-02: :80 保留端口、NO_PROXY 直连、协议区分、拒绝 socks5 与逗号注入', () {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.system),
+      );
+
+      final envPort80 = {'http_proxy': 'http://proxy.local:80'};
+      expect(
+        NetworkProxyRuntime.mediaKitProxyUrlFor(
+          Uri.parse('http://video.example.com/a.m3u8'),
+          environment: envPort80,
+        ),
+        'http://proxy.local:80',
+      );
+
+      final envNoProxy = {
+        'https_proxy': 'http://127.0.0.1:7890',
+        'NO_PROXY': '.example.com,localhost',
+      };
+      expect(
+        NetworkProxyRuntime.mediaKitProxyUrlFor(
+          Uri.parse('https://cdn.example.com/a.m3u8'),
+          environment: envNoProxy,
+        ),
+        isEmpty,
+      );
+      expect(
+        NetworkProxyRuntime.mediaKitLavfOptionsFor(
+          Uri.parse('https://cdn.example.com/a.m3u8'),
+          environment: envNoProxy,
+        ),
+        contains('http_proxy=none'),
+      );
+      expect(
+        NetworkProxyRuntime.mediaKitDemuxerLavfOptionsFor(
+          Uri.parse('https://cdn.example.com/a.m3u8'),
+          environment: envNoProxy,
+        ),
+        contains('protocol_whitelist=[tcp,tls,http,https,crypto]'),
+      );
+
+      final envSplit = {
+        'http_proxy': 'http://10.0.0.1:8081',
+        'https_proxy': 'http://10.0.0.2:8443',
+      };
+      expect(
+        NetworkProxyRuntime.mediaKitProxyUrlFor(
+          Uri.parse('http://a.example.org/v.mp4'),
+          environment: envSplit,
+        ),
+        'http://10.0.0.1:8081',
+      );
+      expect(
+        NetworkProxyRuntime.mediaKitProxyUrlFor(
+          Uri.parse('https://a.example.org/v.m3u8'),
+          environment: envSplit,
+        ),
+        'http://10.0.0.2:8443',
+      );
+      expect(
+        NetworkProxyRuntime.mediaKitDemuxerLavfOptionsFor(
+          Uri.parse('https://a.example.org/v.m3u8'),
+          environment: envSplit,
+        ),
+        contains('protocol_whitelist=[tcp,tls,http,https,crypto,httpproxy]'),
+      );
+
+      final envSocks = {'https_proxy': 'socks5://127.0.0.1:1080'};
+      expect(
+        NetworkProxyRuntime.mediaKitProxyUrlFor(
+          Uri.parse('https://a.example.org/v.m3u8'),
+          environment: envSocks,
+        ),
+        isEmpty,
+      );
+
+      final envInject = {'https_proxy': 'http://evil.com,foo:7890'};
+      expect(
+        NetworkProxyRuntime.mediaKitProxyUrlFor(
+          Uri.parse('https://a.example.org/v.m3u8'),
+          environment: envInject,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('FIX-04: 并发队列执行中途撤销局域网权限，后续排队内网源立即收到 allowLan=false', () async {
+      var allowLan = true;
+      final recorded = <String, bool>{};
+      final vod = _AllowLanSpyVodService((source, flag) {
+        recorded[source.id] = flag;
+        if (source.id == 's1') {
+          allowLan = false;
+        }
+      });
+      final agg = AggregateSearchService(vodService: vod, concurrency: 1);
+      await agg.search(
+        sources: [
+          _source('s1', '源1'),
+          VideoSource(
+            id: 'lan2',
+            name: '内网源2',
+            url: 'http://192.168.1.50/api.php/provide/vod',
+            createdAt: DateTime.utc(2026, 12, 29),
+          ),
+        ],
+        keyword: '测试',
+        allowLan: true,
+        allowLanProvider: () => allowLan,
+      );
+      expect(recorded['s1'], isTrue);
+      expect(recorded['lan2'], isFalse);
+    });
+  });
+
+  group('PR1-FIX 回归 · 字幕解析边界、开关状态与备份', () {
+    test('FIX-10: GBK 0x81 0xFF 拒绝、空格空行 SRT 分段、非法分钟拒绝、空 VTT 拒绝、剥离 STYLE 块', () {
+      expect(
+        SubtitleParser.decodeGbk(Uint8List.fromList([0x81, 0xFF])),
+        isNull,
+      );
+
+      const spacedSrt =
+          '1\n00:00:01,000 --> 00:00:02,000\n第一句\n   \n2\n00:00:03,000 --> 00:00:04,000\n第二句\n';
+      final converted = SubtitleParser.toWebVtt(spacedSrt);
+      expect(converted, contains('第一句'));
+      expect(converted, contains('第二句'));
+      expect(RegExp(r'-->').allMatches(converted).length, 2);
+
+      const badMinuteSrt = '1\n00:99:00,000 --> 00:99:05,000\n无效\n';
+      expect(() => SubtitleParser.toWebVtt(badMinuteSrt), throwsFormatException);
+
+      expect(
+        () => SubtitleParser.toWebVtt('WEBVTT\n\n'),
+        throwsFormatException,
+      );
+
+      const vttWithStyle =
+          'WEBVTT\n\nSTYLE\n::cue { color: yellow; }\n\nNOTE 注释块\n\n00:00:01.000 --> 00:00:03.000\n第一行\n第二行\n';
+      final normalizedVtt = SubtitleParser.toWebVtt(vttWithStyle);
+      expect(normalizedVtt, isNot(contains('STYLE')));
+      expect(normalizedVtt, isNot(contains('::cue')));
+      expect(normalizedVtt, isNot(contains('NOTE 注释块')));
+      expect(normalizedVtt, contains('第一行\n第二行'));
+    });
+
+    test('FIX-06 & FIX-08: 字幕开关关再开保留原外挂字幕，切新集清残留，stop 清 hasActiveMedia', () async {
+      final player = AppPlayerController(enableNativePlayer: false);
+      addTearDown(player.disposeOnce);
+
+      await player.openRemoteStream(
+        'https://example.com/ep1.m3u8',
+        title: '第1集',
+        allowLan: false,
+      );
+      expect(player.hasActiveMedia, isTrue);
+
+      final loaded = await player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n你好\n',
+        title: '外挂中文',
+      );
+      expect(loaded, isTrue);
+      final extId = player.selectedSubtitle.id;
+
+      await player.setSubtitlesEnabled(false);
+      expect(player.subtitlesEnabled, isFalse);
+      expect(player.selectedSubtitle.id, 'no');
+
+      await player.setSubtitlesEnabled(true);
+      expect(player.subtitlesEnabled, isTrue);
+      expect(player.selectedSubtitle.id, extId);
+
+      await player.openRemoteStream(
+        'https://example.com/ep2.m3u8',
+        title: '第2集',
+        allowLan: false,
+      );
+      expect(player.externalSubtitleTitle, isEmpty);
+      expect(player.subtitleTracks, isEmpty);
+
+      await player.stop();
+      expect(player.hasActiveMedia, isFalse);
+    });
+
+    test('FIX-12: 备份导出与导入保留 subtitleFontSize', () async {
+      final settings = AppSettingsController();
+      await settings.load();
+      await settings.setSubtitleFontSize(28.0);
+      final exported = settings.toBackupJson();
+      expect(exported['subtitleFontSize'], 28.0);
+
+      final restored = AppSettingsController();
+      await restored.load();
+      await restored.applyBackupJson(exported);
+      expect(restored.subtitleFontSize, 28.0);
+    });
+  });
+
+  group('PR1-FIX 回归 · 聚合计数、换源对齐、追更闭环与搜索历史性能', () {
+    test('FIX-17: 同源两条同名片 sourceCount 记为 1；单源超时不抹掉总页数且跳过已耗尽源', () async {
+      final srcA = _source('a', '源A');
+      final hits = AggregateSearchService.aggregateHits(
+        [
+          SearchSourceHit(
+            source: srcA,
+            summary: const VodSummary(id: '1', name: '三体', typeId: '1'),
+            lineCount: 1,
+          ),
+          SearchSourceHit(
+            source: srcA,
+            summary: const VodSummary(id: '2', name: '三体', typeId: '1'),
+            lineCount: 1,
+          ),
+        ],
+        keyword: '三体',
+      );
+      expect(hits.single.sourceCount, 1);
+      expect(hits.single.sourceLabel, contains('2 条匹配'));
+
+      final srcB = _source('b', '源B');
+      final calledPages = <String>[];
+      final pagedVod = _PagedTimeoutVodService(calledPages);
+      final agg = AggregateSearchService(vodService: pagedVod);
+
+      final p1 = await agg.search(
+        sources: [srcA, srcB],
+        keyword: '三体',
+        allowLan: false,
+        page: 1,
+      );
+      expect(p1.pageCount, 3);
+      expect(p1.sourcePageCounts['a'], 3);
+      expect(p1.sourcePageCounts['b'], 1);
+
+      calledPages.clear();
+      final p2 = await agg.search(
+        sources: [srcA, srcB],
+        keyword: '三体',
+        allowLan: false,
+        page: 2,
+        knownSourcePageCounts: p1.sourcePageCounts,
+      );
+      expect(calledPages, ['a:2']);
+      expect(p2.pageCount, 3);
+      expect(p2.failures.length, 1);
+    });
+
+    test('FIX-20 & FIX-21: 跨线路对齐与带括号后缀规范化', () {
+      expect(TitleNormalizer.normalize('三体（高清）'), TitleNormalizer.normalize('三体'));
+      expect(TitleNormalizer.normalize('三体 [国语中字]'), TitleNormalizer.normalize('三体'));
+
+      const detail = VodDetail(
+        id: 'v2',
+        name: '三体',
+        typeId: '1',
+        playSources: [
+          PlaySource(
+            name: '线路1',
+            episodes: [
+              PlayEpisode(title: '第01集', url: 'https://b.com/1.m3u8', isDirectStream: true),
+              PlayEpisode(title: '第02集', url: 'https://b.com/2.m3u8', isDirectStream: true),
+            ],
+          ),
+          PlaySource(
+            name: '线路2',
+            episodes: [
+              PlayEpisode(title: '第08集', url: 'https://b.com/8.m3u8', isDirectStream: true),
+            ],
+          ),
+        ],
+      );
+      final hitLine2 = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: '第08集',
+        currentIndex: 7,
+      );
+      expect(hitLine2.exactMatched, isTrue);
+      expect(hitLine2.lineIndex, 1);
+      expect(hitLine2.episodeIndex, 0);
+
+      final miss = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: '第99集',
+        currentIndex: 98,
+      );
+      expect(miss.exactMatched, isFalse);
+      expect(miss.lineIndex, 0);
+      expect(miss.episodeIndex, 0);
+    });
+
+    test('FIX-22 & FIX-23: 0→1 报更新、3→2 不误报、已读闭环不复发且冷却生效', () async {
+      VodDetail makeDetail(int count) => VodDetail(
+            id: 'v1',
+            name: '剧集',
+            typeId: '1',
+            remarks: count == 0 ? '预告' : '更新至$count集',
+            playSources: [
+              PlaySource(
+                name: '主线',
+                episodes: [
+                  for (var i = 1; i <= count; i++)
+                    PlayEpisode(
+                      title: '第${i.toString().padLeft(2, '0')}集',
+                      url: 'https://example.com/$i.m3u8',
+                      isDirectStream: true,
+                    ),
+                ],
+              ),
+            ],
+          );
+
+      final base0 = FollowEntry(
+        sourceId: 's1',
+        sourceName: '源1',
+        vodId: 'v1',
+        vodName: '剧集',
+        knownEpisodeCount: 0,
+        addedAt: DateTime.utc(2026, 12, 29),
+      );
+      expect(FollowUpdateService.detectUpdate(base0, makeDetail(1)), isTrue);
+
+      final base3 = FollowUpdateService.snapshotFromDetail(
+        sourceId: 's1',
+        sourceName: '源1',
+        detail: makeDetail(3),
+      );
+      expect(FollowUpdateService.detectUpdate(base3, makeDetail(2)), isFalse);
+
+      final base2 = FollowUpdateService.snapshotFromDetail(
+        sourceId: 's1',
+        sourceName: '源1',
+        detail: makeDetail(2),
+      );
+      expect(FollowUpdateService.detectUpdate(base2, makeDetail(3)), isTrue);
+
+      final follows = FollowRepository();
+      final sources = SourceRepository();
+      await follows.load();
+      await sources.load();
+      await sources.addSource(_source('s1', '源1'));
+      await follows.upsert(base2);
+
+      final service = FollowUpdateService(
+        vodService: _FixedDetailVodService(makeDetail(3)),
+        follows: follows,
+        sources: sources,
+      );
+      expect(service.shouldAutoCheck(), isTrue);
+      service.markAutoChecked();
+      expect(service.shouldAutoCheck(), isFalse);
+
+      final r1 = await service.checkAll(allowLan: false);
+      expect(r1.updated, 1);
+      expect(follows.items.single.hasUpdate, isTrue);
+
+      await follows.syncSeenSnapshot(
+        FollowUpdateService.snapshotFromDetail(
+          sourceId: 's1',
+          sourceName: '源1',
+          detail: makeDetail(3),
+        ),
+      );
+      expect(follows.items.single.hasUpdate, isFalse);
+      expect(follows.items.single.knownEpisodeCount, 3);
+
+      final r2 = await service.checkAll(allowLan: false);
+      expect(r2.updated, 0);
+      expect(follows.items.single.hasUpdate, isFalse);
+    });
+
+    test('FIX-24: 搜索历史保序/上限返回/10,000条性能，以及同批重复 URL 合并标签', () async {
+      final repo = SearchHistoryRepository();
+      await repo.load();
+      final added = await repo.mergeImported(const ['乙', '甲']);
+      expect(added, 2);
+      expect(repo.items, ['乙', '甲']);
+
+      final repoFull = SearchHistoryRepository();
+      await repoFull.load();
+      await repoFull.clear();
+      for (var i = 1; i <= 19; i++) {
+        await repoFull.add('旧词$i');
+      }
+      final addedCap = await repoFull.mergeImported(const ['新词1', '新词2']);
+      expect(addedCap, 1);
+      expect(repoFull.items.length, 20);
+      expect(repoFull.items.contains('新词1'), isTrue);
+      expect(repoFull.items.contains('新词2'), isFalse);
+
+      final repoPerf = SearchHistoryRepository();
+      await repoPerf.load();
+      await repoPerf.clear();
+      final bigList = List<String>.generate(10000, (i) => '关键词_$i');
+      final sw = Stopwatch()..start();
+      final perfAdded = await repoPerf.mergeImported(bigList);
+      sw.stop();
+      expect(perfAdded, SearchHistoryRepository.maxEntries);
+      expect(sw.elapsedMilliseconds, lessThan(500));
+
+      final sources = SourceRepository();
+      final favorites = FavoritesRepository();
+      final history = WatchHistoryRepository();
+      final settings = AppSettingsController();
+      await Future.wait([
+        sources.load(),
+        favorites.load(),
+        history.load(),
+        settings.load(),
+      ]);
+      final backup = BackupService(
+        sourceRepository: sources,
+        favorites: favorites,
+        history: history,
+        settings: settings,
+      );
+      final payload = jsonEncode({
+        'format': BackupService.formatId,
+        'schemaVersion': BackupService.schemaVersion,
+        'sources': [
+          {
+            'id': 'dup1',
+            'name': '同源A',
+            'url': 'https://dup.example.com/api.php/provide/vod',
+            'tags': ['国漫'],
+          },
+          {
+            'id': 'dup2',
+            'name': '同源B',
+            'url': 'https://dup.example.com/api.php/provide/vod/',
+            'tags': ['高清'],
+          },
+        ],
+      });
+      final report = await backup.importJson(payload);
+      expect(report.sourcesAdded, 1);
+      expect(sources.sources.single.tags, containsAll(['国漫', '高清']));
+    });
+  });
 }
+
 
 VideoSource _source(String id, String name) => VideoSource(
       id: id,
@@ -606,6 +1048,7 @@ class _SelectiveVodService extends VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    Duration? timeout,
   }) async {
     if (source.id == 'bad') {
       throw Exception('源站暂时不可用');
@@ -627,4 +1070,74 @@ class _SelectiveVodService extends VodService {
       ],
     );
   }
+}
+
+class _AllowLanSpyVodService extends VodService {
+  _AllowLanSpyVodService(this.onCall);
+  final void Function(VideoSource source, bool allowLan) onCall;
+
+  @override
+  Future<VodPageResult> search(
+    VideoSource source,
+    String keyword, {
+    int page = 1,
+    required bool allowLan,
+    Duration? timeout,
+  }) async {
+    onCall(source, allowLan);
+    return const VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 0,
+      categories: [],
+      items: [],
+    );
+  }
+}
+
+class _PagedTimeoutVodService extends VodService {
+  _PagedTimeoutVodService(this.calledPages);
+  final List<String> calledPages;
+
+  @override
+  Future<VodPageResult> search(
+    VideoSource source,
+    String keyword, {
+    int page = 1,
+    required bool allowLan,
+    Duration? timeout,
+  }) async {
+    calledPages.add('${source.id}:$page');
+    if (source.id == 'a' && page == 2) {
+      throw TimeoutException('mock timeout');
+    }
+    return VodPageResult(
+      page: page,
+      pageCount: source.id == 'a' ? 3 : 1,
+      limit: 20,
+      total: source.id == 'a' ? 60 : 10,
+      categories: const [],
+      items: [
+        VodSummary(
+          id: '${source.id}_p$page',
+          name: '三体',
+          typeId: '1',
+        ),
+      ],
+    );
+  }
+}
+
+class _FixedDetailVodService extends VodService {
+  _FixedDetailVodService(this.detail);
+  final VodDetail detail;
+
+  @override
+  Future<VodDetail> fetchDetail(
+    VideoSource source,
+    VodSummary summary, {
+    required bool allowLan,
+  }) async =>
+      detail;
 }

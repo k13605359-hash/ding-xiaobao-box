@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
 import 'package:ding_xiaobao_box/core/security/html_sanitizer.dart';
 import 'package:ding_xiaobao_box/core/security/log_sanitizer.dart';
 import 'package:ding_xiaobao_box/core/security/security_guard.dart';
@@ -273,6 +274,50 @@ void main() {
   group('AppPlayerController · 安全加固、leavePage 隔离与软解告警过滤', () {
     setUp(() {
       TestWidgetsFlutterBinding.ensureInitialized();
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.off),
+      );
+    });
+    tearDown(() {
+      NetworkProxyRuntime.apply(NetworkProxySettings.defaults);
+    });
+
+    test('走自定义代理时跳过域名本机 DNS 预检，但仍拦截回环/内网 IP 字面量', () async {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(
+          mode: NetworkProxyMode.custom,
+          host: '127.0.0.1',
+          port: 7890,
+        ),
+      );
+      var lookupCalled = false;
+      final controller = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async {
+          lookupCalled = true;
+          throw const SocketException('local dns unavailable');
+        },
+      );
+      addTearDown(controller.disposeOnce);
+
+      final domainOk = await controller.openRemoteStream(
+        'https://proxied.example.com/live.m3u8',
+        allowLan: false,
+      );
+      expect(domainOk, isTrue);
+      expect(lookupCalled, isFalse);
+
+      final loopbackBlocked = await controller.openRemoteStream(
+        'http://127.0.0.1/live.m3u8',
+        allowLan: true,
+      );
+      expect(loopbackBlocked, isFalse);
+
+      final lanBlocked = await controller.openRemoteStream(
+        'http://192.168.1.50/live.m3u8',
+        allowLan: false,
+      );
+      expect(lanBlocked, isFalse);
     });
 
     test('播放直链域名解析为 127.0.0.1 时立即拦截（即使开启局域网开关）', () async {

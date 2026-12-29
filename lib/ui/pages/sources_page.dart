@@ -216,6 +216,11 @@ class _SourcesPageState extends State<SourcesPage> {
     if (confirmed != true) return;
     widget.vodService.clearCache(source.id);
     await widget.sourceRepository.deleteSource(source.id);
+    if (_tagFilter != null &&
+        !widget.sourceRepository.allTags.contains(_tagFilter) &&
+        mounted) {
+      setState(() => _tagFilter = null);
+    }
     if (widget.settingsController.activeSourceId == source.id) {
       final next = widget.sourceRepository.sources.isNotEmpty
           ? widget.sourceRepository.sources.first.id
@@ -233,10 +238,17 @@ class _SourcesPageState extends State<SourcesPage> {
       listenable:
           Listenable.merge([widget.sourceRepository, widget.settingsController]),
       builder: (context, _) {
-        final sources = _tagFilter == null
-            ? widget.sourceRepository.sources
-            : widget.sourceRepository.sourcesWithTag(_tagFilter);
         final tags = widget.sourceRepository.allTags;
+        final activeTagFilter =
+            (_tagFilter != null && tags.contains(_tagFilter))
+                ? _tagFilter
+                : null;
+        if (_tagFilter != null && activeTagFilter == null) {
+          _tagFilter = null;
+        }
+        final sources = activeTagFilter == null
+            ? widget.sourceRepository.sources
+            : widget.sourceRepository.sourcesWithTag(activeTagFilter);
         final activeId = widget.settingsController.activeSourceId;
         final allowLan = widget.settingsController.allowLanSources;
 

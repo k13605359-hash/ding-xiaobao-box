@@ -11,6 +11,7 @@ import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/follow_update_service.dart';
 import '../../services/settings_service.dart';
+import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
 import '../widgets/player_viewport.dart';
 import '../widgets/safe_cover_image.dart';
@@ -33,6 +34,7 @@ class LibraryPage extends StatefulWidget {
     this.followUpdateService,
     this.associationRepository,
     this.aggregateSearchService,
+    this.subtitleService,
     this.initialTab = LibraryTab.history,
   });
 
@@ -46,6 +48,7 @@ class LibraryPage extends StatefulWidget {
   final FollowUpdateService? followUpdateService;
   final AssociationRepository? associationRepository;
   final AggregateSearchService? aggregateSearchService;
+  final SubtitleService? subtitleService;
   final LibraryTab initialTab;
 
   @override
@@ -61,11 +64,36 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   void initState() {
     super.initState();
-    if (widget.followUpdateService != null) {
+    widget.historyRepository.addListener(_pruneSelectedHistoryKeys);
+    if (_tab == LibraryTab.follows) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        unawaited(_checkFollows(silent: true));
+        _maybeAutoCheckFollows();
       });
     }
+  }
+
+  @override
+  void dispose() {
+    widget.historyRepository.removeListener(_pruneSelectedHistoryKeys);
+    super.dispose();
+  }
+
+  void _pruneSelectedHistoryKeys() {
+    if (_selectedHistoryKeys.isEmpty) return;
+    final validKeys = {for (final item in widget.historyRepository.items) item.key};
+    final before = _selectedHistoryKeys.length;
+    _selectedHistoryKeys.removeWhere((k) => !validKeys.contains(k));
+    if (_selectedHistoryKeys.length != before && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _maybeAutoCheckFollows() {
+    final service = widget.followUpdateService;
+    if (service == null || _tab != LibraryTab.follows) return;
+    if (!service.shouldAutoCheck()) return;
+    service.markAutoChecked();
+    unawaited(_checkFollows(silent: true));
   }
 
   Future<void> _checkFollows({bool silent = false}) async {
@@ -75,6 +103,7 @@ class _LibraryPageState extends State<LibraryPage> {
     try {
       final report = await service.checkAll(
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
       );
       if (!mounted || silent) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -112,6 +141,7 @@ class _LibraryPageState extends State<LibraryPage> {
           followRepository: widget.followRepository,
           associationRepository: widget.associationRepository,
           aggregateSearchService: widget.aggregateSearchService,
+          subtitleService: widget.subtitleService,
           autoResume: autoResume,
         ),
       ),
@@ -227,8 +257,13 @@ class _LibraryPageState extends State<LibraryPage> {
                               ),
                           ],
                           selected: {_tab},
-                          onSelectionChanged: (sel) =>
-                              setState(() => _tab = sel.first),
+                          onSelectionChanged: (sel) {
+                            final next = sel.first;
+                            setState(() => _tab = next);
+                            if (next == LibraryTab.follows) {
+                              _maybeAutoCheckFollows();
+                            }
+                          },
                         ),
                       ),
                     ),
@@ -563,7 +598,6 @@ class _LibraryPageState extends State<LibraryPage> {
               icon: const Icon(Icons.close_rounded),
             ),
             onTap: () {
-              unawaited(widget.followRepository?.markSeen(entry.key));
               _openItem(
                 sourceId: entry.sourceId,
                 sourceName: entry.sourceName,
@@ -704,11 +738,12 @@ class _HistoryCard extends StatelessWidget {
                   ],
                 ),
               ),
-              IconButton(
-                tooltip: '删除此记录',
-                onPressed: onDelete,
-                icon: const Icon(Icons.close_rounded, size: 18),
-              ),
+              if (!selecting)
+                IconButton(
+                  tooltip: '删除此记录',
+                  onPressed: onDelete,
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                ),
             ],
           ),
         ),

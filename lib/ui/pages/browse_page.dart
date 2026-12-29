@@ -12,6 +12,7 @@ import '../../data/repositories/source_repository.dart';
 import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
+import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/player_viewport.dart';
@@ -34,6 +35,8 @@ class BrowsePage extends StatefulWidget {
     required this.favoritesRepository,
     this.followRepository,
     this.associationRepository,
+    this.aggregateSearchService,
+    this.subtitleService,
     required this.onOpenSources,
     required this.onOpenBatchImport,
     required this.onOpenHistory,
@@ -48,6 +51,8 @@ class BrowsePage extends StatefulWidget {
   final FavoritesRepository favoritesRepository;
   final FollowRepository? followRepository;
   final AssociationRepository? associationRepository;
+  final AggregateSearchService? aggregateSearchService;
+  final SubtitleService? subtitleService;
   final VoidCallback onOpenSources;
   final VoidCallback onOpenBatchImport;
   final VoidCallback onOpenHistory;
@@ -74,6 +79,7 @@ class _BrowsePageState extends State<BrowsePage> {
   bool _crossSourceMode = false;
   List<AggregatedSearchHit> _crossSourceItems = const [];
   bool _crossSourceLoading = false;
+  String? _crossSourceError;
   int _crossSourceSeq = 0;
 
   @override
@@ -98,6 +104,10 @@ class _BrowsePageState extends State<BrowsePage> {
   }
 
   void _onExternalRefresh() {
+    if (_crossSourceMode) {
+      unawaited(_loadCrossSourceLatest(forceRefresh: true));
+      return;
+    }
     final active = _activeSource;
     if (active == null) return;
     _loadPage(source: active, page: 1, append: false, forceRefresh: true);
@@ -116,9 +126,57 @@ class _BrowsePageState extends State<BrowsePage> {
   void _syncWithActiveSource() {
     final active = _activeSource;
     final allowLan = widget.settingsController.allowLanSources;
+    final lanRevoked = _loadedAllowLan == true && !allowLan;
+    final validTags = widget.sourceRepository.allTags;
+    final validSources = <String, VideoSource>{
+      for (final s in widget.sourceRepository.sources) s.id: s,
+    };
+
+    var crossDirty = false;
+    if (_homeTagFilter != null && !validTags.contains(_homeTagFilter)) {
+      _homeTagFilter = null;
+      crossDirty = true;
+    }
+    if (lanRevoked && (_crossSourceMode || _crossSourceItems.isNotEmpty)) {
+      _crossSourceSeq += 1;
+      _crossSourceItems = const [];
+      _crossSourceLoading = false;
+      _crossSourceError = null;
+      crossDirty = true;
+    } else if (_crossSourceItems.isNotEmpty) {
+      final cleaned = <AggregatedSearchHit>[];
+      for (final group in _crossSourceItems) {
+        final kept = group.hits
+            .where((h) => validSources[h.source.id]?.url == h.source.url)
+            .toList();
+        if (kept.isNotEmpty) {
+          cleaned.add(
+            AggregatedSearchHit(
+              titleKey: group.titleKey,
+              displayName: group.displayName,
+              pic: group.pic,
+              remarks: group.remarks,
+              typeName: group.typeName,
+              hits: List<SearchSourceHit>.unmodifiable(kept),
+              score: group.score,
+            ),
+          );
+        }
+      }
+      if (cleaned.length != _crossSourceItems.length) {
+        _crossSourceItems = cleaned;
+        crossDirty = true;
+      }
+    }
+
     if (active == null) {
-      if (_loadedSource != null || _items.isNotEmpty) {
+      if (_loadedSource != null ||
+          _items.isNotEmpty ||
+          _crossSourceItems.isNotEmpty ||
+          _homeTagFilter != null ||
+          crossDirty) {
         _requestSeq += 1;
+        _crossSourceSeq += 1;
         setState(() {
           _loadedSource = null;
           _loadedAllowLan = allowLan;
@@ -130,6 +188,10 @@ class _BrowsePageState extends State<BrowsePage> {
           _errorMessage = null;
           _loading = false;
           _loadingMore = false;
+          _homeTagFilter = null;
+          _crossSourceItems = const [];
+          _crossSourceLoading = false;
+          _crossSourceError = null;
         });
       }
       return;
@@ -144,6 +206,8 @@ class _BrowsePageState extends State<BrowsePage> {
       _categories = const [];
       _items = const [];
       _loadPage(source: active, page: 1, append: false, forceRefresh: false);
+    } else if (crossDirty && mounted) {
+      setState(() {});
     }
   }
 
@@ -212,10 +276,17 @@ class _BrowsePageState extends State<BrowsePage> {
     VodSummary summary, {
     bool autoResume = false,
   }) {
+    final current = widget.sourceRepository.findById(source.id);
+    if (current == null || current.url != source.url) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('视频源「${source.name}」已删除或已变更，无法打开详情。')),
+      );
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => VodDetailPage(
-          source: source,
+          source: current,
           summary: summary,
           vodService: widget.vodService,
           playerController: widget.playerController,
@@ -225,6 +296,8 @@ class _BrowsePageState extends State<BrowsePage> {
           sourceRepository: widget.sourceRepository,
           followRepository: widget.followRepository,
           associationRepository: widget.associationRepository,
+          aggregateSearchService: widget.aggregateSearchService,
+          subtitleService: widget.subtitleService,
           autoResume: autoResume,
         ),
       ),
@@ -268,7 +341,7 @@ class _BrowsePageState extends State<BrowsePage> {
     );
   }
 
-  Future<void> _loadCrossSourceLatest() async {
+  Future<void> _loadCrossSourceLatest({bool forceRefresh = false}) async {
     final sources = _homeTagFilter == null
         ? widget.sourceRepository.sources
         : widget.sourceRepository.sourcesWithTag(_homeTagFilter);
@@ -278,15 +351,19 @@ class _BrowsePageState extends State<BrowsePage> {
         _crossSourceMode = true;
         _crossSourceItems = const [];
         _crossSourceLoading = false;
+        _crossSourceError = null;
       });
       return;
     }
     setState(() {
       _crossSourceMode = true;
       _crossSourceLoading = true;
+      _crossSourceError = null;
     });
     final hits = <SearchSourceHit>[];
+    var failedCount = 0;
     var cursor = 0;
+    const timeout = Duration(seconds: 10);
     Future<void> worker() async {
       while (true) {
         final idx = cursor;
@@ -294,11 +371,15 @@ class _BrowsePageState extends State<BrowsePage> {
         cursor += 1;
         final source = sources[idx];
         try {
-          final page = await widget.vodService.fetchPage(
-            source,
-            page: 1,
-            allowLan: widget.settingsController.allowLanSources,
-          );
+          final page = await widget.vodService
+              .fetchPage(
+                source,
+                page: 1,
+                allowLan: widget.settingsController.allowLanSources,
+                forceRefresh: forceRefresh,
+                timeout: timeout,
+              )
+              .timeout(timeout);
           if (requestSeq != _crossSourceSeq) return;
           for (final item in page.items.take(8)) {
             hits.add(
@@ -309,7 +390,9 @@ class _BrowsePageState extends State<BrowsePage> {
               ),
             );
           }
-        } catch (_) {}
+        } catch (_) {
+          failedCount += 1;
+        }
       }
     }
 
@@ -323,6 +406,9 @@ class _BrowsePageState extends State<BrowsePage> {
         keyword: '',
       );
       _crossSourceLoading = false;
+      if (hits.isEmpty && failedCount == sources.length) {
+        _crossSourceError = '跨源最新内容加载失败，请检查网络或视频源配置。';
+      }
     });
   }
 
@@ -369,15 +455,17 @@ class _BrowsePageState extends State<BrowsePage> {
                   label: Text(tag),
                   selected: _homeTagFilter == tag,
                   onSelected: (_) {
-                    setState(() => _homeTagFilter = tag);
-                    final matched =
-                        widget.sourceRepository.sourcesWithTag(tag);
-                    if (matched.isNotEmpty) {
-                      widget.settingsController
-                          .setActiveSourceId(matched.first.id);
-                    }
+                    final nextTag = _homeTagFilter == tag ? null : tag;
+                    setState(() => _homeTagFilter = nextTag);
                     if (_crossSourceMode) {
                       unawaited(_loadCrossSourceLatest());
+                    } else if (nextTag != null) {
+                      final matched =
+                          widget.sourceRepository.sourcesWithTag(nextTag);
+                      if (matched.isNotEmpty) {
+                        widget.settingsController
+                            .setActiveSourceId(matched.first.id);
+                      }
                     }
                   },
                 ),
@@ -713,7 +801,8 @@ class _BrowsePageState extends State<BrowsePage> {
       builder: (context, constraints) {
         final isWide = constraints.maxWidth >= 720;
         final hPad = isWide ? 24.0 : 14.0;
-        final showHero = !_loading &&
+        final showHero = !_crossSourceMode &&
+            !_loading &&
             _errorMessage == null &&
             _selectedTypeId == null &&
             _items.isNotEmpty;
@@ -740,36 +829,48 @@ class _BrowsePageState extends State<BrowsePage> {
                       ),
                     _buildContinueWatchingStrip(theme, colorScheme, allowLan),
                     _buildHomeExploreBar(theme, colorScheme),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _categories.isNotEmpty
-                              ? SizedBox(
-                                  height: 38,
-                                  child: ListView(
-                                    scrollDirection: Axis.horizontal,
-                                    children: [
-                                      ChoiceChip(
-                                        label: const Text('全部'),
-                                        selected: _selectedTypeId == null,
-                                        onSelected: (_) {
-                                          setState(() => _selectedTypeId = null);
-                                          _loadPage(
-                                            source: active,
-                                            page: 1,
-                                            append: false,
-                                            forceRefresh: false,
-                                          );
-                                        },
+                    if (_crossSourceMode)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _homeTagFilter == null
+                                  ? '跨源最新'
+                                  : '跨源最新 · $_homeTagFilter',
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '刷新跨源最新',
+                            onPressed: _crossSourceLoading
+                                ? null
+                                : () => unawaited(
+                                      _loadCrossSourceLatest(
+                                        forceRefresh: true,
                                       ),
-                                      const SizedBox(width: 8),
-                                      for (final cat in _categories) ...[
+                                    ),
+                            icon: const Icon(Icons.refresh_rounded),
+                          ),
+                        ],
+                      )
+                    else
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _categories.isNotEmpty
+                                ? SizedBox(
+                                    height: 38,
+                                    child: ListView(
+                                      scrollDirection: Axis.horizontal,
+                                      children: [
                                         ChoiceChip(
-                                          label: Text(cat.name),
-                                          selected: _selectedTypeId == cat.id,
+                                          label: const Text('全部'),
+                                          selected: _selectedTypeId == null,
                                           onSelected: (_) {
                                             setState(
-                                              () => _selectedTypeId = cat.id,
+                                              () => _selectedTypeId = null,
                                             );
                                             _loadPage(
                                               source: active,
@@ -780,31 +881,49 @@ class _BrowsePageState extends State<BrowsePage> {
                                           },
                                         ),
                                         const SizedBox(width: 8),
+                                        for (final cat in _categories) ...[
+                                          ChoiceChip(
+                                            label: Text(cat.name),
+                                            selected: _selectedTypeId == cat.id,
+                                            onSelected: (_) {
+                                              setState(
+                                                () => _selectedTypeId = cat.id,
+                                              );
+                                              _loadPage(
+                                                source: active,
+                                                page: 1,
+                                                append: false,
+                                                forceRefresh: false,
+                                              );
+                                            },
+                                          ),
+                                          const SizedBox(width: 8),
+                                        ],
                                       ],
-                                    ],
+                                    ),
+                                  )
+                                : Text(
+                                    active.name,
+                                    style:
+                                        theme.textTheme.titleMedium?.copyWith(
+                                      fontWeight: FontWeight.w800,
+                                    ),
                                   ),
-                                )
-                              : Text(
-                                  active.name,
-                                  style: theme.textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                        ),
-                        IconButton(
-                          tooltip: '刷新当前源',
-                          onPressed: _loading
-                              ? null
-                              : () => _loadPage(
-                                    source: active,
-                                    page: 1,
-                                    append: false,
-                                    forceRefresh: true,
-                                  ),
-                          icon: const Icon(Icons.refresh_rounded),
-                        ),
-                      ],
-                    ),
+                          ),
+                          IconButton(
+                            tooltip: '刷新当前源',
+                            onPressed: _loading
+                                ? null
+                                : () => _loadPage(
+                                      source: active,
+                                      page: 1,
+                                      append: false,
+                                      forceRefresh: true,
+                                    ),
+                            icon: const Icon(Icons.refresh_rounded),
+                          ),
+                        ],
+                      ),
                     const SizedBox(height: 14),
                   ],
                 ),
@@ -816,11 +935,34 @@ class _BrowsePageState extends State<BrowsePage> {
                       hasScrollBody: false,
                       child: Center(child: CircularProgressIndicator()),
                     )
-                  : _crossSourceItems.isEmpty
-                      ? const SliverFillRemaining(
+                  : _crossSourceError != null && _crossSourceItems.isEmpty
+                      ? SliverFillRemaining(
                           hasScrollBody: false,
-                          child: Center(child: Text('跨源暂无最新内容')),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _crossSourceError!,
+                                  style: TextStyle(color: colorScheme.error),
+                                  textAlign: TextAlign.center,
+                                ),
+                                const SizedBox(height: 10),
+                                OutlinedButton(
+                                  onPressed: () => unawaited(
+                                    _loadCrossSourceLatest(forceRefresh: true),
+                                  ),
+                                  child: const Text('重试'),
+                                ),
+                              ],
+                            ),
+                          ),
                         )
+                      : _crossSourceItems.isEmpty
+                          ? const SliverFillRemaining(
+                              hasScrollBody: false,
+                              child: Center(child: Text('跨源暂无最新内容')),
+                            )
                       : SliverPadding(
                           padding: EdgeInsets.symmetric(horizontal: hPad),
                           sliver: SliverGrid(

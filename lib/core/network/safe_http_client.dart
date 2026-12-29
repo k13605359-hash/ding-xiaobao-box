@@ -154,8 +154,10 @@ class SafeHttpClient {
       }
       final uri = urlCheck.normalizedUri!;
 
-      // 对非 IP 字面量的域名先做 DNS 解析校验，防域名解析到内网/回环地址（SSRF）。
-      if (!SecurityGuard.isIpLiteral(uri.host)) {
+      // 直连跳对非 IP 字面量的域名先做本机 DNS 解析校验（Fail-Closed），防域名解析到内网/回环地址（SSRF）；
+      // 实际走代理的跳由代理端解析目标域名，跳过本机 DNS 预检但始终保留上方 SecurityGuard.checkUrl 校验。
+      final proxied = NetworkProxyRuntime.isProxied(uri);
+      if (!proxied && !SecurityGuard.isIpLiteral(uri.host)) {
         final remainingForDns = _remainingTime(deadline);
         List<InternetAddress> addresses;
         try {

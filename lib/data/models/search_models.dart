@@ -40,7 +40,7 @@ class AggregatedSearchHit {
   final List<SearchSourceHit> hits;
   final int score;
 
-  int get sourceCount => hits.length;
+  int get sourceCount => hits.map((h) => h.source.id).toSet().length;
   int get totalLineCount =>
       hits.fold<int>(0, (sum, hit) => sum + hit.lineCount);
 
@@ -60,12 +60,16 @@ class AggregatedSearchHit {
 
   String get sourceLabel {
     if (hits.isEmpty) return '';
-    if (hits.length == 1) {
+    final uniqueSources = sourceCount;
+    if (uniqueSources == 1) {
       final hit = hits.first;
-      final lines = hit.lineCount > 0 ? ' · ${hit.lineCount} 线路' : '';
-      return '${hit.source.name}$lines';
+      if (hits.length == 1) {
+        final lines = hit.lineCount > 0 ? ' · ${hit.lineCount} 线路' : '';
+        return '${hit.source.name}$lines';
+      }
+      return '${hit.source.name} · ${hits.length} 条匹配';
     }
-    return '${hits.length} 个来源 · $totalLineCount 线路';
+    return '$uniqueSources 个来源 · $totalLineCount 线路';
   }
 }
 
@@ -90,6 +94,7 @@ class AggregateSearchResult {
     required this.searchedSourceCount,
     required this.page,
     required this.pageCount,
+    this.sourcePageCounts = const {},
   });
 
   final List<AggregatedSearchHit> hits;
@@ -97,6 +102,7 @@ class AggregateSearchResult {
   final int searchedSourceCount;
   final int page;
   final int pageCount;
+  final Map<String, int> sourcePageCounts;
 
   bool get hasFailures => failures.isNotEmpty;
 }
@@ -108,10 +114,12 @@ class SourceSwitchCandidate {
     required this.summary,
     required this.score,
     this.episodeHint = '',
+    this.isAssociated = false,
   });
 
   final VideoSource source;
   final VodSummary summary;
   final int score;
   final String episodeHint;
+  final bool isAssociated;
 }

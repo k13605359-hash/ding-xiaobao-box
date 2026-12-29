@@ -438,6 +438,7 @@ class AppSettingsController extends ChangeNotifier {
         'autoPlayNext': _autoPlayNext,
         'resumePlayback': _resumePlayback,
         'playbackSpeed': _playbackSpeed,
+        'subtitleFontSize': _subtitleFontSize,
         'autoCheckUpdate': _autoCheckUpdate,
         if (_customAppName.isNotEmpty) 'customAppName': _customAppName,
       };
@@ -458,6 +459,10 @@ class AppSettingsController extends ChangeNotifier {
     final speed = json['playbackSpeed'];
     if (speed is num) {
       await setPlaybackSpeed(speed.toDouble());
+    }
+    final subFontSize = json['subtitleFontSize'];
+    if (subFontSize is num) {
+      await setSubtitleFontSize(subFontSize.toDouble());
     }
     final autoUpdate = json['autoCheckUpdate'];
     if (autoUpdate is bool) {

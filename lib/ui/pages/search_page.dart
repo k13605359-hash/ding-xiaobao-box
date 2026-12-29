@@ -12,6 +12,7 @@ import '../../data/repositories/source_repository.dart';
 import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
+import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
 import '../widgets/safe_cover_image.dart';
 import 'vod_detail_page.dart';
@@ -31,6 +32,7 @@ class SearchPage extends StatefulWidget {
     this.followRepository,
     this.associationRepository,
     this.aggregateSearchService,
+    this.subtitleService,
   });
 
   final SourceRepository sourceRepository;
@@ -44,6 +46,7 @@ class SearchPage extends StatefulWidget {
   final FollowRepository? followRepository;
   final AssociationRepository? associationRepository;
   final AggregateSearchService? aggregateSearchService;
+  final SubtitleService? subtitleService;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -58,8 +61,14 @@ class _SearchPageState extends State<SearchPage> {
   final Set<String> _manualSourceIds = {};
   String? _resultSourceFilter;
 
+  List<AggregatedSearchHit> _rawHits = const [];
   List<AggregatedSearchHit> _hits = const [];
   List<SourceSearchFailure> _failures = const [];
+  String _submittedKeyword = '';
+  SearchScopeKind _submittedScope = SearchScopeKind.currentSource;
+  List<VideoSource> _submittedTargets = const [];
+  final Map<String, int> _sourcePageCounts = {};
+  late bool _lastAllowLan;
   int _requestSeq = 0;
   int _page = 1;
   int _pageCount = 1;
@@ -75,6 +84,7 @@ class _SearchPageState extends State<SearchPage> {
   @override
   void initState() {
     super.initState();
+    _lastAllowLan = widget.settingsController.allowLanSources;
     widget.sourceRepository.addListener(_onSourceChanged);
     widget.settingsController.addListener(_onSourceChanged);
   }
@@ -87,12 +97,82 @@ class _SearchPageState extends State<SearchPage> {
     super.dispose();
   }
 
+  List<AggregatedSearchHit> _computeVisibleHits(
+    List<AggregatedSearchHit> raw,
+  ) {
+    var list = raw;
+    if (_scope != SearchScopeKind.currentSource &&
+        _resultSourceFilter != null &&
+        _resultSourceFilter!.isNotEmpty) {
+      list = list
+          .where((hit) => hit.hits.any((h) => h.source.id == _resultSourceFilter))
+          .toList();
+    }
+    return AggregateSearchService.sortHits(list, _sort);
+  }
+
   void _onSourceChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final allowLan = widget.settingsController.allowLanSources;
+    final lanRevoked = _lastAllowLan && !allowLan;
+    _lastAllowLan = allowLan;
+
+    final validSources = <String, VideoSource>{
+      for (final s in widget.sourceRepository.sources) s.id: s,
+    };
+    final validTags = widget.sourceRepository.allTags.toSet();
+
+    setState(() {
+      if (lanRevoked) {
+        _invalidateSearch();
+        _rawHits = const [];
+        _hits = const [];
+        _failures = const [];
+        _submittedTargets = const [];
+        _sourcePageCounts.clear();
+      }
+      if (_resultSourceFilter != null &&
+          !validSources.containsKey(_resultSourceFilter)) {
+        _resultSourceFilter = null;
+      }
+      _manualSourceIds.removeWhere((id) => !validSources.containsKey(id));
+      if (_tagFilter != null && !validTags.contains(_tagFilter)) {
+        _tagFilter = null;
+      }
+      _submittedTargets = _submittedTargets
+          .where((s) => validSources[s.id]?.url == s.url)
+          .toList();
+      _sourcePageCounts.removeWhere((id, _) => !validSources.containsKey(id));
+      if (_rawHits.isNotEmpty) {
+        final cleaned = <AggregatedSearchHit>[];
+        for (final group in _rawHits) {
+          final kept = group.hits
+              .where((h) => validSources[h.source.id]?.url == h.source.url)
+              .toList();
+          if (kept.isNotEmpty) {
+            cleaned.add(
+              AggregatedSearchHit(
+                titleKey: group.titleKey,
+                displayName: group.displayName,
+                pic: group.pic,
+                remarks: group.remarks,
+                typeName: group.typeName,
+                hits: List<SearchSourceHit>.unmodifiable(kept),
+                score: group.score,
+              ),
+            );
+          }
+        }
+        _rawHits = cleaned;
+        _hits = _computeVisibleHits(_rawHits);
+      }
+    });
   }
 
   void _invalidateSearch() {
     _requestSeq += 1;
+    _loading = false;
+    _loadingMore = false;
   }
 
   List<AggregatedSearchHit> _mergeHits(
@@ -164,17 +244,33 @@ class _SearchPageState extends State<SearchPage> {
     }
   }
 
-  Future<void> _runSearch({required int page, required bool append}) async {
-    final keyword = _queryController.text.trim();
-    final targets = _resolveTargets();
+  Future<void> _runSearch({
+    required int page,
+    required bool append,
+    List<VideoSource>? retryTargets,
+  }) async {
+    final isRetry = retryTargets != null;
+    final keyword =
+        (append || isRetry) ? _submittedKeyword : _queryController.text.trim();
+    final scope = (append || isRetry) ? _submittedScope : _scope;
+    final targets = isRetry
+        ? retryTargets
+        : (append ? _submittedTargets : _resolveTargets());
     if (targets.isEmpty || keyword.isEmpty) {
       return;
+    }
+
+    if (!append && !isRetry) {
+      _submittedKeyword = keyword;
+      _submittedScope = scope;
+      _submittedTargets = List<VideoSource>.unmodifiable(targets);
+      _sourcePageCounts.clear();
     }
 
     final requestSeq = ++_requestSeq;
     setState(() {
       _searched = true;
-      if (append) {
+      if (append || isRetry) {
         _loadingMore = true;
       } else {
         _loading = true;
@@ -185,7 +281,7 @@ class _SearchPageState extends State<SearchPage> {
 
     try {
       final AggregateSearchResult result;
-      if (_scope == SearchScopeKind.currentSource && targets.length == 1) {
+      if (scope == SearchScopeKind.currentSource && targets.length == 1) {
         final pageResult = await widget.vodService.search(
           targets.first,
           keyword,
@@ -203,24 +299,52 @@ class _SearchPageState extends State<SearchPage> {
           sources: targets,
           keyword: keyword,
           allowLan: widget.settingsController.allowLanSources,
+          allowLanProvider: () => widget.settingsController.allowLanSources,
           page: page,
           sort: _sort,
-          filterSourceId: _resultSourceFilter,
+          knownSourcePageCounts: append ? _sourcePageCounts : null,
         );
       }
       if (!mounted || requestSeq != _requestSeq) {
         return;
       }
-      await widget.searchHistoryRepository?.add(keyword);
-      if (!mounted || requestSeq != _requestSeq) return;
+      if (!append && !isRetry) {
+        await widget.searchHistoryRepository?.add(keyword);
+        if (!mounted || requestSeq != _requestSeq) return;
+      }
       setState(() {
-        _hits = append ? _mergeHits(_hits, result.hits) : result.hits;
-        _failures = result.failures;
+        _sourcePageCounts.addAll(result.sourcePageCounts);
+        _rawHits = (append || isRetry)
+            ? _mergeHits(_rawHits, result.hits)
+            : result.hits;
+        _hits = _computeVisibleHits(_rawHits);
+        if (isRetry) {
+          final retriedIds = {for (final s in targets) s.id};
+          _failures = [
+            ..._failures.where((f) => !retriedIds.contains(f.sourceId)),
+            ...result.failures,
+          ];
+        } else {
+          _failures = result.failures;
+        }
         _page = result.page;
-        _pageCount = result.pageCount;
+        var nextPageCount = (append || isRetry) ? _pageCount : 1;
+        if (result.pageCount > nextPageCount) {
+          nextPageCount = result.pageCount;
+        }
+        for (final count in _sourcePageCounts.values) {
+          if (count > nextPageCount) {
+            nextPageCount = count;
+          }
+        }
+        _pageCount = nextPageCount;
         _loading = false;
         _loadingMore = false;
-        if (_hits.isEmpty && result.failures.length == result.searchedSourceCount) {
+        if (!append &&
+            !isRetry &&
+            _rawHits.isEmpty &&
+            result.searchedSourceCount > 0 &&
+            result.failures.length == result.searchedSourceCount) {
           _errorMessage = '全部目标源搜索失败，请检查网络或更换视频源。';
         }
       });
@@ -229,6 +353,10 @@ class _SearchPageState extends State<SearchPage> {
         return;
       }
       setState(() {
+        if (!append && !isRetry) {
+          _rawHits = const [];
+          _hits = const [];
+        }
         _loading = false;
         _loadingMore = false;
         _errorMessage = e.toString();
@@ -236,11 +364,28 @@ class _SearchPageState extends State<SearchPage> {
     }
   }
 
+  void _retryFailedSources() {
+    if (_failures.isEmpty || _loading || _loadingMore) return;
+    final failedIds = {for (final f in _failures) f.sourceId};
+    final retryTargets = widget.sourceRepository.sources
+        .where((s) => failedIds.contains(s.id))
+        .toList();
+    if (retryTargets.isEmpty) return;
+    unawaited(_runSearch(page: _page, append: false, retryTargets: retryTargets));
+  }
+
   void _openDetail(VideoSource source, VodSummary summary) {
+    final current = widget.sourceRepository.findById(source.id);
+    if (current == null || current.url != source.url) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('视频源「${source.name}」已删除或已变更，无法打开详情。')),
+      );
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => VodDetailPage(
-          source: source,
+          source: current,
           summary: summary,
           vodService: widget.vodService,
           playerController: widget.playerController,
@@ -251,6 +396,7 @@ class _SearchPageState extends State<SearchPage> {
           followRepository: widget.followRepository,
           associationRepository: widget.associationRepository,
           aggregateSearchService: widget.aggregateSearchService,
+          subtitleService: widget.subtitleService,
         ),
       ),
     );
@@ -306,7 +452,13 @@ class _SearchPageState extends State<SearchPage> {
       builder: (context, _) {
         final sources = widget.sourceRepository.sources;
         final tags = widget.sourceRepository.allTags;
-        final history = widget.searchHistoryRepository?.items ?? const <String>[];
+        final history =
+            widget.searchHistoryRepository?.items ?? const <String>[];
+        final validSourceIds = {for (final s in sources) s.id};
+        final safeResultSourceFilter = (_resultSourceFilter != null &&
+                validSourceIds.contains(_resultSourceFilter))
+            ? _resultSourceFilter
+            : null;
 
         return Padding(
           padding: const EdgeInsets.all(20),
@@ -322,91 +474,6 @@ class _SearchPageState extends State<SearchPage> {
                       fontWeight: FontWeight.w800,
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      ChoiceChip(
-                        key: const ValueKey('search_scope_all'),
-                        label: const Text('全部源'),
-                        selected: _scope == SearchScopeKind.allSources,
-                        onSelected: (_) => setState(() {
-                          _invalidateSearch();
-                          _scope = SearchScopeKind.allSources;
-                        }),
-                      ),
-                      ChoiceChip(
-                        key: const ValueKey('search_scope_current'),
-                        label: const Text('当前源'),
-                        selected: _scope == SearchScopeKind.currentSource,
-                        onSelected: (_) => setState(() {
-                          _invalidateSearch();
-                          _scope = SearchScopeKind.currentSource;
-                        }),
-                      ),
-                      ChoiceChip(
-                        key: const ValueKey('search_scope_selected'),
-                        label: const Text('多选源'),
-                        selected: _scope == SearchScopeKind.selectedSources,
-                        onSelected: (_) => setState(() {
-                          _invalidateSearch();
-                          _scope = SearchScopeKind.selectedSources;
-                          if (_manualSourceIds.isEmpty) {
-                            _manualSourceIds.addAll(sources.map((s) => s.id));
-                          }
-                        }),
-                      ),
-                    ],
-                  ),
-                  if (tags.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        FilterChip(
-                          label: const Text('全部标签'),
-                          selected: _tagFilter == null,
-                          onSelected: (_) => setState(() {
-                            _invalidateSearch();
-                            _tagFilter = null;
-                          }),
-                        ),
-                        for (final tag in tags)
-                          FilterChip(
-                            label: Text(tag),
-                            selected: _tagFilter == tag,
-                            onSelected: (_) => setState(() {
-                              _invalidateSearch();
-                              _tagFilter = tag;
-                            }),
-                          ),
-                      ],
-                    ),
-                  ],
-                  if (_scope == SearchScopeKind.selectedSources) ...[
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        for (final source in sources)
-                          FilterChip(
-                            label: Text(source.name),
-                            selected: _manualSourceIds.contains(source.id),
-                            onSelected: (v) => setState(() {
-                              _invalidateSearch();
-                              if (v) {
-                                _manualSourceIds.add(source.id);
-                              } else {
-                                _manualSourceIds.remove(source.id);
-                              }
-                            }),
-                          ),
-                      ],
-                    ),
-                  ],
                   const SizedBox(height: 12),
                   Row(
                     children: [
@@ -427,12 +494,14 @@ class _SearchPageState extends State<SearchPage> {
                                     tooltip: '清空',
                                     onPressed: () {
                                       _queryController.clear();
-                                      _invalidateSearch();
                                       setState(() {
+                                        _invalidateSearch();
+                                        _rawHits = const [];
                                         _hits = const [];
+                                        _submittedKeyword = '';
+                                        _submittedTargets = const [];
+                                        _sourcePageCounts.clear();
                                         _searched = false;
-                                        _loading = false;
-                                        _loadingMore = false;
                                         _errorMessage = null;
                                         _failures = const [];
                                       });
@@ -453,208 +522,354 @@ class _SearchPageState extends State<SearchPage> {
                       ),
                     ],
                   ),
-                  if (!_searched && history.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Text(
-                          '搜索历史',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const Spacer(),
-                        TextButton(
-                          onPressed: () =>
-                              widget.searchHistoryRepository?.clear(),
-                          child: const Text('清空'),
-                        ),
-                      ],
-                    ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        for (final item in history)
-                          InputChip(
-                            label: Text(item),
-                            onPressed: () {
-                              _queryController.text = item;
-                              unawaited(_runSearch(page: 1, append: false));
-                            },
-                            onDeleted: () =>
-                                widget.searchHistoryRepository?.remove(item),
-                          ),
-                      ],
-                    ),
-                  ],
-                  if (_searched) ...[
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        const Text('排序'),
-                        ChoiceChip(
-                          label: const Text('匹配度'),
-                          selected: _sort == SearchSortKind.relevance,
-                          onSelected: (_) {
-                            setState(() => _sort = SearchSortKind.relevance);
-                            unawaited(_runSearch(page: 1, append: false));
-                          },
-                        ),
-                        ChoiceChip(
-                          label: const Text('来源数'),
-                          selected: _sort == SearchSortKind.sourceCount,
-                          onSelected: (_) {
-                            setState(() => _sort = SearchSortKind.sourceCount);
-                            unawaited(_runSearch(page: 1, append: false));
-                          },
-                        ),
-                        ChoiceChip(
-                          label: const Text('标题'),
-                          selected: _sort == SearchSortKind.title,
-                          onSelected: (_) {
-                            setState(() => _sort = SearchSortKind.title);
-                            unawaited(_runSearch(page: 1, append: false));
-                          },
-                        ),
-                        if (sources.length > 1)
-                          DropdownButton<String?>(
-                            value: _resultSourceFilter,
-                            hint: const Text('筛选来源'),
-                            items: [
-                              const DropdownMenuItem<String?>(
-                                value: null,
-                                child: Text('全部来源'),
-                              ),
-                              for (final source in sources)
-                                DropdownMenuItem<String?>(
-                                  value: source.id,
-                                  child: Text(source.name),
-                                ),
-                            ],
-                            onChanged: (v) {
-                              setState(() => _resultSourceFilter = v);
-                              unawaited(_runSearch(page: 1, append: false));
-                            },
-                          ),
-                      ],
-                    ),
-                  ],
-                  if (_failures.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    Card(
-                      color: colorScheme.errorContainer.withValues(alpha: 0.45),
-                      child: Padding(
-                        padding: const EdgeInsets.all(10),
-                        child: Text(
-                          '部分源搜索失败：${_failures.map((f) => '${f.sourceName}（${f.message}）').join('；')}',
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   Expanded(
-                    child: sources.isEmpty
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  '请先添加视频源后再搜索',
-                                  style: theme.textTheme.bodyMedium?.copyWith(
-                                    color: colorScheme.onSurfaceVariant,
+                    child: CustomScrollView(
+                      primary: false,
+                      slivers: [
+                        SliverToBoxAdapter(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  ChoiceChip(
+                                    key: const ValueKey('search_scope_all'),
+                                    label: const Text('全部源'),
+                                    selected:
+                                        _scope == SearchScopeKind.allSources,
+                                    onSelected: (_) => setState(() {
+                                      _invalidateSearch();
+                                      _scope = SearchScopeKind.allSources;
+                                      _hits = _computeVisibleHits(_rawHits);
+                                    }),
                                   ),
-                                ),
-                                const SizedBox(height: 12),
-                                FilledButton.icon(
-                                  onPressed: widget.onOpenSources,
-                                  icon: const Icon(Icons.add_link_rounded),
-                                  label: const Text('前往视频源'),
+                                  ChoiceChip(
+                                    key: const ValueKey('search_scope_current'),
+                                    label: const Text('当前源'),
+                                    selected: _scope ==
+                                        SearchScopeKind.currentSource,
+                                    onSelected: (_) => setState(() {
+                                      _invalidateSearch();
+                                      _scope = SearchScopeKind.currentSource;
+                                      _resultSourceFilter = null;
+                                      _hits = _computeVisibleHits(_rawHits);
+                                    }),
+                                  ),
+                                  ChoiceChip(
+                                    key:
+                                        const ValueKey('search_scope_selected'),
+                                    label: const Text('多选源'),
+                                    selected: _scope ==
+                                        SearchScopeKind.selectedSources,
+                                    onSelected: (_) => setState(() {
+                                      _invalidateSearch();
+                                      _scope = SearchScopeKind.selectedSources;
+                                      if (_manualSourceIds.isEmpty) {
+                                        _manualSourceIds.addAll(
+                                          sources.map((s) => s.id),
+                                        );
+                                      }
+                                      _hits = _computeVisibleHits(_rawHits);
+                                    }),
+                                  ),
+                                ],
+                              ),
+                              if (_scope != SearchScopeKind.currentSource &&
+                                  tags.isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    FilterChip(
+                                      label: const Text('全部标签'),
+                                      selected: _tagFilter == null,
+                                      onSelected: (_) => setState(() {
+                                        _invalidateSearch();
+                                        _tagFilter = null;
+                                      }),
+                                    ),
+                                    for (final tag in tags)
+                                      FilterChip(
+                                        label: Text(tag),
+                                        selected: _tagFilter == tag,
+                                        onSelected: (_) => setState(() {
+                                          _invalidateSearch();
+                                          _tagFilter = tag;
+                                        }),
+                                      ),
+                                  ],
                                 ),
                               ],
-                            ),
-                          )
-                        : _loading
-                            ? const Center(child: CircularProgressIndicator())
-                            : _errorMessage != null && _hits.isEmpty
-                                ? Center(
-                                    child: Text(
-                                      _errorMessage!,
-                                      textAlign: TextAlign.center,
+                              if (_scope ==
+                                  SearchScopeKind.selectedSources) ...[
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final source in sources)
+                                      FilterChip(
+                                        label: Text(source.name),
+                                        selected: _manualSourceIds
+                                            .contains(source.id),
+                                        onSelected: (v) => setState(() {
+                                          _invalidateSearch();
+                                          if (v) {
+                                            _manualSourceIds.add(source.id);
+                                          } else {
+                                            _manualSourceIds.remove(source.id);
+                                          }
+                                        }),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                              if (!_searched && history.isNotEmpty) ...[
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    Text(
+                                      '搜索历史',
                                       style:
-                                          TextStyle(color: colorScheme.error),
+                                          theme.textTheme.titleSmall?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                      ),
                                     ),
-                                  )
-                                : !_searched
-                                    ? Center(
-                                        child: Text(
-                                          '输入关键词开始搜索，可切换全部源 / 当前源 / 多选源',
-                                          style: theme.textTheme.bodyMedium
-                                              ?.copyWith(
-                                            color: colorScheme.onSurfaceVariant,
+                                    const Spacer(),
+                                    TextButton(
+                                      onPressed: () => widget
+                                          .searchHistoryRepository
+                                          ?.clear(),
+                                      child: const Text('清空'),
+                                    ),
+                                  ],
+                                ),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final item in history)
+                                      InputChip(
+                                        label: Text(item),
+                                        onPressed: () {
+                                          _queryController.text = item;
+                                          unawaited(
+                                            _runSearch(page: 1, append: false),
+                                          );
+                                        },
+                                        onDeleted: () => widget
+                                            .searchHistoryRepository
+                                            ?.remove(item),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                              if (_searched) ...[
+                                const SizedBox(height: 10),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    const Text('排序'),
+                                    ChoiceChip(
+                                      label: const Text('匹配度'),
+                                      selected:
+                                          _sort == SearchSortKind.relevance,
+                                      onSelected: (_) {
+                                        setState(() {
+                                          _sort = SearchSortKind.relevance;
+                                          _hits = _computeVisibleHits(_rawHits);
+                                        });
+                                      },
+                                    ),
+                                    ChoiceChip(
+                                      label: const Text('来源数'),
+                                      selected:
+                                          _sort == SearchSortKind.sourceCount,
+                                      onSelected: (_) {
+                                        setState(() {
+                                          _sort = SearchSortKind.sourceCount;
+                                          _hits = _computeVisibleHits(_rawHits);
+                                        });
+                                      },
+                                    ),
+                                    ChoiceChip(
+                                      label: const Text('标题'),
+                                      selected: _sort == SearchSortKind.title,
+                                      onSelected: (_) {
+                                        setState(() {
+                                          _sort = SearchSortKind.title;
+                                          _hits = _computeVisibleHits(_rawHits);
+                                        });
+                                      },
+                                    ),
+                                    if (_scope !=
+                                            SearchScopeKind.currentSource &&
+                                        sources.length > 1)
+                                      DropdownButton<String?>(
+                                        value: safeResultSourceFilter,
+                                        hint: const Text('筛选来源'),
+                                        items: [
+                                          const DropdownMenuItem<String?>(
+                                            value: null,
+                                            child: Text('全部来源'),
+                                          ),
+                                          for (final source in sources)
+                                            DropdownMenuItem<String?>(
+                                              value: source.id,
+                                              child: Text(source.name),
+                                            ),
+                                        ],
+                                        onChanged: (v) {
+                                          setState(() {
+                                            _resultSourceFilter = v;
+                                            _hits =
+                                                _computeVisibleHits(_rawHits);
+                                          });
+                                        },
+                                      ),
+                                  ],
+                                ),
+                              ],
+                              if (_failures.isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Card(
+                                  color: colorScheme.errorContainer
+                                      .withValues(alpha: 0.45),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(10),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            '部分源搜索失败：${_failures.map((f) => '${f.sourceName}（${f.message}）').join('；')}',
+                                            style: theme.textTheme.bodySmall,
                                           ),
                                         ),
-                                      )
-                                    : _hits.isEmpty
-                                        ? const Center(child: Text('未找到匹配结果'))
-                                        : CustomScrollView(
-                                            primary: false,
-                                            slivers: [
-                                              SliverGrid(
-                                                gridDelegate:
-                                                    const SliverGridDelegateWithMaxCrossAxisExtent(
-                                                  maxCrossAxisExtent: 190,
-                                                  childAspectRatio: 0.62,
-                                                  crossAxisSpacing: 14,
-                                                  mainAxisSpacing: 14,
-                                                ),
-                                                delegate:
-                                                    SliverChildBuilderDelegate(
-                                                  (context, index) {
-                                                    final hit = _hits[index];
-                                                    return _AggregatedPoster(
-                                                      hit: hit,
-                                                      allowLan: widget
-                                                          .settingsController
-                                                          .allowLanSources,
-                                                      onTap: () =>
-                                                          unawaited(_openHit(hit)),
-                                                    );
-                                                  },
-                                                  childCount: _hits.length,
-                                                ),
-                                              ),
-                                              if (_page < _pageCount)
-                                                SliverToBoxAdapter(
-                                                  child: Padding(
-                                                    padding: const EdgeInsets
-                                                        .symmetric(
-                                                      vertical: 18,
-                                                    ),
-                                                    child: Center(
-                                                      child: OutlinedButton(
-                                                        onPressed: _loadingMore
-                                                            ? null
-                                                            : () => _runSearch(
-                                                                  page:
-                                                                      _page + 1,
-                                                                  append: true,
-                                                                ),
-                                                        child: Text(
-                                                          _loadingMore
-                                                              ? '加载中…'
-                                                              : '加载更多（$_page/$_pageCount）',
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                            ],
-                                          ),
+                                        const SizedBox(width: 8),
+                                        TextButton(
+                                          onPressed: (_loading || _loadingMore)
+                                              ? null
+                                              : _retryFailedSources,
+                                          child: const Text('重试失败源'),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 12),
+                            ],
+                          ),
+                        ),
+                        if (sources.isEmpty)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '请先添加视频源后再搜索',
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  FilledButton.icon(
+                                    onPressed: widget.onOpenSources,
+                                    icon: const Icon(Icons.add_link_rounded),
+                                    label: const Text('前往视频源'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        else if (_loading)
+                          const SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Center(child: CircularProgressIndicator()),
+                          )
+                        else if (_errorMessage != null && _hits.isEmpty)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Center(
+                              child: Text(
+                                _errorMessage!,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: colorScheme.error),
+                              ),
+                            ),
+                          )
+                        else if (!_searched)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Center(
+                              child: Text(
+                                '输入关键词开始搜索，可切换全部源 / 当前源 / 多选源',
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (_hits.isEmpty)
+                          const SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Center(child: Text('未找到匹配结果')),
+                          )
+                        else ...[
+                          SliverGrid(
+                            gridDelegate:
+                                const SliverGridDelegateWithMaxCrossAxisExtent(
+                              maxCrossAxisExtent: 190,
+                              childAspectRatio: 0.62,
+                              crossAxisSpacing: 14,
+                              mainAxisSpacing: 14,
+                            ),
+                            delegate: SliverChildBuilderDelegate(
+                              (context, index) {
+                                final hit = _hits[index];
+                                return _AggregatedPoster(
+                                  hit: hit,
+                                  allowLan:
+                                      widget.settingsController.allowLanSources,
+                                  onTap: () => unawaited(_openHit(hit)),
+                                );
+                              },
+                              childCount: _hits.length,
+                            ),
+                          ),
+                          if (_page < _pageCount)
+                            SliverToBoxAdapter(
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 18),
+                                child: Center(
+                                  child: OutlinedButton(
+                                    onPressed: _loadingMore
+                                        ? null
+                                        : () => _runSearch(
+                                              page: _page + 1,
+                                              append: true,
+                                            ),
+                                    child: Text(
+                                      _loadingMore
+                                          ? '加载中…'
+                                          : '加载更多（$_page / $_pageCount）',
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ],
+                    ),
                   ),
                 ],
               ),

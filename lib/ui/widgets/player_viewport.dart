@@ -74,6 +74,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
 
   String? _osdMessage;
   Timer? _osdTimer;
+  int _subtitleLoadSeq = 0;
 
   @override
   void dispose() {
@@ -119,36 +120,52 @@ class _PlayerViewportState extends State<PlayerViewport> {
     _showOsd('音量 ${next.round()}%');
   }
 
-  Future<void> _openSubtitleSheet() async {
+  Future<void> _openSubtitleSheet([BuildContext? anchorContext]) async {
     final player = widget.playerController;
     await showModalBottomSheet<void>(
-      context: context,
+      context: anchorContext ?? context,
+      useRootNavigator: true,
+      isScrollControlled: true,
       showDragHandle: true,
       builder: (sheetContext) {
+        final maxHeight = MediaQuery.of(sheetContext).size.height * 0.78;
         return SafeArea(
-          child: ListenableBuilder(
-            listenable: player,
-            builder: (context, _) {
-              final tracks = player.subtitleTracks;
-              return ListView(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: ListenableBuilder(
+              listenable: Listenable.merge([player, widget.settingsController]),
+              builder: (context, _) {
+                final tracks = player.subtitleTracks;
+                final hasMedia = player.hasActiveMedia;
+                return ListView(
                 shrinkWrap: true,
                 children: [
                   SwitchListTile(
                     title: const Text('显示字幕'),
                     value: player.subtitlesEnabled,
-                    onChanged: (v) => player.setSubtitlesEnabled(v),
+                    onChanged: (v) {
+                      if (!v) _subtitleLoadSeq += 1;
+                      unawaited(player.setSubtitlesEnabled(v));
+                    },
                   ),
                   ListTile(
                     title: const Text('关闭字幕'),
                     trailing: player.selectedSubtitle.id == 'no'
                         ? const Icon(Icons.check_rounded)
                         : null,
-                    onTap: () => player.selectSubtitleTrack(SubtitleTrack.no()),
+                    onTap: () {
+                      _subtitleLoadSeq += 1;
+                      unawaited(player.selectSubtitleTrack(SubtitleTrack.no()));
+                    },
                   ),
                   ListTile(
                     title: const Text('自动选择内置字幕'),
-                    onTap: () =>
+                    onTap: () {
+                      _subtitleLoadSeq += 1;
+                      unawaited(
                         player.selectSubtitleTrack(SubtitleTrack.auto()),
+                      );
+                    },
                   ),
                   for (final track in tracks)
                     ListTile(
@@ -163,24 +180,39 @@ class _PlayerViewportState extends State<PlayerViewport> {
                       trailing: player.selectedSubtitle.id == track.id
                           ? const Icon(Icons.check_rounded)
                           : null,
-                      onTap: () => player.selectSubtitleTrack(track),
+                      onTap: () {
+                        _subtitleLoadSeq += 1;
+                        unawaited(player.selectSubtitleTrack(track));
+                      },
                     ),
                   const Divider(),
                   ListTile(
                     leading: const Icon(Icons.link_rounded),
+                    enabled: hasMedia,
                     title: const Text('加载远程字幕（WebVTT / SRT）'),
-                    onTap: () {
-                      Navigator.of(sheetContext).pop();
-                      unawaited(_loadRemoteSubtitle());
-                    },
+                    subtitle: hasMedia
+                        ? null
+                        : const Text('请先开始播放剧集后再加载外挂字幕'),
+                    onTap: hasMedia
+                        ? () {
+                            Navigator.of(sheetContext).pop();
+                            unawaited(_loadRemoteSubtitle());
+                          }
+                        : null,
                   ),
                   ListTile(
                     leading: const Icon(Icons.file_open_outlined),
+                    enabled: hasMedia,
                     title: const Text('导入本地字幕文件'),
-                    onTap: () {
-                      Navigator.of(sheetContext).pop();
-                      unawaited(_loadLocalSubtitle());
-                    },
+                    subtitle: hasMedia
+                        ? null
+                        : const Text('请先开始播放剧集后再加载外挂字幕'),
+                    onTap: hasMedia
+                        ? () {
+                            Navigator.of(sheetContext).pop();
+                            unawaited(_loadLocalSubtitle());
+                          }
+                        : null,
                   ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
@@ -212,12 +244,36 @@ class _PlayerViewportState extends State<PlayerViewport> {
               );
             },
           ),
+          ),
         );
       },
     );
   }
 
+  bool _isSubtitleRequestStale(
+    int reqSeq,
+    int generation,
+    String playingUrl,
+  ) {
+    final player = widget.playerController;
+    return !mounted ||
+        reqSeq != _subtitleLoadSeq ||
+        player.playbackGeneration != generation ||
+        player.currentUrlSanitized != playingUrl;
+  }
+
   Future<void> _loadRemoteSubtitle() async {
+    final player = widget.playerController;
+    if (!player.hasActiveMedia) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先开始播放剧集后再加载外挂字幕。')),
+      );
+      return;
+    }
+    final reqSeq = ++_subtitleLoadSeq;
+    final generation = player.playbackGeneration;
+    final playingUrl = player.currentUrlSanitized;
+
     final controller = TextEditingController();
     final url = await showDialog<String>(
       context: context,
@@ -243,27 +299,32 @@ class _PlayerViewportState extends State<PlayerViewport> {
     );
     controller.dispose();
     if (url == null || url.isEmpty) return;
-    final generation = widget.playerController.playbackGeneration;
-    final playingUrl = widget.playerController.currentUrlSanitized;
+    if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
     try {
       final service = widget.subtitleService ?? SubtitleService();
       final vtt = await service.loadRemote(
         url,
         allowLan: widget.settingsController.allowLanSources,
       );
-      if (!mounted) return;
-      if (widget.playerController.playbackGeneration != generation ||
-          widget.playerController.currentUrlSanitized != playingUrl) {
-        return;
-      }
-      await widget.playerController.loadExternalSubtitleData(
+      if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
+      final loaded = await player.loadExternalSubtitleData(
         vtt,
         title: '远程字幕',
       );
-      if (!mounted) return;
+      if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+        return;
+      }
+      if (!loaded) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('播放器未就绪，无法加载字幕。')),
+        );
+        return;
+      }
       _showOsd('已加载远程字幕');
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('字幕加载失败：$e')),
       );
@@ -271,6 +332,17 @@ class _PlayerViewportState extends State<PlayerViewport> {
   }
 
   Future<void> _loadLocalSubtitle() async {
+    final player = widget.playerController;
+    if (!player.hasActiveMedia) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先开始播放剧集后再加载外挂字幕。')),
+      );
+      return;
+    }
+    final reqSeq = ++_subtitleLoadSeq;
+    final generation = player.playbackGeneration;
+    final playingUrl = player.currentUrlSanitized;
+
     try {
       const group = XTypeGroup(
         label: '字幕文件',
@@ -278,6 +350,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
       );
       final file = await openFile(acceptedTypeGroups: const [group]);
       if (file == null) return;
+      if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
       final localPath = file.path.trim();
       if (localPath.isNotEmpty && SecurityGuard.isUncOrDevicePath(localPath)) {
         if (!mounted) return;
@@ -289,17 +362,29 @@ class _PlayerViewportState extends State<PlayerViewport> {
       if (localPath.isNotEmpty) {
         final service = widget.subtitleService ?? SubtitleService();
         final vtt = await service.loadLocalFile(localPath);
-        if (!mounted) return;
-        await widget.playerController.loadExternalSubtitleData(
+        if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
+        final loaded = await player.loadExternalSubtitleData(
           vtt,
           title: file.name,
         );
+        if (!mounted ||
+            _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+          return;
+        }
+        if (!loaded) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('播放器未就绪，无法加载字幕。')),
+          );
+          return;
+        }
         _showOsd('已加载本地字幕');
         return;
       }
       final bytes = await readPickedFile(file, maxBytes: 2 * 1024 * 1024);
+      if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+        return;
+      }
       if (bytes == null) {
-        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('字幕文件超过 2 MB 安全上限。')),
         );
@@ -307,13 +392,24 @@ class _PlayerViewportState extends State<PlayerViewport> {
       }
       final service = widget.subtitleService ?? SubtitleService();
       final vtt = service.loadFromBytes(bytes);
-      await widget.playerController.loadExternalSubtitleData(
+      final loaded = await player.loadExternalSubtitleData(
         vtt,
         title: file.name,
       );
+      if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+        return;
+      }
+      if (!loaded) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('播放器未就绪，无法加载字幕。')),
+        );
+        return;
+      }
       _showOsd('已加载本地字幕');
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('字幕导入失败：$e')),
       );
@@ -440,6 +536,18 @@ class _PlayerViewportState extends State<PlayerViewport> {
             const MaterialPositionIndicator(),
             const Spacer(),
             _buildSpeedControlButton(overlayStyle: true),
+            Builder(
+              builder: (btnCtx) => IconButton(
+                tooltip: '字幕',
+                color: Colors.white,
+                onPressed: () => unawaited(_openSubtitleSheet(btnCtx)),
+                icon: Icon(
+                  player.subtitlesEnabled
+                      ? Icons.closed_caption_rounded
+                      : Icons.closed_caption_disabled_rounded,
+                ),
+              ),
+            ),
             const MaterialFullscreenButton(),
           ],
         );
@@ -470,6 +578,18 @@ class _PlayerViewportState extends State<PlayerViewport> {
             const MaterialDesktopPositionIndicator(),
             const Spacer(),
             _buildSpeedControlButton(overlayStyle: true),
+            Builder(
+              builder: (btnCtx) => IconButton(
+                tooltip: '字幕',
+                color: Colors.white,
+                onPressed: () => unawaited(_openSubtitleSheet(btnCtx)),
+                icon: Icon(
+                  player.subtitlesEnabled
+                      ? Icons.closed_caption_rounded
+                      : Icons.closed_caption_disabled_rounded,
+                ),
+              ),
+            ),
             const MaterialDesktopFullscreenButton(),
           ],
         );
@@ -631,74 +751,106 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   color: _theaterBarBg,
                   border: Border(top: BorderSide(color: _theaterBorder)),
                 ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        player.hasPlaybackError
-                            ? player.statusText
-                            : (widget.statusOverride ?? player.statusText),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.76),
-                          fontSize: 12,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final compact = constraints.maxWidth < 520;
+                    final density = compact
+                        ? VisualDensity.compact
+                        : VisualDensity.standard;
+                    final statusWidget = Text(
+                      player.hasPlaybackError
+                          ? player.statusText
+                          : (widget.statusOverride ?? player.statusText),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.76),
+                        fontSize: 12,
+                      ),
+                    );
+                    final actions = <Widget>[
+                      _buildSpeedControlButton(overlayStyle: false),
+                      IconButton(
+                        tooltip: '字幕',
+                        visualDensity: density,
+                        color: Colors.white,
+                        onPressed: () => unawaited(_openSubtitleSheet()),
+                        icon: Icon(
+                          player.subtitlesEnabled
+                              ? Icons.closed_caption_rounded
+                              : Icons.closed_caption_disabled_rounded,
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    _buildSpeedControlButton(overlayStyle: false),
-                    IconButton(
-                      tooltip: '字幕',
-                      color: Colors.white,
-                      onPressed: _openSubtitleSheet,
-                      icon: Icon(
-                        player.subtitlesEnabled
-                            ? Icons.closed_caption_rounded
-                            : Icons.closed_caption_disabled_rounded,
-                      ),
-                    ),
-                    if (widget.onPreviousEpisode != null)
+                      if (widget.onPreviousEpisode != null)
+                        IconButton(
+                          tooltip: '上一集（P）',
+                          visualDensity: density,
+                          color: Colors.white,
+                          onPressed: widget.onPreviousEpisode,
+                          icon: const Icon(Icons.skip_previous_rounded),
+                        ),
                       IconButton(
-                        tooltip: '上一集（P）',
+                        tooltip: '暂停/继续（Space）',
+                        visualDensity: density,
                         color: Colors.white,
-                        onPressed: widget.onPreviousEpisode,
-                        icon: const Icon(Icons.skip_previous_rounded),
+                        onPressed: player.isOpening ? null : player.playOrPause,
+                        icon: Icon(
+                          player.isPlaying
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                        ),
                       ),
-                    IconButton(
-                      tooltip: '暂停/继续（Space）',
-                      color: Colors.white,
-                      onPressed: player.isOpening ? null : player.playOrPause,
-                      icon: Icon(
-                        player.isPlaying
-                            ? Icons.pause_rounded
-                            : Icons.play_arrow_rounded,
-                      ),
-                    ),
-                    if (widget.onNextEpisode != null)
+                      if (widget.onNextEpisode != null)
+                        IconButton(
+                          tooltip: '下一集（N）',
+                          visualDensity: density,
+                          color: Colors.white,
+                          onPressed: widget.onNextEpisode,
+                          icon: const Icon(Icons.skip_next_rounded),
+                        ),
                       IconButton(
-                        tooltip: '下一集（N）',
+                        tooltip: player.volume <= 0 ? '取消静音（M）' : '静音（M）',
+                        visualDensity: density,
                         color: Colors.white,
-                        onPressed: widget.onNextEpisode,
-                        icon: const Icon(Icons.skip_next_rounded),
+                        onPressed: _toggleMute,
+                        icon: Icon(
+                          player.volume <= 0
+                              ? Icons.volume_off_rounded
+                              : Icons.volume_up_rounded,
+                        ),
                       ),
-                    IconButton(
-                      tooltip: player.volume <= 0 ? '取消静音（M）' : '静音（M）',
-                      color: Colors.white,
-                      onPressed: _toggleMute,
-                      icon: Icon(
-                        player.volume <= 0
-                            ? Icons.volume_off_rounded
-                            : Icons.volume_up_rounded,
+                      IconButton(
+                        tooltip: '停止',
+                        visualDensity: density,
+                        color: Colors.white70,
+                        onPressed: player.stop,
+                        icon: const Icon(Icons.stop_rounded),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: '停止',
-                      color: Colors.white70,
-                      onPressed: player.stop,
-                      icon: const Icon(Icons.stop_rounded),
-                    ),
-                  ],
+                    ];
+                    if (compact) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          statusWidget,
+                          const SizedBox(height: 4),
+                          Wrap(
+                            spacing: 2,
+                            runSpacing: 2,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: actions,
+                          ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(child: statusWidget),
+                        const SizedBox(width: 8),
+                        ...actions,
+                      ],
+                    );
+                  },
                 ),
               ),
             ],

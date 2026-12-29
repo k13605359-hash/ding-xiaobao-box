@@ -49,10 +49,15 @@ abstract final class SubtitleParser {
     return String.fromCharCodes(units);
   }
 
-  /// 纯 Dart GBK 解码；遇到无法映射的字节时返回 null。
+  /// 纯 Dart GBK 解码：
+  /// - 严格拒绝越界字节（含 trail > 0xFE、trail == 0x7F、截断尾字节等），返回 null；
+  /// - 对合法双字节范围内偶发未映射私用区/生僻码位，在整体为高置信 GBK 文本时以 U+FFFD 兜底替换，
+  ///   避免单个生僻字导致整份中文字幕拒载。
   static String? decodeGbk(Uint8List bytes) {
     final codes = <int>[];
     var i = 0;
+    var validDoubleBytes = 0;
+    var unmappedInRange = 0;
     while (i < bytes.length) {
       final b = bytes[i];
       if (b <= 0x7F) {
@@ -63,16 +68,31 @@ abstract final class SubtitleParser {
       if (i + 1 >= bytes.length) return null;
       final lead = b;
       final trail = bytes[i + 1];
-      if (lead < 0x81 || lead > 0xFE || trail == 0x7F || trail < 0x40) {
+      if (lead < 0x81 ||
+          lead > 0xFE ||
+          trail < 0x40 ||
+          trail == 0x7F ||
+          trail > 0xFE) {
         return null;
       }
       final trailIndex = trail < 0x7F ? trail - 0x40 : trail - 0x41;
       final index = (lead - 0x81) * 190 + trailIndex;
       if (index < 0 || index >= kGbkToUnicode.length) return null;
       final mapped = kGbkToUnicode[index];
-      if (mapped == 0) return null;
-      codes.add(mapped);
+      if (mapped == 0) {
+        unmappedInRange += 1;
+        codes.add(0xFFFD);
+      } else {
+        validDoubleBytes += 1;
+        codes.add(mapped);
+      }
       i += 2;
+    }
+    if (unmappedInRange > 0) {
+      final totalDouble = validDoubleBytes + unmappedInRange;
+      if (validDoubleBytes == 0 || unmappedInRange * 10 > totalDouble) {
+        return null;
+      }
     }
     return String.fromCharCodes(codes);
   }
@@ -101,13 +121,13 @@ abstract final class SubtitleParser {
       throw const FormatException('字幕内容为空。');
     }
     if (looksLikeWebVtt(text)) {
-      return text.endsWith('\n') ? text : '$text\n';
+      return _normalizeWebVtt(text);
     }
     if (!looksLikeSrt(text)) {
       throw const FormatException('仅支持 WebVTT 或 SRT 字幕。');
     }
 
-    final blocks = text.split(RegExp(r'\n{2,}'));
+    final blocks = text.split(RegExp(r'\n[ \t]*\n+'));
     final cues = StringBuffer('WEBVTT\n\n');
     var index = 0;
     for (final block in blocks) {
@@ -140,6 +160,43 @@ abstract final class SubtitleParser {
     return cues.toString();
   }
 
+  /// 规范化 WebVTT：
+  /// - 按空行分块，剥离不含 `-->` 的 STYLE / REGION / NOTE 元数据块（防 media-kit#1082 / mpv#13120 静默不显示）；
+  /// - 含 `-->` 的 cue 块一律完整保留（不误删多行 cue 或 cue ID 为 NOTE 的字幕）；
+  /// - 校验至少存在一条有效时间轴 `-->`，拒绝纯 WEBVTT 空头。
+  static String _normalizeWebVtt(String text) {
+    final blocks = text.split(RegExp(r'\n[ \t]*\n+'));
+    final kept = <String>[];
+    var hasValidCue = false;
+    for (var i = 0; i < blocks.length; i++) {
+      final block = blocks[i].trim();
+      if (block.isEmpty) continue;
+      if (i == 0 && block.startsWith('WEBVTT')) {
+        kept.add(block);
+        continue;
+      }
+      if (block.contains('-->')) {
+        hasValidCue = true;
+        kept.add(block);
+        continue;
+      }
+      final firstLine = block.split('\n').first.trim();
+      final isMetadataBlock = firstLine == 'STYLE' ||
+          firstLine == 'REGION' ||
+          firstLine == 'NOTE' ||
+          firstLine.startsWith('NOTE ') ||
+          firstLine.startsWith('NOTE\t');
+      if (isMetadataBlock) {
+        continue;
+      }
+      kept.add(block);
+    }
+    if (!hasValidCue) {
+      throw const FormatException('字幕中未找到有效时间轴。');
+    }
+    return '${kept.join('\n\n')}\n';
+  }
+
   static String? _normalizeSrtTiming(String line) {
     final parts = line.split('-->');
     if (parts.length != 2) return null;
@@ -155,9 +212,21 @@ abstract final class SubtitleParser {
       r'^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$',
     ).firstMatch(cleaned);
     if (match == null) return null;
-    final hours = (match.group(1) ?? '0').padLeft(2, '0');
-    final minutes = match.group(2)!.padLeft(2, '0');
-    final seconds = match.group(3)!;
+    final hoursInt = int.tryParse(match.group(1) ?? '0');
+    final minutesInt = int.tryParse(match.group(2)!);
+    final secondsInt = int.tryParse(match.group(3)!);
+    if (hoursInt == null ||
+        minutesInt == null ||
+        secondsInt == null ||
+        minutesInt < 0 ||
+        minutesInt >= 60 ||
+        secondsInt < 0 ||
+        secondsInt >= 60) {
+      return null;
+    }
+    final hours = hoursInt.toString().padLeft(2, '0');
+    final minutes = minutesInt.toString().padLeft(2, '0');
+    final seconds = secondsInt.toString().padLeft(2, '0');
     final millis = (match.group(4) ?? '0').padRight(3, '0').substring(0, 3);
     return '$hours:$minutes:$seconds.$millis';
   }

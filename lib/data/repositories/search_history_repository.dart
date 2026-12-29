@@ -55,20 +55,18 @@ class SearchHistoryRepository extends ChangeNotifier {
   }
 
   Future<int> mergeImported(List<String> incoming) async {
+    if (_items.length >= maxEntries || incoming.isEmpty) return 0;
+    final seen = _items.map((e) => e.toLowerCase()).toSet();
     var changed = 0;
-    for (final item in incoming.reversed) {
+    for (final item in incoming) {
+      if (_items.length >= maxEntries) break;
       final keyword = _sanitize(item);
       if (keyword.isEmpty) continue;
-      if (_items.any((e) => e.toLowerCase() == keyword.toLowerCase())) {
-        continue;
-      }
+      if (!seen.add(keyword.toLowerCase())) continue;
       _items.add(keyword);
       changed += 1;
     }
     if (changed == 0) return 0;
-    if (_items.length > maxEntries) {
-      _items.removeRange(maxEntries, _items.length);
-    }
     notifyListeners();
     await _persist();
     return changed;

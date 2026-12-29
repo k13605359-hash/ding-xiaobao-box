@@ -780,6 +780,8 @@ class _ProxySettingsCard extends StatefulWidget {
 }
 
 class _ProxySettingsCardState extends State<_ProxySettingsCard> {
+  late NetworkProxySettings _lastObservedProxy = widget.settings.proxy;
+  late NetworkProxyMode _draftMode = widget.settings.proxy.mode;
   late final TextEditingController _hostController =
       TextEditingController(text: widget.settings.proxy.host);
   late final TextEditingController _portController = TextEditingController(
@@ -787,6 +789,24 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
         ? widget.settings.proxy.port.toString()
         : '',
   );
+
+  @override
+  void didUpdateWidget(covariant _ProxySettingsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_lastObservedProxy != widget.settings.proxy) {
+      _lastObservedProxy = widget.settings.proxy;
+      _draftMode = widget.settings.proxy.mode;
+      if (widget.settings.proxy.host != _hostController.text) {
+        _hostController.text = widget.settings.proxy.host;
+      }
+      final nextPortText = widget.settings.proxy.port > 0
+          ? widget.settings.proxy.port.toString()
+          : '';
+      if (nextPortText != _portController.text) {
+        _portController.text = nextPortText;
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -809,18 +829,19 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
       );
       return;
     }
+    setState(() {
+      _draftMode = mode;
+    });
     await widget.settings.setProxy(next);
-    await widget.playerController.applyNetworkProxy();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('代理设置已保存并立即生效。')),
+      const SnackBar(content: Text('代理设置已保存，将在新请求与下次起播时生效。')),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final proxy = widget.settings.proxy;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -832,9 +853,10 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
         ),
         const SizedBox(height: 4),
         Text(
-          '接口、封面与播放拉流共用此配置。安全校验（协议白名单、DNS 内网拦截、重定向复检）始终生效。'
-          '「跟随系统」读取 HTTP_PROXY / HTTPS_PROXY 等环境变量；开启代理后，目标域名由代理端解析。'
-          '「关闭代理」会强制直连，并通过播放内核 stream-lavf-o 覆盖环境变量中的代理。',
+          '接口、封面与播放拉流共用此配置。URL 与 IP 安全校验（协议白名单、回环/内网地址拦截、重定向逐跳复检）始终生效。'
+          '「跟随系统」读取 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 环境变量（不读取 Windows 系统注册表或 Android 系统代理，暂不支持 SOCKS5）。'
+          '直连时会在本机做 DNS 安全预检；实际走代理时目标域名由代理端解析。'
+          '「关闭代理」会强制直连，并通过播放内核写入 http_proxy=none 覆盖环境变量中的代理。',
           style: theme.textTheme.bodySmall?.copyWith(
             color: theme.colorScheme.onSurfaceVariant,
           ),
@@ -846,22 +868,26 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
           children: [
             ChoiceChip(
               label: const Text('跟随系统'),
-              selected: proxy.mode == NetworkProxyMode.system,
+              selected: _draftMode == NetworkProxyMode.system,
               onSelected: (_) => _apply(NetworkProxyMode.system),
             ),
             ChoiceChip(
               label: const Text('自定义 HTTP(S)'),
-              selected: proxy.mode == NetworkProxyMode.custom,
-              onSelected: (_) => _apply(NetworkProxyMode.custom),
+              selected: _draftMode == NetworkProxyMode.custom,
+              onSelected: (_) {
+                setState(() {
+                  _draftMode = NetworkProxyMode.custom;
+                });
+              },
             ),
             ChoiceChip(
               label: const Text('关闭代理'),
-              selected: proxy.mode == NetworkProxyMode.off,
+              selected: _draftMode == NetworkProxyMode.off,
               onSelected: (_) => _apply(NetworkProxyMode.off),
             ),
           ],
         ),
-        if (proxy.mode == NetworkProxyMode.custom) ...[
+        if (_draftMode == NetworkProxyMode.custom) ...[
           const SizedBox(height: 12),
           Row(
             children: [

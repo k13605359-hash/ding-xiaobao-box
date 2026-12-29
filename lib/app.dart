@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/constants/app_meta.dart';
+import 'core/network/proxy_config.dart';
 import 'data/repositories/association_repository.dart';
 import 'data/repositories/library_repository.dart';
 import 'data/repositories/search_history_repository.dart';
@@ -72,6 +73,8 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
   late final AppPlayerController _playerController = AppPlayerController(
     enableNativePlayer: widget.enableNativePlayer,
   );
+  NetworkProxySettings? _lastAppliedProxy;
+
   late final BackupService _backupService = BackupService(
     sourceRepository: _sourceRepository,
     favorites: _favoritesRepository,
@@ -110,11 +113,16 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
     }
     await _playerController.setRate(_settingsController.playbackSpeed);
     await _playerController.applyNetworkProxy();
+    _lastAppliedProxy = _settingsController.proxy;
     _settingsController.addListener(_onSettingsChanged);
   }
 
   void _onSettingsChanged() {
-    unawaited(_playerController.applyNetworkProxy());
+    final nextProxy = _settingsController.proxy;
+    if (nextProxy != _lastAppliedProxy) {
+      _lastAppliedProxy = nextProxy;
+      unawaited(_playerController.applyNetworkProxy());
+    }
   }
 
   @override
