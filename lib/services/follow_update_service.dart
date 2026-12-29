@@ -83,28 +83,20 @@ class FollowUpdateService {
     var playableCount = 0;
     var latestTitle = '';
     var latestId = '';
+    // 严格仅统计真实可播直链剧集（isDirectStream == true），绝不把网页预告误计入可播集数，
+    // 也不再用「全12集」等总集数备注抬高实际可播基线，避免后续 1→2 漏报或旧缓存 2 集+全12集备注误亮红点（P1-I）。
     for (final line in detail.playSources) {
-      if (line.episodes.length > playableCount) {
-        playableCount = line.episodes.length;
-        final last = line.episodes.isEmpty ? null : line.episodes.last;
-        latestTitle = last?.title ?? '';
-        latestId = last?.resumeId ?? '';
-      }
-    }
-    // 只有真正存在可播剧集时才参考备注集数；无任何剧集（0 集预告）时严格保持 0，
-    // 防止备注写「全12集」导致首集上线 0→1 时漏报更新（P1-I）。
-    var count = playableCount;
-    if (playableCount > 0) {
-      final fromRemarks = TitleNormalizer.extractKnownEpisodeCount(
-        detail.remarks,
-        fallback: playableCount,
-      );
-      if (fromRemarks > count) {
-        count = fromRemarks;
+      final playable =
+          line.episodes.where((ep) => ep.isDirectStream).toList(growable: false);
+      if (playable.length > playableCount) {
+        playableCount = playable.length;
+        final last = playable.last;
+        latestTitle = last.title;
+        latestId = last.resumeId;
       }
     }
     return (
-      episodeCount: count,
+      episodeCount: playableCount,
       latestTitle: latestTitle,
       latestId: latestId,
     );

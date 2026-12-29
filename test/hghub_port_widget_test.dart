@@ -833,6 +833,97 @@ void main() {
     await tester.pumpAndSettle();
     expect(spyVod.calls, ['片A:a:2']);
     expect(find.text('重试失败源'), findsNothing);
+
+    // P1-F: 搜索在途期间删除源 b，随后 b 的迟到结果不得写入列表
+    await tester.tap(find.byKey(const ValueKey('search_scope_all')));
+    await tester.pumpAndSettle();
+    spyVod.holdNext = Completer<void>();
+    await tester.enterText(find.byType(TextField), '片C');
+    await tester.tap(find.byKey(const ValueKey('search_submit_button')));
+    await tester.pump();
+    await sources.deleteSource('b');
+    spyVod.holdNext?.complete();
+    spyVod.holdNext = null;
+    await tester.pumpAndSettle();
+    expect(find.textContaining('片C a'), findsOneWidget);
+    expect(find.textContaining('片C b'), findsNothing);
+  });
+
+  testWidgets('P1-E: 首次全部源搜索失败后重试成功，清空旧错误状态并展示结果', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final history = WatchHistoryRepository();
+    final favorites = FavoritesRepository();
+    final searchHistory = SearchHistoryRepository();
+    final player = AppPlayerController(enableNativePlayer: false);
+    final vod = _AllFailThenRecoverVodService();
+    addTearDown(() async {
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      history.dispose();
+      favorites.dispose();
+      searchHistory.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      history.load(),
+      favorites.load(),
+      searchHistory.load(),
+    ]);
+    await sources.addSource(
+      VideoSource(
+        id: 'a',
+        name: '源A',
+        url: 'https://a.example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 29),
+      ),
+    );
+    await sources.addSource(
+      VideoSource(
+        id: 'b',
+        name: '源B',
+        url: 'https://b.example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 29),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SearchPage(
+            sourceRepository: sources,
+            settingsController: settings,
+            vodService: vod,
+            playerController: player,
+            historyRepository: history,
+            favoritesRepository: favorites,
+            searchHistoryRepository: searchHistory,
+            onOpenSources: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('search_scope_all')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '恢复测试');
+    await tester.tap(find.byKey(const ValueKey('search_submit_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('全部目标源搜索失败，请检查网络或更换视频源。'), findsOneWidget);
+    expect(find.text('重试失败源'), findsOneWidget);
+
+    // 重试返回空结果但仍有第 2 页：旧“全部目标源搜索失败”必须清空，加载更多可见
+    vod.shouldFail = false;
+    await tester.tap(find.text('重试失败源'));
+    await tester.pumpAndSettle();
+    expect(find.text('全部目标源搜索失败，请检查网络或更换视频源。'), findsNothing);
+    expect(find.textContaining('加载更多'), findsOneWidget);
   });
 
   testWidgets('P1-F 首页跨源合并海报删首源后自动切至第二源且可点击打开', (tester) async {
@@ -985,7 +1076,88 @@ void main() {
 
     // 顶层“模拟全屏层”必须完好保留，绝不能弹出换源面板覆盖或替换它。
     expect(find.text('模拟全屏层'), findsOneWidget);
-    expect(find.text('选择播放来源'), findsNothing);
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.textContaining('匹配度'), findsNothing);
+    expect(find.text('未在其他源找到匹配作品'), findsNothing);
+  });
+
+  testWidgets('P1-F 并发汇总过滤已删源 + P2-E 跨源模式撤销局域网权限自动重载公网源', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final history = WatchHistoryRepository();
+    final favorites = FavoritesRepository();
+    final player = AppPlayerController(enableNativePlayer: false);
+    addTearDown(() async {
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      history.dispose();
+      favorites.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      history.load(),
+      favorites.load(),
+    ]);
+    await settings.setAllowLanSources(true);
+    await sources.addSource(
+      VideoSource(
+        id: 'a',
+        name: '源A',
+        url: 'https://a.example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 29),
+      ),
+    );
+    await sources.addSource(
+      VideoSource(
+        id: 'b',
+        name: '源B',
+        url: 'https://b.example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 29),
+      ),
+    );
+    await settings.setActiveSourceId('b');
+
+    final holdB = Completer<void>();
+    final vod = _ConcurrentCrossSourceVodService(holdB);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BrowsePage(
+            sourceRepository: sources,
+            settingsController: settings,
+            vodService: vod,
+            playerController: player,
+            historyRepository: history,
+            favoritesRepository: favorites,
+            onOpenSources: () {},
+            onOpenBatchImport: () {},
+            onOpenHistory: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1) 并发跨源加载：源 A 先返回进入 hits，源 B 挂起期间删除 A，B 返回后汇总不得恢复 A（P1-F）
+    await tester.tap(find.text('跨源最新'));
+    await tester.pump();
+    await sources.deleteSource('a');
+    holdB.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('独属于A的影片'), findsNothing);
+    expect(find.text('公网源B影片'), findsOneWidget);
+
+    // 2) 跨源模式下撤销局域网权限：自动重载允许访问的公网源而非停在空屏（P2-E）
+    vod.crossFetchCountForB = 0;
+    await settings.setAllowLanSources(false);
+    await tester.pumpAndSettle();
+    expect(vod.crossFetchCountForB, greaterThan(0));
+    expect(find.text('公网源B影片'), findsOneWidget);
   });
 }
 
@@ -1200,6 +1372,72 @@ class _HoldSwitchVodService extends VodService {
       categories: [],
       items: [
         VodSummary(id: 'vb', name: '全屏测试剧', typeId: '1'),
+      ],
+    );
+  }
+}
+
+class _AllFailThenRecoverVodService extends VodService {
+  bool shouldFail = true;
+
+  @override
+  Future<VodPageResult> search(
+    VideoSource source,
+    String keyword, {
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    Duration? timeout,
+  }) async {
+    if (shouldFail) {
+      throw TimeoutException('mock all failed');
+    }
+    return VodPageResult(
+      page: page,
+      pageCount: 2,
+      limit: 20,
+      total: 20,
+      categories: const [],
+      items: const [],
+    );
+  }
+}
+
+class _ConcurrentCrossSourceVodService extends VodService {
+  _ConcurrentCrossSourceVodService(this.holdB);
+
+  final Completer<void> holdB;
+  int crossFetchCountForB = 0;
+
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) async {
+    if (source.id == 'b' && forceRefresh && !holdB.isCompleted) {
+      await holdB.future;
+    }
+    if (source.id == 'b' && forceRefresh) {
+      crossFetchCountForB += 1;
+    }
+    return VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 1,
+      categories: const [],
+      items: [
+        VodSummary(
+          id: '${source.id}_v1',
+          name: source.id == 'a' ? '独属于A的影片' : '公网源B影片',
+          typeId: '1',
+          playFrom: '主线',
+        ),
       ],
     );
   }

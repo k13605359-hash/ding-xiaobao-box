@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
@@ -1108,6 +1109,124 @@ void main() {
         ),
         isFalse,
       );
+      // P1-A 补强：代理模式下 demuxer-lavf-o 残留 http_proxy=none -> 拒绝
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: proxied,
+          actualHttpProxy: 'http://data.proxy.local:8080',
+          actualStreamLavf:
+              'reconnect=1,http_proxy=http://data.proxy.local:8080',
+          actualDemuxerLavf:
+              'seg_max_retry=5,protocol_whitelist=[tcp,tls,http,https,crypto,httpproxy],http_proxy=none',
+        ),
+        isFalse,
+      );
+      // 直连模式下 demuxer-lavf-o 残留旧代理 -> 拒绝
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: direct,
+          actualHttpProxy: '',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf:
+              'seg_max_retry=5,protocol_whitelist=[tcp,tls,http,https,crypto],http_proxy=http://stale.proxy:7890',
+        ),
+        isFalse,
+      );
+    });
+
+    test('P0-B: 播放器起播 DNS 等待期间与重连期间撤销局域网权限，解析出内网 IP 立即拦截', () async {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.off),
+      );
+      var liveAllowLan = true;
+      final dnsCompleter = Completer<List<InternetAddress>>();
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) => dnsCompleter.future,
+      );
+      addTearDown(player.disposeOnce);
+
+      // 起播前允许局域网，DNS 等待期间用户关闭局域网权限，随后域名解析出内网 IP -> 必须拦截
+      final openFuture = player.openRemoteStream(
+        'https://lan-alias.example.com/live.m3u8',
+        title: '内网别名流',
+        allowLan: true,
+        allowLanProvider: () => liveAllowLan,
+      );
+      liveAllowLan = false;
+      dnsCompleter.complete([InternetAddress('192.168.1.66')]);
+      final opened = await openFuture;
+      expect(opened, isFalse);
+
+      // 允许局域网时先起播成功，随后重连前撤权 -> verifyReconnectSafety 必须拦截
+      var liveAllowLan2 = true;
+      final player2 = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => [InternetAddress('192.168.1.77')],
+      );
+      addTearDown(player2.disposeOnce);
+      final opened2 = await player2.openRemoteStream(
+        'https://lan-alias2.example.com/live.m3u8',
+        title: '内网别名流2',
+        allowLan: true,
+        allowLanProvider: () => liveAllowLan2,
+      );
+      expect(opened2, isTrue);
+      liveAllowLan2 = false;
+      expect(await player2.debugVerifyActiveReconnectSafety(), isFalse);
+    });
+
+    test('P1-B/P1-C/P2-A: 严格标题匹配拒绝无关新增轨、超时回滚，且等待期间手动切内置轨不被超时回滚覆盖', () async {
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 80),
+      );
+      addTearDown(player.disposeOnce);
+      await player.openRemoteStream(
+        'https://example.com/ep1.m3u8',
+        title: '第1集',
+        allowLan: false,
+      );
+      final builtin1 = SubtitleTrack('1', '中文字幕', 'zh');
+      final builtin2 = SubtitleTrack('2', '英文字幕', 'en');
+      player.debugSetSubtitleTracks([builtin1, builtin2]);
+      await player.selectSubtitleTrack(builtin1);
+
+      // 1) 加载外挂A期间，内核只新增了无关轨 B（标题不匹配）：绝不误认，超时后完整回滚到 builtin1
+      final loadAFuture = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂A\n',
+        title: '外挂A',
+      );
+      player.debugHandleNativeTracks([
+        builtin1,
+        builtin2,
+        SubtitleTrack('3', '无关轨B', 'en'),
+      ]);
+      expect(await loadAFuture, isFalse);
+      expect(player.selectedSubtitle.id, '1');
+
+      // 2) 外挂A真正回报同名新增轨 -> 确认成功；随后加载外挂B挂起时用户手动切到 builtin2 -> B 超时绝不覆盖回外挂A
+      final loadAOkFuture = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂A\n',
+        title: '外挂A',
+      );
+      player.debugHandleNativeTracks([
+        builtin1,
+        builtin2,
+        SubtitleTrack('4', '外挂A', 'und'),
+      ]);
+      expect(await loadAOkFuture, isTrue);
+      expect(player.selectedSubtitle.id, '4');
+
+      final loadBFuture = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:03.000 --> 00:00:04.000\n外挂B\n',
+        title: '外挂B',
+      );
+      // 等待期间用户主动切换为内置轨 builtin2
+      await player.selectSubtitleTrack(builtin2);
+      expect(await loadBFuture, isFalse);
+      expect(player.selectedSubtitle.id, '2');
     });
 
     test('P2-A: 原生轨道回传未出现新增轨时绝不盲选已有最后一轨', () async {
@@ -1166,7 +1285,7 @@ void main() {
       expect(player.subtitleTracks, isEmpty);
       expect(player.externalSubtitleTitle, isEmpty);
 
-      // P2-C: 拒绝伪时间轴 bad --> time 与结束早于开始的 SRT
+      // P2-C: 拒绝伪时间轴 bad --> time、结束早于开始的 SRT、混合非法时间轴与尾随脏串，保留合法 cue settings
       expect(
         () => SubtitleParser.toWebVtt('WEBVTT\n\nbad --> time\nfoo\n'),
         throwsFormatException,
@@ -1175,9 +1294,27 @@ void main() {
         () => SubtitleParser.toWebVtt('1\n00:00:05,000 --> 00:00:02,000\n倒置\n'),
         throwsFormatException,
       );
+      expect(
+        () => SubtitleParser.toWebVtt(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n正常\n\n00:00:05.000 --> 00:00:03.000\n倒置\n',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => SubtitleParser.toWebVtt(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000 invalid_tail\n脏尾\n',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        SubtitleParser.toWebVtt(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:center line:90%\n合法设置\n',
+        ),
+        contains('合法设置'),
+      );
     });
 
-    test('P1-H: 换源遇到上下篇或不同季度同集号时绝不误判精确匹配', () {
+    test('P1-H: 换源遇到上下篇、不同季度（含 S02E05 / 第二季）与特典 SP 时绝不误判精确匹配', () {
       const detail = VodDetail(
         id: 'v_part',
         name: '分篇剧',
@@ -1194,6 +1331,16 @@ void main() {
               PlayEpisode(
                 title: '第1季 第05集',
                 url: 'https://b.example.com/s1e5.m3u8',
+                isDirectStream: true,
+              ),
+              PlayEpisode(
+                title: 'S01E05',
+                url: 'https://b.example.com/s01e05.m3u8',
+                isDirectStream: true,
+              ),
+              PlayEpisode(
+                title: '第01集',
+                url: 'https://b.example.com/ep01.m3u8',
                 isDirectStream: true,
               ),
             ],
@@ -1213,32 +1360,66 @@ void main() {
         currentIndex: 1,
       );
       expect(seasonMismatch.exactMatched, isFalse);
+
+      final compactSeasonMismatch = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: 'S02E05',
+        currentIndex: 2,
+      );
+      expect(compactSeasonMismatch.exactMatched, isFalse);
+
+      final cnSeasonMismatch = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: '第二季 第05集',
+        currentIndex: 1,
+      );
+      expect(cnSeasonMismatch.exactMatched, isFalse);
+
+      final spMismatch = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: 'SP01',
+        currentIndex: 3,
+      );
+      expect(spMismatch.exactMatched, isFalse);
     });
 
-    test('P1-I: 并发检查中途详情已读到 3 集，旧检查返回 2 集绝不倒退覆盖；0 集预告带全12集备注首集上线准确触发', () async {
+    test('P1-I: 不可播网页预告不计基线、首集带全12集备注后第2集不漏报、旧2集+全12集备注绝不覆盖或误亮红点', () async {
       final sources = SourceRepository();
       final follows = FollowRepository();
       await Future.wait([sources.load(), follows.load()]);
       await sources.addSource(_source('s1', '源1'));
 
-      // 1) 预告片（备注全12集，但 playSources 为空）→ 已知集数应为 0 → 上线第 1 集触发更新
-      const teaserDetail = VodDetail(
-        id: 'v_teaser',
-        name: '预告剧',
+      // 1) 非直链网页预告（isDirectStream: false）不计入可播基线 -> 首集直链上线触发更新
+      const webOnlyTeaser = VodDetail(
+        id: 'v_web_teaser',
+        name: '网页预告剧',
         typeId: '1',
         remarks: '全12集',
-        playSources: [],
+        playSources: [
+          PlaySource(
+            name: '网页线',
+            episodes: [
+              PlayEpisode(
+                title: '预告片',
+                url: 'https://example.com/play.html',
+                isDirectStream: false,
+                resumeId: 'web1',
+              ),
+            ],
+          ),
+        ],
       );
-      final teaserEntry = FollowUpdateService.snapshotFromDetail(
+      final teaserSnap = FollowUpdateService.snapshotFromDetail(
         sourceId: 's1',
         sourceName: '源1',
-        detail: teaserDetail,
+        detail: webOnlyTeaser,
       );
-      expect(teaserEntry.knownEpisodeCount, 0);
+      expect(teaserSnap.knownEpisodeCount, 0);
 
-      const ep1Detail = VodDetail(
-        id: 'v_teaser',
-        name: '预告剧',
+      // 2) 首集上线且备注仍写「全12集」-> 已知集数应为真实可播 1 集 -> 第 2 集上线（备注「更新至2集」）必须触发更新
+      const ep1WithFullRemarks = VodDetail(
+        id: 'v_web_teaser',
+        name: '网页预告剧',
         typeId: '1',
         remarks: '全12集',
         playSources: [
@@ -1255,9 +1436,42 @@ void main() {
           ),
         ],
       );
-      expect(FollowUpdateService.detectUpdate(teaserEntry, ep1Detail), isTrue);
+      expect(FollowUpdateService.detectUpdate(teaserSnap, ep1WithFullRemarks), isTrue);
+      final ep1Snap = FollowUpdateService.snapshotFromDetail(
+        sourceId: 's1',
+        sourceName: '源1',
+        detail: ep1WithFullRemarks,
+      );
+      expect(ep1Snap.knownEpisodeCount, 1);
 
-      // 2) 并发旧检查（2 集）绝不倒退覆盖检查中途详情已读的 3 集基线
+      const ep2Updating = VodDetail(
+        id: 'v_web_teaser',
+        name: '网页预告剧',
+        typeId: '1',
+        remarks: '更新至2集',
+        playSources: [
+          PlaySource(
+            name: '主线',
+            episodes: [
+              PlayEpisode(
+                title: '第01集',
+                url: 'https://example.com/1.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep1',
+              ),
+              PlayEpisode(
+                title: '第02集',
+                url: 'https://example.com/2.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep2',
+              ),
+            ],
+          ),
+        ],
+      );
+      expect(FollowUpdateService.detectUpdate(ep1Snap, ep2Updating), isTrue);
+
+      // 3) 并发检查中途详情已读到 3 集，旧检查返回只有 2 集但备注「全12集」-> 绝不误亮红点且基线保持 3
       await follows.upsert(
         FollowEntry(
           sourceId: 's1',
@@ -1465,12 +1679,12 @@ class _RaceReadDuringCheckVodService extends VodService {
         addedAt: DateTime.utc(2026, 12, 28),
       ),
     );
-    // 而后台旧检查返回了落后的 2 集数据。
+    // 而后台旧检查返回了落后的 2 集数据且备注仍带「全12集」。
     return const VodDetail(
       id: 'v_race',
       name: '竞态剧',
       typeId: '1',
-      remarks: '更新至2集',
+      remarks: '全12集',
       playSources: [
         PlaySource(
           name: '主线',

@@ -409,6 +409,8 @@ class _LibraryPageState extends State<LibraryPage> {
               return _HistoryCard(
                 entry: entry,
                 allowLan: allowLan,
+                allowLanProvider: () =>
+                    widget.settingsController.allowLanSources,
                 selecting: _selectingHistory,
                 selected: _selectedHistoryKeys.contains(entry.key),
                 onTap: () {
@@ -513,6 +515,8 @@ class _LibraryPageState extends State<LibraryPage> {
               return _FavoriteCard(
                 entry: fav,
                 allowLan: allowLan,
+                allowLanProvider: () =>
+                    widget.settingsController.allowLanSources,
                 onTap: () => _openItem(
                   sourceId: fav.sourceId,
                   sourceName: fav.sourceName,
@@ -559,6 +563,8 @@ class _LibraryPageState extends State<LibraryPage> {
               child: SafeCoverImage(
                 url: entry.pic,
                 allowLan: allowLan,
+                allowLanProvider: () =>
+                    widget.settingsController.allowLanSources,
                 fit: BoxFit.cover,
                 fallback: const Icon(Icons.movie_outlined),
               ),
@@ -618,12 +624,14 @@ class _HistoryCard extends StatelessWidget {
     required this.allowLan,
     required this.onTap,
     required this.onDelete,
+    this.allowLanProvider,
     this.selecting = false,
     this.selected = false,
   });
 
   final WatchHistoryEntry entry;
   final bool allowLan;
+  final bool Function()? allowLanProvider;
   final VoidCallback onTap;
   final VoidCallback onDelete;
   final bool selecting;
@@ -672,6 +680,7 @@ class _HistoryCard extends StatelessWidget {
                 child: SafeCoverImage(
                   url: entry.pic,
                   allowLan: allowLan,
+                  allowLanProvider: allowLanProvider,
                   width: 64,
                   height: 88,
                   fit: BoxFit.cover,
@@ -758,10 +767,12 @@ class _FavoriteCard extends StatelessWidget {
     required this.allowLan,
     required this.onTap,
     required this.onRemove,
+    this.allowLanProvider,
   });
 
   final FavoriteEntry entry;
   final bool allowLan;
+  final bool Function()? allowLanProvider;
   final VoidCallback onTap;
   final VoidCallback onRemove;
 
@@ -785,6 +796,7 @@ class _FavoriteCard extends StatelessWidget {
                   SafeCoverImage(
                     url: entry.pic,
                     allowLan: allowLan,
+                    allowLanProvider: allowLanProvider,
                     fit: BoxFit.cover,
                     fallback: ColoredBox(
                       color: colorScheme.surfaceContainerHigh,

@@ -651,6 +651,136 @@ void main() {
       );
       expect(fallbackCalled, isFalse);
     });
+
+    test('P0-A: HttpClient.findProxy 写入异常时 Fail-Closed 立即中止且绝不调用 getUrl', () async {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(
+          mode: NetworkProxyMode.custom,
+          host: '127.0.0.1',
+          port: 7890,
+        ),
+      );
+      var getUrlCalled = false;
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _ThrowingProxyHttpClient(() {
+          getUrlCalled = true;
+        }),
+      );
+
+      await expectLater(
+        client.getText('https://pub.example.com/api', allowLan: false),
+        throwsA(isA<SafeHttpException>()),
+      );
+      expect(getUrlCalled, isFalse);
+    });
+
+    test('P0-B: VodService.testSource / probeSourceLatency 与 CoverImageLoader 中途撤权均立即拦截内网重定向',
+        () async {
+      // 1) testSource 中途撤权
+      var liveAllowLan1 = true;
+      var lanHit1 = false;
+      final client1 = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          if (uri.host == 'pub.example.com') {
+            liveAllowLan1 = false;
+            return _FakeHttpResponse(
+              statusCode: 302,
+              headers: {
+                HttpHeaders.locationHeader: ['http://192.168.1.30/api.json'],
+              },
+            );
+          }
+          lanHit1 = true;
+          return _FakeHttpResponse(statusCode: 200, bodyBytes: utf8.encode('{}'));
+        }),
+      );
+      final vod1 = VodService(httpClient: client1);
+      final pubSource = VideoSource(
+        id: 'pub1',
+        name: '公网源',
+        url: 'https://pub.example.com/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 29),
+      );
+      await expectLater(
+        vod1.testSource(
+          pubSource,
+          allowLan: true,
+          allowLanProvider: () => liveAllowLan1,
+        ),
+        throwsA(
+          isA<SafeHttpException>().having(
+            (e) => e.blockReason,
+            'blockReason',
+            SecurityBlockReason.lanAddressBlocked,
+          ),
+        ),
+      );
+      expect(lanHit1, isFalse);
+
+      // 2) probeSourceLatency 中途撤权
+      var liveAllowLan2 = true;
+      var lanHit2 = false;
+      final client2 = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          if (uri.host == 'pub.example.com') {
+            liveAllowLan2 = false;
+            return _FakeHttpResponse(
+              statusCode: 302,
+              headers: {
+                HttpHeaders.locationHeader: ['http://192.168.1.31/api.json'],
+              },
+            );
+          }
+          lanHit2 = true;
+          return _FakeHttpResponse(statusCode: 200, bodyBytes: utf8.encode('{}'));
+        }),
+      );
+      final vod2 = VodService(httpClient: client2);
+      final probeRes = await vod2.probeSourceLatency(
+        'https://pub.example.com/api.php/provide/vod',
+        allowLan: true,
+        allowLanProvider: () => liveAllowLan2,
+      );
+      expect(probeRes.ok, isFalse);
+      expect(lanHit2, isFalse);
+
+      // 3) CoverImageLoader 中途撤权
+      var liveAllowLan3 = true;
+      var lanHit3 = false;
+      final client3 = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          if (uri.host == 'img.example.com') {
+            liveAllowLan3 = false;
+            return _FakeHttpResponse(
+              statusCode: 302,
+              headers: {
+                HttpHeaders.locationHeader: ['http://192.168.1.32/pic.png'],
+              },
+            );
+          }
+          lanHit3 = true;
+          return _FakeHttpResponse(
+            statusCode: 200,
+            headers: {
+              HttpHeaders.contentTypeHeader: ['image/png'],
+            },
+            bodyBytes: const [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+          );
+        }),
+      );
+      final coverLoader = CoverImageLoader(httpClient: client3);
+      final coverBytes = await coverLoader.load(
+        'https://img.example.com/cover.png',
+        allowLan: true,
+        allowLanProvider: () => liveAllowLan3,
+      );
+      expect(coverBytes, isNull);
+      expect(lanHit3, isFalse);
+    });
   });
 }
 
@@ -664,8 +794,37 @@ class _FakeHttpClient implements HttpClient {
   Duration? connectionTimeout;
 
   @override
+  set findProxy(String Function(Uri url)? f) {}
+
+  @override
   Future<HttpClientRequest> getUrl(Uri url) async =>
       _FakeHttpRequest(url, _handler(url), onRequestHeaders: onRequestHeaders);
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ThrowingProxyHttpClient implements HttpClient {
+  _ThrowingProxyHttpClient(this.onGetUrl);
+
+  final void Function() onGetUrl;
+
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  set findProxy(String Function(Uri url)? f) {
+    throw StateError('mock findProxy failure');
+  }
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    onGetUrl();
+    throw StateError('must not reach getUrl');
+  }
 
   @override
   void close({bool force = false}) {}

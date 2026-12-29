@@ -427,13 +427,20 @@ class _BrowsePageState extends State<BrowsePage> {
       for (var i = 0; i < 4 && i < sources.length; i++) worker(),
     ]);
     if (!mounted || requestSeq != _crossSourceSeq) return;
+    // 全部并发请求汇总写回前再次按当前最新源列表过滤，防 A 先返回后被删、B 稍后返回又把 A 写回（P1-F）。
+    final validSources = <String, VideoSource>{
+      for (final s in widget.sourceRepository.sources) s.id: s,
+    };
+    final liveHits = hits
+        .where((h) => validSources[h.source.id]?.url == h.source.url)
+        .toList();
     setState(() {
       _crossSourceItems = AggregateSearchService.aggregateHits(
-        hits,
+        liveHits,
         keyword: '',
       );
       _crossSourceLoading = false;
-      if (hits.isEmpty && failedCount == sources.length) {
+      if (liveHits.isEmpty && failedCount == sources.length) {
         _crossSourceError = '跨源最新内容加载失败，请检查网络或视频源配置。';
       }
     });
@@ -539,6 +546,8 @@ class _BrowsePageState extends State<BrowsePage> {
               child: SafeCoverImage(
                 url: featured.pic,
                 allowLan: allowLan,
+                allowLanProvider: () =>
+                    widget.settingsController.allowLanSources,
                 fit: BoxFit.cover,
                 decodeWidth: 640,
                 fallback: const SizedBox.shrink(),
@@ -725,6 +734,8 @@ class _BrowsePageState extends State<BrowsePage> {
                   return _ContinueCard(
                     entry: entry,
                     allowLan: allowLan,
+                    allowLanProvider: () =>
+                        widget.settingsController.allowLanSources,
                     onTap: () => _resumeFromHistory(entry),
                   );
                 },
@@ -1006,6 +1017,8 @@ class _BrowsePageState extends State<BrowsePage> {
                                 return VodPosterCard(
                                   item: hit.toSummary(),
                                   allowLan: allowLan,
+                                  allowLanProvider: () =>
+                                      widget.settingsController.allowLanSources,
                                   onTap: () => _openDetail(
                                     hit.primary.source,
                                     hit.primary.summary,
@@ -1081,6 +1094,8 @@ class _BrowsePageState extends State<BrowsePage> {
                       return VodPosterCard(
                         item: item,
                         allowLan: allowLan,
+                        allowLanProvider: () =>
+                            widget.settingsController.allowLanSources,
                         onTap: () => _openDetail(active, item),
                       );
                     },
@@ -1131,10 +1146,12 @@ class _ContinueCard extends StatelessWidget {
     required this.entry,
     required this.allowLan,
     required this.onTap,
+    this.allowLanProvider,
   });
 
   final WatchHistoryEntry entry;
   final bool allowLan;
+  final bool Function()? allowLanProvider;
   final VoidCallback onTap;
 
   @override
@@ -1160,6 +1177,7 @@ class _ContinueCard extends StatelessWidget {
                 child: SafeCoverImage(
                   url: entry.pic,
                   allowLan: allowLan,
+                  allowLanProvider: allowLanProvider,
                   fit: BoxFit.cover,
                   fallback: ColoredBox(
                     color: colorScheme.surfaceContainerHigh,

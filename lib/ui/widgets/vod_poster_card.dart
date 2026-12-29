@@ -10,10 +10,12 @@ class VodPosterCard extends StatefulWidget {
     required this.item,
     required this.allowLan,
     required this.onTap,
+    this.allowLanProvider,
   });
 
   final VodSummary item;
   final bool allowLan;
+  final bool Function()? allowLanProvider;
   final VoidCallback onTap;
 
   @override
@@ -60,6 +62,7 @@ class _VodPosterCardState extends State<VodPosterCard> {
                       SafeCoverImage(
                         url: widget.item.pic,
                         allowLan: widget.allowLan,
+                        allowLanProvider: widget.allowLanProvider,
                         fit: BoxFit.cover,
                         fallback: _CoverFallback(colorScheme: colorScheme),
                       ),

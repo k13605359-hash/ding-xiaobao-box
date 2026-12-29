@@ -74,6 +74,7 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
     enableNativePlayer: widget.enableNativePlayer,
   );
   NetworkProxySettings? _lastAppliedProxy;
+  int _proxyApplySeq = 0;
 
   late final BackupService _backupService = BackupService(
     sourceRepository: _sourceRepository,
@@ -112,16 +113,24 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       );
     }
     await _playerController.setRate(_settingsController.playbackSpeed);
-    await _playerController.applyNetworkProxy();
-    _lastAppliedProxy = _settingsController.proxy;
+    final initProxy = _settingsController.proxy;
+    if (await _playerController.applyNetworkProxy()) {
+      _lastAppliedProxy = initProxy;
+    }
     _settingsController.addListener(_onSettingsChanged);
   }
 
   void _onSettingsChanged() {
     final nextProxy = _settingsController.proxy;
     if (nextProxy != _lastAppliedProxy) {
-      _lastAppliedProxy = nextProxy;
-      unawaited(_playerController.applyNetworkProxy());
+      final seq = ++_proxyApplySeq;
+      unawaited(
+        _playerController.applyNetworkProxy().then((ok) {
+          if (mounted && ok && seq == _proxyApplySeq) {
+            _lastAppliedProxy = nextProxy;
+          }
+        }),
+      );
     }
   }
 

@@ -70,6 +70,7 @@ class _SourcesPageState extends State<SourcesPage> {
       builder: (context) => _SourceEditorDialog(
         existing: existing,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
         vodService: widget.vodService,
       ),
     );
@@ -113,6 +114,7 @@ class _SourcesPageState extends State<SourcesPage> {
       barrierDismissible: false,
       builder: (context) => _BatchSubscriptionDialog(
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
         existingUrlKeys: widget.sourceRepository.existingUrlKeys,
         vodService: widget.vodService,
       ),
@@ -149,6 +151,7 @@ class _SourcesPageState extends State<SourcesPage> {
       final msg = await widget.vodService.testSource(
         source,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
       );
       if (!mounted) return;
       setState(() {
@@ -530,11 +533,13 @@ class _SourceEditorDialog extends StatefulWidget {
   const _SourceEditorDialog({
     this.existing,
     required this.allowLan,
+    required this.allowLanProvider,
     required this.vodService,
   });
 
   final VideoSource? existing;
   final bool allowLan;
+  final bool Function() allowLanProvider;
   final VodService vodService;
 
   @override
@@ -572,7 +577,8 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       return null;
     }
     final url = _urlController.text.trim();
-    final check = SecurityGuard.checkUrl(url, allowLan: widget.allowLan);
+    final check =
+        SecurityGuard.checkUrl(url, allowLan: widget.allowLanProvider());
     if (!check.allowed) {
       setState(() => _validationError = check.message);
       return null;
@@ -599,7 +605,8 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
     try {
       final summary = await widget.vodService.testSource(
         draft,
-        allowLan: widget.allowLan,
+        allowLan: widget.allowLanProvider(),
+        allowLanProvider: widget.allowLanProvider,
       );
       if (!mounted) return;
       setState(() {
@@ -703,11 +710,13 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
 class _BatchSubscriptionDialog extends StatefulWidget {
   const _BatchSubscriptionDialog({
     required this.allowLan,
+    required this.allowLanProvider,
     required this.existingUrlKeys,
     required this.vodService,
   });
 
   final bool allowLan;
+  final bool Function() allowLanProvider;
   final Set<String> existingUrlKeys;
   final VodService vodService;
 
@@ -748,7 +757,8 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
     try {
       final text = await widget.vodService.fetchSubscriptionText(
         url,
-        allowLan: widget.allowLan,
+        allowLan: widget.allowLanProvider(),
+        allowLanProvider: widget.allowLanProvider,
       );
       if (!mounted) return;
       _contentController.text = text;
@@ -792,7 +802,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
     try {
       final result = SubscriptionParser.parse(
         _contentController.text,
-        allowLan: widget.allowLan,
+        allowLan: widget.allowLanProvider(),
         existingUrlKeys: widget.existingUrlKeys,
       );
       _selectedIndices
@@ -832,7 +842,8 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
         final candidate = parsed.candidates[idx];
         final res = await widget.vodService.probeSourceLatency(
           candidate.url,
-          allowLan: widget.allowLan,
+          allowLan: widget.allowLanProvider(),
+          allowLanProvider: widget.allowLanProvider,
         );
         if (!mounted) return;
         setState(() {

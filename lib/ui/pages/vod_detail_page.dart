@@ -613,6 +613,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
                             url: item.summary.pic,
                             allowLan:
                                 widget.settingsController.allowLanSources,
+                            allowLanProvider: () =>
+                                widget.settingsController.allowLanSources,
                             fit: BoxFit.cover,
                             fallback: const ColoredBox(
                               color: Color(0x22000000),
@@ -1185,6 +1187,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
                 child: SafeCoverImage(
                   url: detail.pic,
                   allowLan: allowLan,
+                  allowLanProvider: () =>
+                      widget.settingsController.allowLanSources,
                   width: 96,
                   height: 134,
                   fit: BoxFit.cover,

@@ -161,9 +161,9 @@ abstract final class SubtitleParser {
   }
 
   /// 规范化 WebVTT：
-  /// - 按空行分块，剥离不含合法时间轴的 STYLE / REGION / NOTE 元数据块（防 media-kit#1082 / mpv#13120 静默不显示）；
-  /// - 含合法起止时间（`end > start`）的 cue 块一律完整保留；
-  /// - 校验至少存在一条真实有效的时间轴，拒绝纯 WEBVTT 空头或 `bad --> time` 伪时间轴。
+  /// - 按空行分块，剥离 STYLE / REGION / NOTE 元数据块（防 media-kit#1082 / mpv#13120 静默不显示）；
+  /// - 严格校验每一条时间轴（含 `-->` 的非元数据块必须起止合法且 `end > start`、无尾随脏串，P2-C）；
+  /// - 校验至少存在一条真实有效的时间轴，拒绝纯 WEBVTT 空头或混合非法时间轴。
   static String _normalizeWebVtt(String text) {
     final blocks = text.split(RegExp(r'\n[ \t]*\n+'));
     final kept = <String>[];
@@ -175,18 +175,25 @@ abstract final class SubtitleParser {
         kept.add(block);
         continue;
       }
-      if (_hasValidTimingLine(block)) {
-        hasValidCue = true;
-        kept.add(block);
-        continue;
-      }
-      final firstLine = block.split('\n').first.trim();
+      final lines = block.split('\n');
+      final firstLine = lines.first.trim();
       final isMetadataBlock = firstLine == 'STYLE' ||
           firstLine == 'REGION' ||
           firstLine == 'NOTE' ||
           firstLine.startsWith('NOTE ') ||
           firstLine.startsWith('NOTE\t');
       if (isMetadataBlock) {
+        continue;
+      }
+      final timingLines = lines.where((l) => l.contains('-->')).toList();
+      if (timingLines.isNotEmpty) {
+        for (final timingLine in timingLines) {
+          if (!_isValidVttTimingLine(timingLine)) {
+            throw const FormatException('字幕包含无效的时间轴。');
+          }
+        }
+        hasValidCue = true;
+        kept.add(block);
         continue;
       }
       kept.add(block);
@@ -197,26 +204,38 @@ abstract final class SubtitleParser {
     return '${kept.join('\n\n')}\n';
   }
 
-  static bool _hasValidTimingLine(String block) {
-    for (final line in block.split('\n')) {
-      if (line.contains('-->') && _normalizeSrtTiming(line) != null) {
-        return true;
+  static final RegExp _vttCueSettingRe = RegExp(
+    r'^(?:vertical:(?:rl|lr)|line:(?:-?\d+(?:\.\d+)?%?(?:,(?:start|center|end))?)|position:\d+(?:\.\d+)?%(?:,(?:line-left|center|line-right))?|size:\d+(?:\.\d+)?%|align:(?:start|center|end|left|right))$',
+  );
+
+  static bool _isValidVttTimingLine(String line) {
+    final parts = line.split('-->');
+    if (parts.length != 2) return false;
+    final start = _parseTimestamp(parts[0].trim());
+    if (start == null) return false;
+    final rightTokens = parts[1].trim().split(RegExp(r'\s+'));
+    if (rightTokens.isEmpty || rightTokens.first.isEmpty) return false;
+    final end = _parseTimestamp(rightTokens.first);
+    if (end == null || end.ms <= start.ms) return false;
+    for (final setting in rightTokens.skip(1)) {
+      if (!_vttCueSettingRe.hasMatch(setting)) {
+        return false;
       }
     }
-    return false;
+    return true;
   }
 
   static String? _normalizeSrtTiming(String line) {
     final parts = line.split('-->');
     if (parts.length != 2) return null;
-    final start = _parseTimestamp(parts[0]);
-    final end = _parseTimestamp(parts[1]);
+    final start = _parseTimestamp(parts[0].trim());
+    final end = _parseTimestamp(parts[1].trim());
     if (start == null || end == null || end.ms <= start.ms) return null;
     return '${start.formatted} --> ${end.formatted}';
   }
 
   static ({String formatted, int ms})? _parseTimestamp(String raw) {
-    final cleaned = raw.trim().split(RegExp(r'\s+')).first.replaceAll(',', '.');
+    final cleaned = raw.trim().replaceAll(',', '.');
     final match = RegExp(
       r'^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$',
     ).firstMatch(cleaned);

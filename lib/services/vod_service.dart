@@ -288,12 +288,14 @@ class VodService {
   Future<String> testSource(
     VideoSource source, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async {
     final probe = VodService(httpClient: _httpClient);
     final pageResult = await probe.fetchPage(
       source,
       page: 1,
-      allowLan: allowLan,
+      allowLan: allowLanProvider?.call() ?? allowLan,
+      allowLanProvider: allowLanProvider,
       forceRefresh: true,
     );
     return '连接成功：发现 ${pageResult.categories.length} 个分类、'
@@ -304,6 +306,7 @@ class VodService {
   Future<SourceProbeResult> probeSourceLatency(
     String url, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
     Duration timeout = const Duration(seconds: 6),
   }) async {
     final watch = Stopwatch()..start();
@@ -314,7 +317,8 @@ class VodService {
       );
       final response = await _httpClient.getText(
         uri.toString(),
-        allowLan: allowLan,
+        allowLan: allowLanProvider?.call() ?? allowLan,
+        allowLanProvider: allowLanProvider,
         timeout: timeout,
       );
       final parsed = StandardVodParser.parseResponse(

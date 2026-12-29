@@ -387,6 +387,9 @@ class _AsyncStubHttpClient implements HttpClient {
   Duration? connectionTimeout;
 
   @override
+  set findProxy(String Function(Uri url)? f) {}
+
+  @override
   Future<HttpClientRequest> getUrl(Uri url) async =>
       _AsyncStubHttpRequest(url, _handler);
 
@@ -423,6 +426,9 @@ class _StubHttpClient implements HttpClient {
 
   @override
   Duration? connectionTimeout;
+
+  @override
+  set findProxy(String Function(Uri url)? f) {}
 
   @override
   Future<HttpClientRequest> getUrl(Uri url) async =>

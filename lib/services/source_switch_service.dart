@@ -113,29 +113,81 @@ class SourceSwitchService {
     return candidates;
   }
 
-  /// 提取剧集标题中的分篇/上下/季次限定词（如 上/下/前/后/第2季/S2/番外/SP），
-  /// 防止将「第08集（下）」误匹配为「第08集（上）」而错误继承播放进度（P1-H）。
+  static int? _parseSeasonNumber(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final arabic = int.tryParse(trimmed);
+    if (arabic != null) return arabic;
+    const digits = <String, int>{
+      '零': 0,
+      '〇': 0,
+      '一': 1,
+      '二': 2,
+      '两': 2,
+      '三': 3,
+      '四': 4,
+      '五': 5,
+      '六': 6,
+      '七': 7,
+      '八': 8,
+      '九': 9,
+    };
+    var total = 0;
+    var current = 0;
+    for (final rune in trimmed.runes) {
+      final ch = String.fromCharCode(rune);
+      if (digits.containsKey(ch)) {
+        current = digits[ch]!;
+      } else if (ch == '十') {
+        total += (current == 0 ? 1 : current) * 10;
+        current = 0;
+      } else if (ch == '百') {
+        total += (current == 0 ? 1 : current) * 100;
+        current = 0;
+      } else {
+        return null;
+      }
+    }
+    final result = total + current;
+    return result > 0 ? result : null;
+  }
+
+  /// 提取剧集标题中的分篇/上下/季次/特典限定词（如 上/下/前/后/第2季/第二季/S02E05/番外/SP），
+  /// 防止将「第08集（下）」「S02E05」「第二季 第05集」误匹配为不同篇/季的同集号而错误继承进度（P1-H）。
   static String _extractEpisodeQualifier(String raw) {
     final lower = raw.trim().toLowerCase();
     if (lower.isEmpty) return '';
     final tokens = <String>[];
-    final seasonCn = RegExp(r'第\s*0*(\d+)\s*季').firstMatch(lower);
+    final seasonCn =
+        RegExp(r'第\s*([一二三四五六七八九十百零〇两\d]+)\s*季').firstMatch(lower);
     if (seasonCn != null) {
-      tokens.add('s${int.tryParse(seasonCn.group(1)!) ?? seasonCn.group(1)}');
+      final n = _parseSeasonNumber(seasonCn.group(1)!);
+      tokens.add('s${n ?? seasonCn.group(1)}');
     } else {
-      final seasonEn = RegExp(r'\bs0*(\d+)\b').firstMatch(lower);
-      if (seasonEn != null) {
-        tokens.add('s${int.tryParse(seasonEn.group(1)!) ?? seasonEn.group(1)}');
+      final seasonCompact = RegExp(
+        r'(?:^|[^a-z])(?:season\s*|s)0*(\d{1,2})(?=e\d|[^a-z0-9]|$)',
+      ).firstMatch(lower);
+      if (seasonCompact != null) {
+        tokens.add(
+          's${int.tryParse(seasonCompact.group(1)!) ?? seasonCompact.group(1)}',
+        );
       }
     }
     final partBracket = RegExp(
-      r'[（(\[【\s\-_]*(上|中|下|前篇|后篇|上篇|下篇|前|后|番外|特别篇|彩蛋|ova|sp|part\s*\d+|pt\.?\s*\d+)[）)\]】]*$',
+      r'[（(\[【\s\-_]*(上|中|下|前篇|后篇|上篇|下篇|前|后|番外|特别篇|剧场版|彩蛋|预告|ova|oad|sp|part\s*\d+|pt\.?\s*\d+)[）)\]】]*$',
     ).firstMatch(lower);
     if (partBracket != null) {
       var p = partBracket.group(1)!.replaceAll(RegExp(r'\s+'), '');
       if (p == '上篇' || p == '前篇' || p == '前') p = '上';
       if (p == '下篇' || p == '后篇' || p == '后') p = '下';
       tokens.add(p);
+    } else {
+      final specialPrefix = RegExp(
+        r'(?:^|[^a-z])(ova|oad|sp)(?=\d|[^a-z]|$)|(番外|特别篇|剧场版|彩蛋|预告)',
+      ).firstMatch(lower);
+      if (specialPrefix != null) {
+        tokens.add(specialPrefix.group(1) ?? specialPrefix.group(2)!);
+      }
     }
     return tokens.join('|');
   }

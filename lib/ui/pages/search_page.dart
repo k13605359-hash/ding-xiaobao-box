@@ -389,7 +389,11 @@ class _SearchPageState extends State<SearchPage> {
         _pageCount = nextPageCount;
         _loading = false;
         _loadingMore = false;
-        if (!append &&
+        if (isRetry &&
+            (_rawHits.isNotEmpty || validFailures.length < targets.length)) {
+          // 重试至少有源成功时清空先前“全部失败”错误提示，防错误分支遮挡结果或加载更多（P1-E）。
+          _errorMessage = null;
+        } else if (!append &&
             !isRetry &&
             _rawHits.isEmpty &&
             result.searchedSourceCount > 0 &&
@@ -955,6 +959,8 @@ class _SearchPageState extends State<SearchPage> {
                                   hit: hit,
                                   allowLan:
                                       widget.settingsController.allowLanSources,
+                                  allowLanProvider: () =>
+                                      widget.settingsController.allowLanSources,
                                   onTap: () => unawaited(_openHit(hit)),
                                 );
                               },
@@ -1002,10 +1008,12 @@ class _AggregatedPoster extends StatelessWidget {
     required this.hit,
     required this.allowLan,
     required this.onTap,
+    this.allowLanProvider,
   });
 
   final AggregatedSearchHit hit;
   final bool allowLan;
+  final bool Function()? allowLanProvider;
   final VoidCallback onTap;
 
   @override
@@ -1027,6 +1035,7 @@ class _AggregatedPoster extends StatelessWidget {
                   SafeCoverImage(
                     url: hit.pic,
                     allowLan: allowLan,
+                    allowLanProvider: allowLanProvider,
                     fit: BoxFit.cover,
                     fallback: ColoredBox(
                       color: colorScheme.surfaceContainerHigh,

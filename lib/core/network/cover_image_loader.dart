@@ -129,32 +129,54 @@ class CoverImageLoader {
       _isCurrentlyFailed(_key(url, allowLan));
 
   /// 加载封面字节；不安全、超限或失败时返回 null（绝不抛出到 UI）。
-  Future<Uint8List?> load(String url, {required bool allowLan}) {
+  /// 传入 [allowLanProvider] 后，重定向与 DNS 解析阶段实时核验最新局域网权限（P0-B）。
+  Future<Uint8List?> load(
+    String url, {
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+  }) {
+    final liveAllowLan = allowLanProvider?.call() ?? allowLan;
     final trimmed = url.trim();
     if (trimmed.isEmpty ||
-        !SecurityGuard.checkUrl(trimmed, allowLan: allowLan).allowed) {
+        !SecurityGuard.checkUrl(trimmed, allowLan: liveAllowLan).allowed) {
       return Future.value(null);
     }
-    final key = _key(trimmed, allowLan);
-    final cached = peek(trimmed, allowLan: allowLan);
+    final key = _key(trimmed, liveAllowLan);
+    final cached = peek(trimmed, allowLan: liveAllowLan);
     if (cached != null) {
       return Future.value(cached);
     }
     if (_isCurrentlyFailed(key)) {
       return Future.value(null);
     }
-    return _inflight.putIfAbsent(key, () => _fetch(key, trimmed, allowLan));
+    return _inflight.putIfAbsent(
+      key,
+      () => _fetch(key, trimmed, liveAllowLan, allowLanProvider),
+    );
   }
 
-  Future<Uint8List?> _fetch(String key, String url, bool allowLan) async {
+  Future<Uint8List?> _fetch(
+    String key,
+    String url,
+    bool allowLan,
+    bool Function()? allowLanProvider,
+  ) async {
     try {
       final res = await _httpClient.getBytes(
         url,
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
         timeout: coverTimeout,
         maxBytes: maxCoverBytes,
         accept: 'image/*',
       );
+      if (allowLanProvider != null && !allowLanProvider()) {
+        final recheck =
+            SecurityGuard.checkUrl(res.finalUri.toString(), allowLan: false);
+        if (!recheck.allowed) {
+          return null;
+        }
+      }
       final contentType = (res.headers['content-type'] ?? '').toLowerCase();
       if (res.bytes.isEmpty ||
           contentType.startsWith('text/') ||
@@ -164,6 +186,11 @@ class CoverImageLoader {
       }
       _store(key, res.bytes);
       return res.bytes;
+    } on SafeHttpException catch (e) {
+      if (e.blockReason != SecurityBlockReason.lanAddressBlocked) {
+        _markFailed(key);
+      }
+      return null;
     } catch (_) {
       _markFailed(key);
       return null;

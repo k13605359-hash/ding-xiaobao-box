@@ -301,12 +301,15 @@ class SafeHttpClient {
     throw SafeHttpException('重定向次数超过上限（最多 $maxRedirects 次）。');
   }
 
-  /// 将本跳已裁决的代理指令写入 HttpClient；测试 Fake 客户端忽略不支持的 setter。
+  /// 将本跳已裁决的代理指令写入 HttpClient（Fail-Closed：写入失败一律中止建连，
+  /// 绝不跳过 DNS 预检后静默直连或绕过 DIRECT 覆盖系统代理）。
   static void _applyProxy(HttpClient client, ProxyResolution resolution) {
     try {
       client.findProxy = (_) => resolution.findProxyDirective;
-    } catch (_) {
-      // 单测 FakeHttpClient 未实现 findProxy 时保持直连，不影响安全校验路径。
+    } catch (e) {
+      throw SafeHttpException(
+        '网络代理规则写入失败，已中止请求：${LogSanitizer.sanitize(e.toString())}',
+      );
     }
   }
 

@@ -833,9 +833,16 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
       _draftMode = mode;
     });
     await widget.settings.setProxy(next);
+    final applied = await widget.playerController.applyNetworkProxy();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('代理设置已保存，将在新请求与下次起播时生效。')),
+      SnackBar(
+        content: Text(
+          applied
+              ? '代理设置已保存，将在新请求与下次起播时生效。'
+              : '代理设置已保存，但播放内核应用或回读失败，下次起播前将强制复核并拦截。',
+        ),
+      ),
     );
   }
 

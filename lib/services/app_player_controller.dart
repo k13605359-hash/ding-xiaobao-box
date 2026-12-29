@@ -30,6 +30,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   AppPlayerController({
     required this.enableNativePlayer,
     HostLookup? hostLookup,
+    this.externalSyncTimeout = const Duration(seconds: 3),
+    this.requireExternalTrackSyncForTest = false,
   })  : _hostLookup = hostLookup ?? InternetAddress.lookup,
         _customHostLookup = hostLookup != null {
     WidgetsBinding.instance.addObserver(this);
@@ -37,6 +39,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   static const Duration dnsCheckTimeout = Duration(seconds: 6);
   static const Duration progressReportInterval = Duration(seconds: 5);
+
+  /// 外挂字幕原生轨道同步等待超时（单测可缩短以直接覆盖超时回滚与并发切轨）。
+  final Duration externalSyncTimeout;
+
+  /// 测试模式下强制开启原生轨道同步确认流程，用于单测直接验证 P1-B / P1-C / P2-A。
+  @visibleForTesting
+  final bool requireExternalTrackSyncForTest;
 
   /// libmpv 常见可恢复解码/音频回退日志特征（不应触发断流重连或中断播放）。
   static const List<String> _recoverableLogHints = [
@@ -385,35 +394,51 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final targetUri = securityCheck.normalizedUri!;
     final host = targetUri.host;
     final proxyResolution = NetworkProxyRuntime.resolveFor(targetUri);
+    var resolvedAddresses = const <InternetAddress>[];
     if ((enableNativePlayer || _customHostLookup) &&
         !proxyResolution.isProxied &&
         !SecurityGuard.isIpLiteral(host)) {
-      final dnsCheck = await _checkHostResolution(
+      final dnsLookupRes = await _checkHostResolution(
         host,
         allowLan: allowLanProvider?.call() ?? liveAllowLan,
+        allowLanProvider: allowLanProvider,
         announceChecking: true,
       );
       if (_disposed || _pendingOpen != request) {
         return false;
       }
-      if (!dnsCheck.allowed) {
+      if (!dnsLookupRes.result.allowed) {
         _pendingOpen = null;
         _hasPlaybackError = true;
-        _statusText = dnsCheck.message;
+        _statusText = dnsLookupRes.result.message;
         notifyListeners();
         return false;
       }
-      // DNS 返回后再核对一次实时局域网开关。
+      resolvedAddresses = dnsLookupRes.addresses;
+      // DNS 返回后再核对一次实时局域网开关与解析到的 IP（P0-B）。
       final postDnsAllowLan = allowLanProvider?.call() ?? liveAllowLan;
-      if (!postDnsAllowLan && liveAllowLan) {
+      if (!postDnsAllowLan) {
         final recheck =
-            SecurityGuard.checkUrl(cleanUrl, allowLan: postDnsAllowLan);
+            SecurityGuard.checkUrl(cleanUrl, allowLan: false);
         if (!recheck.allowed) {
           _pendingOpen = null;
           _hasPlaybackError = true;
           _statusText = recheck.message;
           notifyListeners();
           return false;
+        }
+        if (resolvedAddresses.isNotEmpty) {
+          final ipRecheck = SafeHttpClient.checkResolvedAddresses(
+            resolvedAddresses,
+            allowLan: false,
+          );
+          if (!ipRecheck.allowed) {
+            _pendingOpen = null;
+            _hasPlaybackError = true;
+            _statusText = ipRecheck.message;
+            notifyListeners();
+            return false;
+          }
         }
       }
     }
@@ -433,7 +458,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed || _pendingOpen != request) {
       return false;
     }
-    // 落盘异步等待后复核一次实时局域网权限（P0-B）。
+    // 落盘异步等待后复核一次实时局域网权限与已解析 IP（P0-B）。
     final postFlushAllowLan = allowLanProvider?.call() ?? liveAllowLan;
     if (!postFlushAllowLan) {
       final postFlushCheck = SecurityGuard.checkUrl(cleanUrl, allowLan: false);
@@ -443,6 +468,19 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _statusText = postFlushCheck.message;
         notifyListeners();
         return false;
+      }
+      if (resolvedAddresses.isNotEmpty) {
+        final ipCheck = SafeHttpClient.checkResolvedAddresses(
+          resolvedAddresses,
+          allowLan: false,
+        );
+        if (!ipCheck.allowed) {
+          _pendingOpen = null;
+          _hasPlaybackError = true;
+          _statusText = ipCheck.message;
+          notifyListeners();
+          return false;
+        }
       }
     }
     _pendingOpen = null;
@@ -516,9 +554,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           targetUri: targetUri,
           resolution: proxyResolution,
         );
+        // 必须在写入失败状态前先核对播放代次，防旧请求污染新剧集状态。
+        if (_disposed || generation != _openGeneration) return false;
         if (!proxyOk) {
           _hasPlaybackError = true;
           _hasNativeStream = false;
+          _mediaReady = false;
           _statusText = '播放内核安全代理/白名单配置失败，已中止播放。';
           notifyListeners();
           return false;
@@ -526,7 +567,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (_disposed || generation != _openGeneration) return false;
 
-      // 最终调用原生 open 前再复核一次实时局域网权限，彻底堵住初始化/停旧流窗口（P0-B）。
+      // 最终调用原生 open 前再复核一次实时局域网权限与已解析 IP，彻底堵住初始化/停旧流窗口（P0-B）。
       final preOpenAllowLan = allowLanProvider?.call() ?? _activeAllowLan;
       if (!preOpenAllowLan) {
         final preOpenCheck = SecurityGuard.checkUrl(cleanUrl, allowLan: false);
@@ -537,6 +578,20 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _statusText = preOpenCheck.message;
           notifyListeners();
           return false;
+        }
+        if (resolvedAddresses.isNotEmpty) {
+          final ipCheck = SafeHttpClient.checkResolvedAddresses(
+            resolvedAddresses,
+            allowLan: false,
+          );
+          if (!ipCheck.allowed) {
+            _hasPlaybackError = true;
+            _hasNativeStream = false;
+            _mediaReady = false;
+            _statusText = ipCheck.message;
+            notifyListeners();
+            return false;
+          }
         }
       }
 
@@ -591,9 +646,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// DNS 前置与重连安全校验（Fail-Closed：超时、异常或空解析结果均拒绝放行）。
-  Future<SecurityCheckResult> _checkHostResolution(
+  /// 返回解析到的 IP 列表，供后续异步等待结束后二次复核实时局域网权限（P0-B）。
+  Future<({SecurityCheckResult result, List<InternetAddress> addresses})>
+      _checkHostResolution(
     String host, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
     required bool announceChecking,
   }) async {
     if (announceChecking) {
@@ -602,31 +660,45 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
     try {
       final addresses = await _hostLookup(host).timeout(dnsCheckTimeout);
-      return SafeHttpClient.checkResolvedAddresses(
-        addresses,
-        allowLan: allowLan,
+      // DNS 返回后再实时读取局域网开关，防止解析等待期间权限已撤销（P0-B）。
+      final liveAllowLan = allowLanProvider?.call() ?? allowLan;
+      return (
+        result: SafeHttpClient.checkResolvedAddresses(
+          addresses,
+          allowLan: liveAllowLan,
+        ),
+        addresses: addresses,
       );
     } on TimeoutException {
-      return SecurityCheckResult.block(
-        SecurityBlockReason.invalidUrl,
-        '域名安全解析超时（${LogSanitizer.sanitize(host)}），已中止播放，请检查网络后重试。',
+      return (
+        result: SecurityCheckResult.block(
+          SecurityBlockReason.invalidUrl,
+          '域名安全解析超时（${LogSanitizer.sanitize(host)}），已中止播放，请检查网络后重试。',
+        ),
+        addresses: const <InternetAddress>[],
       );
     } catch (_) {
-      return SecurityCheckResult.block(
-        SecurityBlockReason.invalidUrl,
-        '无法解析播放域名（${LogSanitizer.sanitize(host)}），已中止播放。',
+      return (
+        result: SecurityCheckResult.block(
+          SecurityBlockReason.invalidUrl,
+          '无法解析播放域名（${LogSanitizer.sanitize(host)}），已中止播放。',
+        ),
+        addresses: const <InternetAddress>[],
       );
     }
   }
 
   /// 重连前复检目标 URL 与最新 DNS 解析结果，防 TTL=0 的 DNS Rebinding 指向内网。
-  Future<SecurityCheckResult> _verifyReconnectSafety(
+  Future<({SecurityCheckResult result, List<InternetAddress> addresses})>
+      _verifyReconnectSafety(
     String targetUrl, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async {
-    final urlCheck = SecurityGuard.checkUrl(targetUrl, allowLan: allowLan);
+    final liveAllowLan = allowLanProvider?.call() ?? allowLan;
+    final urlCheck = SecurityGuard.checkUrl(targetUrl, allowLan: liveAllowLan);
     if (!urlCheck.allowed || urlCheck.normalizedUri == null) {
-      return urlCheck;
+      return (result: urlCheck, addresses: const <InternetAddress>[]);
     }
     final targetUri = urlCheck.normalizedUri!;
     final host = targetUri.host;
@@ -636,11 +708,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         !SecurityGuard.isIpLiteral(host)) {
       return _checkHostResolution(
         host,
-        allowLan: allowLan,
+        allowLan: liveAllowLan,
+        allowLanProvider: allowLanProvider,
         announceChecking: false,
       );
     }
-    return urlCheck;
+    return (result: urlCheck, addresses: const <InternetAddress>[]);
   }
 
   Future<void> _reportProgress({bool force = false}) async {
@@ -825,9 +898,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final res = await _verifyReconnectSafety(
       activeUrl,
       allowLan: _activeAllowLanProvider?.call() ?? _activeAllowLan,
+      allowLanProvider: _activeAllowLanProvider,
     );
-    if (!res.allowed) {
-      _statusText = '重连已拦截：${res.message}';
+    if (!res.result.allowed) {
+      _statusText = '重连已拦截：${res.result.message}';
       notifyListeners();
       return false;
     }
@@ -870,9 +944,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       final liveAllowLan = _activeAllowLanProvider?.call() ?? _activeAllowLan;
       final reconnectUri = Uri.tryParse(activeUrl);
       final reconnectProxy = NetworkProxyRuntime.resolveFor(reconnectUri);
-      final safety = await _verifyReconnectSafety(
+      final safetyCheck = await _verifyReconnectSafety(
         activeUrl,
         allowLan: liveAllowLan,
+        allowLanProvider: _activeAllowLanProvider,
       );
       if (_disposed ||
           _manualStop ||
@@ -882,10 +957,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _activeCleanUrl != activeUrl) {
         return;
       }
-      if (!safety.allowed) {
+      if (!safetyCheck.result.allowed) {
         _retryCount = 3;
         _hasPlaybackError = true;
-        _statusText = '重连已拦截：${safety.message}';
+        _statusText = '重连已拦截：${safetyCheck.result.message}';
         notifyListeners();
         await _stopNativeSerialized(player);
         return;
@@ -897,6 +972,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           targetUri: reconnectUri,
           resolution: reconnectProxy,
         );
+        // 必须先复核播放代次再处理失败，避免旧重连失败误停已接管播放器的新剧集！
+        if (_disposed ||
+            _manualStop ||
+            generation != _openGeneration ||
+            _activeCleanUrl != activeUrl) {
+          return;
+        }
         if (!proxyOk) {
           _retryCount = 3;
           _hasPlaybackError = true;
@@ -912,9 +994,35 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _activeCleanUrl != activeUrl) {
         return;
       }
+      // 最终 player.open() 前再复核一次实时局域网权限与已解析 IP（P0-B）。
+      final preOpenAllowLan =
+          _activeAllowLanProvider?.call() ?? _activeAllowLan;
+      if (!preOpenAllowLan) {
+        final urlRecheck = SecurityGuard.checkUrl(activeUrl, allowLan: false);
+        final ipRecheck = safetyCheck.addresses.isEmpty
+            ? null
+            : SafeHttpClient.checkResolvedAddresses(
+                safetyCheck.addresses,
+                allowLan: false,
+              );
+        if (!urlRecheck.allowed || (ipRecheck != null && !ipRecheck.allowed)) {
+          final reason =
+              !urlRecheck.allowed ? urlRecheck.message : ipRecheck!.message;
+          _retryCount = 3;
+          _hasPlaybackError = true;
+          _statusText = '重连已拦截：$reason';
+          notifyListeners();
+          await _stopNativeSerialized(player);
+          return;
+        }
+      }
       _pendingOpenError = null;
       _pendingPlayingError = null;
       _hasNativeStream = true;
+      // 重连会清空原生轨道列表，同步清空旧轨道 ID 映射防重连后与内置轨 ID 冲突（P2-B）。
+      _externalByTrackId.clear();
+      _subtitleTracks.clear();
+      _rememberedSubtitle = null;
       await player.open(Media(activeUrl, httpHeaders: _activeHeaders));
       if (_disposed ||
           _manualStop ||
@@ -1124,20 +1232,19 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       ..addAll(incoming);
     if (_awaitingExternalTrackSync && incoming.isNotEmpty) {
       final ext = _activeExternalSubtitle;
-      final title = ext?.title ?? _externalSubtitleTitle;
-      // 只认本次加载后新增的真实轨道，取消盲选已有列表最后一轨或同名旧轨（P1-B / P2-A）。
+      final title = (ext?.title ?? _externalSubtitleTitle).trim();
+      // 严格只认本次加载后新增且标题精确匹配的真实轨道，彻底取消任何盲选回退（P1-B / P2-A）。
       final added = incoming
           .where((t) => !_preExternalTrackIds.contains(t.id))
           .toList();
       SubtitleTrack? matched;
-      if (added.isNotEmpty) {
+      if (added.isNotEmpty && title.isNotEmpty) {
         for (final t in added.reversed) {
-          if (title.isNotEmpty && t.title == title) {
+          if ((t.title ?? '').trim() == title) {
             matched = t;
             break;
           }
         }
-        matched ??= added.last;
       }
       if (matched != null) {
         _selectedSubtitle = matched;
@@ -1237,6 +1344,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (expected.isProxied && !tokens.contains('httpproxy')) {
       return false;
     }
+    // 同步核验 demuxer-lavf-o 自身的 http_proxy= 值与预期一致（P1-A：防代理模式下残留 http_proxy=none）。
+    final normalizedDemuxer =
+        actualDemuxerLavf.replaceAll('"', '').replaceAll("'", '');
+    if (!streamProxyPattern.hasMatch(normalizedDemuxer)) {
+      return false;
+    }
     return true;
   }
 
@@ -1329,6 +1442,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> setSubtitlesEnabled(bool enabled) async {
+    _externalLoadSeq += 1;
+    _completeExternalSync(false);
+    _awaitingExternalTrackSync = false;
     _subtitlesEnabled = enabled;
     if (!enabled) {
       _selectedSubtitle = SubtitleTrack.no();
@@ -1369,6 +1485,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> selectSubtitleTrack(SubtitleTrack track) async {
+    // 主动切换轨道立即作废在途的外挂字幕等待，防止旧等待超时后回滚覆盖用户最新选择（P1-C）。
+    _externalLoadSeq += 1;
+    _completeExternalSync(false);
     _selectedSubtitle = track;
     _subtitlesEnabled = track.id != 'no';
     _awaitingExternalTrackSync = false;
@@ -1406,13 +1525,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (enableNativePlayer && (_player == null || !hasActiveMedia)) {
       return false;
     }
+    final safeTitle = title.trim().isEmpty ? '外部字幕' : title.trim();
     final vtt = SubtitleParser.toWebVtt(raw);
 
-    // 若已存在同内容同标题的已同步原生轨道，直接复用，避免重复创建临时文件（P2-B）。
+    // 若已存在同内容、同 ID 且同标题的当前会话原生轨道，直接复用，避免重复创建临时文件（P2-B）。
     for (final entry in _externalByTrackId.entries) {
-      if (entry.value.vtt == vtt && entry.value.title == title) {
+      if (entry.value.vtt == vtt && entry.value.title == safeTitle) {
         final existingTrack = _subtitleTracks
-            .where((t) => t.id == entry.key)
+            .where(
+              (t) => t.id == entry.key && (t.title ?? '').trim() == safeTitle,
+            )
             .firstOrNull;
         if (existingTrack != null) {
           await selectSubtitleTrack(existingTrack);
@@ -1431,19 +1553,21 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
     _completeExternalSync(false);
     final loadSeq = ++_externalLoadSeq;
-    final syncCompleter = enableNativePlayer ? Completer<bool>() : null;
+    final needConfirmation =
+        enableNativePlayer || requireExternalTrackSyncForTest;
+    final syncCompleter = needConfirmation ? Completer<bool>() : null;
     _externalSyncCompleter = syncCompleter;
 
-    final track = SubtitleTrack.data(vtt, title: title, language: 'und');
+    final track = SubtitleTrack.data(vtt, title: safeTitle, language: 'und');
     _preExternalTrackIds = _subtitleTracks.map((t) => t.id).toSet();
-    _externalSubtitleTitle = title;
-    _activeExternalSubtitle = (vtt: vtt, title: title, syncedTrackId: null);
+    _externalSubtitleTitle = safeTitle;
+    _activeExternalSubtitle = (vtt: vtt, title: safeTitle, syncedTrackId: null);
     _selectedSubtitle = track;
     _rememberedSubtitle = track;
     _subtitlesEnabled = true;
     _awaitingExternalTrackSync = true;
-    final appended = !enableNativePlayer &&
-        !_subtitleTracks.any((t) => t.title == title && t.id == track.id);
+    final appended = !needConfirmation &&
+        !_subtitleTracks.any((t) => t.title == safeTitle && t.id == track.id);
     if (appended) {
       _subtitleTracks.add(track);
     }
@@ -1467,9 +1591,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     try {
       await _player?.setSubtitleTrack(track);
       if (syncCompleter != null) {
-        // 原生模式必须等待 libmpv tracks 流实际回报新轨道才认定挂载成功（P1-B）。
+        // 原生模式必须等待 libmpv tracks 流实际回报匹配标题的新轨道才认定挂载成功（P1-B）。
         final confirmed = await syncCompleter.future.timeout(
-          const Duration(seconds: 3),
+          externalSyncTimeout,
           onTimeout: () => false,
         );
         if (!confirmed) {
