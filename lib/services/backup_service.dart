@@ -8,7 +8,9 @@ import '../core/constants/app_meta.dart';
 import '../core/security/security_guard.dart';
 import '../data/models/library_models.dart';
 import '../data/models/video_source.dart';
+import '../data/repositories/association_repository.dart';
 import '../data/repositories/library_repository.dart';
+import '../data/repositories/search_history_repository.dart';
 import '../data/repositories/source_repository.dart';
 import 'settings_service.dart';
 
@@ -29,6 +31,9 @@ class BackupImportReport {
     required this.favoritesMerged,
     required this.historyMerged,
     required this.settingsApplied,
+    this.followsMerged = 0,
+    this.associationsMerged = 0,
+    this.searchHistoryMerged = 0,
   });
 
   final int sourcesAdded;
@@ -36,6 +41,9 @@ class BackupImportReport {
   final int favoritesMerged;
   final int historyMerged;
   final bool settingsApplied;
+  final int followsMerged;
+  final int associationsMerged;
+  final int searchHistoryMerged;
 
   String get summary {
     final parts = <String>[
@@ -43,6 +51,9 @@ class BackupImportReport {
       if (sourcesSkipped > 0) '跳过 $sourcesSkipped 个（已存在、旧格式或不安全）',
       '收藏合并 $favoritesMerged 条',
       '历史合并 $historyMerged 条',
+      if (followsMerged > 0) '追更合并 $followsMerged 条',
+      if (associationsMerged > 0) '来源关联 $associationsMerged 条',
+      if (searchHistoryMerged > 0) '搜索历史 $searchHistoryMerged 条',
       if (settingsApplied) '已恢复偏好设置',
     ];
     return '导入完成：${parts.join('，')}。';
@@ -62,6 +73,9 @@ class BackupService {
     required this.favorites,
     required this.history,
     required this.settings,
+    this.follows,
+    this.associations,
+    this.searchHistory,
   });
 
   static const String formatId = 'dingxiaobao-box-backup';
@@ -73,6 +87,9 @@ class BackupService {
   final FavoritesRepository favorites;
   final WatchHistoryRepository history;
   final AppSettingsController settings;
+  final FollowRepository? follows;
+  final AssociationRepository? associations;
+  final SearchHistoryRepository? searchHistory;
 
   Map<String, dynamic> buildBackup({DateTime? now}) => {
         'format': formatId,
@@ -84,6 +101,9 @@ class BackupService {
             .toList(),
         'favorites': favorites.toJsonList(),
         'history': history.toJsonList(),
+        if (follows != null) 'follows': follows!.toJsonList(),
+        if (associations != null) 'associations': associations!.toJsonList(),
+        if (searchHistory != null) 'searchHistory': searchHistory!.toJsonList(),
         'settings': settings.toBackupJson(),
       };
 
@@ -340,7 +360,88 @@ class BackupService {
     }
     final historyMerged = await history.mergeImported(mappedHist);
 
-    // 3) 偏好设置（不含安全开关）。
+    var followsMerged = 0;
+    final followRepo = follows;
+    if (followRepo != null) {
+      final rawFollows = followRepo.decodeList(json['follows']);
+      final mappedFollows = <FollowEntry>[];
+      for (final item in rawFollows) {
+        if (excludedSourceIds.contains(item.sourceId)) continue;
+        final mappedId = sourceIdRemap[item.sourceId] ?? item.sourceId;
+        if (mappedId == item.sourceId) {
+          mappedFollows.add(item);
+        } else {
+          mappedFollows.add(
+            FollowEntry(
+              sourceId: mappedId,
+              sourceName:
+                  sourceRepository.findById(mappedId)?.name ?? item.sourceName,
+              vodId: item.vodId,
+              vodName: item.vodName,
+              pic: item.pic,
+              typeId: item.typeId,
+              typeName: item.typeName,
+              remarks: item.remarks,
+              knownEpisodeCount: item.knownEpisodeCount,
+              latestEpisodeTitle: item.latestEpisodeTitle,
+              latestEpisodeId: item.latestEpisodeId,
+              hasUpdate: item.hasUpdate,
+              lastCheckedAt: item.lastCheckedAt,
+              addedAt: item.addedAt,
+            ),
+          );
+        }
+      }
+      followsMerged = await followRepo.mergeImported(mappedFollows);
+    }
+
+    var associationsMerged = 0;
+    final assocRepo = associations;
+    if (assocRepo != null) {
+      final rawAssoc = assocRepo.decodeList(json['associations']);
+      final mappedAssoc = <SourceAssociation>[];
+      for (final assoc in rawAssoc) {
+        final links = <SourceAssociationLink>[];
+        for (final link in assoc.links) {
+          if (excludedSourceIds.contains(link.sourceId)) continue;
+          final mappedId = sourceIdRemap[link.sourceId] ?? link.sourceId;
+          links.add(
+            SourceAssociationLink(
+              sourceId: mappedId,
+              sourceName:
+                  sourceRepository.findById(mappedId)?.name ?? link.sourceName,
+              vodId: link.vodId,
+              vodName: link.vodName,
+            ),
+          );
+        }
+        if (links.isEmpty) continue;
+        mappedAssoc.add(
+          SourceAssociation(
+            titleKey: assoc.titleKey,
+            displayName: assoc.displayName,
+            links: links,
+            updatedAt: assoc.updatedAt,
+          ),
+        );
+      }
+      associationsMerged = await assocRepo.mergeImported(mappedAssoc);
+    }
+
+    var searchHistoryMerged = 0;
+    final historyRepo = searchHistory;
+    if (historyRepo != null) {
+      final rawSearch = json['searchHistory'];
+      final keywords = <String>[];
+      if (rawSearch is List) {
+        for (final item in rawSearch) {
+          keywords.add(item?.toString() ?? '');
+        }
+      }
+      searchHistoryMerged = await historyRepo.mergeImported(keywords);
+    }
+
+    // 3) 偏好设置（不含安全开关与代理）。
     var settingsApplied = false;
     final rawSettings = json['settings'];
     if (rawSettings is Map) {
@@ -354,6 +455,9 @@ class BackupService {
       favoritesMerged: favoritesMerged,
       historyMerged: historyMerged,
       settingsApplied: settingsApplied,
+      followsMerged: followsMerged,
+      associationsMerged: associationsMerged,
+      searchHistoryMerged: searchHistoryMerged,
     );
   }
 
@@ -379,6 +483,7 @@ class BackupService {
       type: VideoSourceType.standardJson,
       url: url,
       createdAt: source.createdAt,
+      tags: source.tags,
     );
   }
 }

@@ -5,11 +5,18 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../core/security/security_guard.dart';
 import '../../data/models/library_models.dart';
+import '../../data/models/search_models.dart';
 import '../../data/models/video_source.dart';
 import '../../data/models/vod_models.dart';
+import '../../data/repositories/association_repository.dart';
 import '../../data/repositories/library_repository.dart';
+import '../../data/repositories/source_repository.dart';
+import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
+import '../../services/follow_update_service.dart';
 import '../../services/settings_service.dart';
+import '../../services/source_switch_service.dart';
+import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
 import '../widgets/player_viewport.dart';
 import '../widgets/safe_cover_image.dart';
@@ -28,8 +35,16 @@ class VodDetailPage extends StatefulWidget {
     required this.settingsController,
     required this.historyRepository,
     required this.favoritesRepository,
+    this.sourceRepository,
+    this.followRepository,
+    this.associationRepository,
+    this.aggregateSearchService,
+    this.subtitleService,
     this.autoResume = false,
     this.autoPlayOnOpen = true,
+    this.inheritPosition,
+    this.alignEpisodeTitle,
+    this.alignEpisodeIndex,
   });
 
   final VideoSource source;
@@ -39,8 +54,16 @@ class VodDetailPage extends StatefulWidget {
   final AppSettingsController settingsController;
   final WatchHistoryRepository historyRepository;
   final FavoritesRepository favoritesRepository;
+  final SourceRepository? sourceRepository;
+  final FollowRepository? followRepository;
+  final AssociationRepository? associationRepository;
+  final AggregateSearchService? aggregateSearchService;
+  final SubtitleService? subtitleService;
   final bool autoResume;
   final bool autoPlayOnOpen;
+  final Duration? inheritPosition;
+  final String? alignEpisodeTitle;
+  final int? alignEpisodeIndex;
 
   @override
   State<VodDetailPage> createState() => _VodDetailPageState();
@@ -173,7 +196,29 @@ class _VodDetailPageState extends State<VodDetailPage> {
         }
       }
 
-      // 2) 无历史记录时自动播放当前线路第一集可播直链，减少用户二次点击。
+      // 2) 换源进入时按集数/标题对齐，并继承断点进度。
+      if (widget.alignEpisodeTitle != null || widget.alignEpisodeIndex != null) {
+        final aligned = SourceSwitchService.resolveAlignedEpisodeIndex(
+          line: line,
+          currentTitle: widget.alignEpisodeTitle ?? '',
+          currentIndex: widget.alignEpisodeIndex ?? 0,
+        );
+        if (aligned >= 0 &&
+            aligned < line.episodes.length &&
+            line.episodes[aligned].isDirectStream) {
+          unawaited(
+            _selectEpisode(
+              initialLine,
+              aligned,
+              line.episodes[aligned],
+              startPosition: widget.inheritPosition,
+            ),
+          );
+          return;
+        }
+      }
+
+      // 3) 无历史记录时自动播放当前线路第一集可播直链，减少用户二次点击。
       if (widget.autoPlayOnOpen) {
         final firstIdx = line.episodes.indexWhere((ep) => ep.isDirectStream);
         if (firstIdx >= 0) {
@@ -410,6 +455,170 @@ class _VodDetailPageState extends State<VodDetailPage> {
     );
   }
 
+  Future<void> _toggleFollow() async {
+    final repo = widget.followRepository;
+    final detail = _detail;
+    if (repo == null || detail == null) return;
+    final followed = repo.isFollowed(widget.source.id, detail.id);
+    if (followed) {
+      await repo.remove(LibraryKeys.of(widget.source.id, detail.id));
+    } else {
+      await repo.upsert(
+        FollowUpdateService.snapshotFromDetail(
+          sourceId: widget.source.id,
+          sourceName: widget.source.name,
+          detail: detail,
+        ),
+      );
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(followed ? '已取消追更' : '已加入追更'),
+        duration: const Duration(milliseconds: 1400),
+      ),
+    );
+  }
+
+  Future<void> _openSourceSwitch() async {
+    final sources = widget.sourceRepository?.sources ?? const <VideoSource>[];
+    if (sources.length < 2) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先添加至少两个视频源后再换源。')),
+      );
+      return;
+    }
+    final title = _detail?.name ?? widget.summary.name;
+    final switcher = SourceSwitchService(
+      aggregateSearch: widget.aggregateSearchService ??
+          AggregateSearchService(vodService: widget.vodService),
+      associations: widget.associationRepository,
+    );
+
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => const Center(child: CircularProgressIndicator()),
+    );
+
+    List<SourceSwitchCandidate> candidates = const [];
+    try {
+      candidates = await switcher.findCandidates(
+        sources: sources,
+        currentSource: widget.source,
+        title: title,
+        allowLan: widget.settingsController.allowLanSources,
+      );
+    } catch (e) {
+      if (mounted) Navigator.of(context).pop();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('换源检索失败：$e')),
+      );
+      return;
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+
+    final chosen = await showModalBottomSheet<SourceSwitchCandidate>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) {
+        return SafeArea(
+          child: SizedBox(
+            height: 420,
+            child: candidates.isEmpty
+                ? const Center(child: Text('未在其他源找到匹配作品'))
+                : ListView.separated(
+                    itemCount: candidates.length,
+                    separatorBuilder: (_, _) => const Divider(height: 1),
+                    itemBuilder: (context, index) {
+                      final item = candidates[index];
+                      return ListTile(
+                        leading: SizedBox(
+                          width: 42,
+                          height: 58,
+                          child: SafeCoverImage(
+                            url: item.summary.pic,
+                            allowLan:
+                                widget.settingsController.allowLanSources,
+                            fit: BoxFit.cover,
+                            fallback: const ColoredBox(
+                              color: Color(0x22000000),
+                              child: Icon(Icons.movie_outlined, size: 18),
+                            ),
+                          ),
+                        ),
+                        title: Text(item.summary.name),
+                        subtitle: Text(
+                          '${item.source.name}'
+                          '${item.episodeHint.isNotEmpty ? ' · ${item.episodeHint}' : ''}'
+                          ' · 匹配度 ${item.score}',
+                        ),
+                        onTap: () => Navigator.of(context).pop(item),
+                      );
+                    },
+                  ),
+          ),
+        );
+      },
+    );
+    if (chosen == null || !mounted) return;
+
+    await widget.associationRepository?.rememberPair(
+      title: title,
+      a: SourceAssociationLink(
+        sourceId: widget.source.id,
+        sourceName: widget.source.name,
+        vodId: _detail?.id ?? widget.summary.id,
+        vodName: title,
+      ),
+      b: SourceAssociationLink(
+        sourceId: chosen.source.id,
+        sourceName: chosen.source.name,
+        vodId: chosen.summary.id,
+        vodName: chosen.summary.name,
+      ),
+    );
+
+    final playingTitle = (_playingLineIndex != null &&
+            _playingEpisodeIndex != null &&
+            _detail != null)
+        ? _detail!.playSources[_playingLineIndex!]
+            .episodes[_playingEpisodeIndex!].title
+        : (_savedHistory?.episodeTitle ?? '');
+    final playingIndex = _playingEpisodeIndex ?? _savedHistory?.episodeIndex ?? 0;
+    final inherit = widget.playerController.position > Duration.zero
+        ? widget.playerController.position
+        : _savedHistory?.position;
+
+    if (!mounted) return;
+    await Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => VodDetailPage(
+          source: chosen.source,
+          summary: chosen.summary,
+          vodService: widget.vodService,
+          playerController: widget.playerController,
+          settingsController: widget.settingsController,
+          historyRepository: widget.historyRepository,
+          favoritesRepository: widget.favoritesRepository,
+          sourceRepository: widget.sourceRepository,
+          followRepository: widget.followRepository,
+          associationRepository: widget.associationRepository,
+          aggregateSearchService: widget.aggregateSearchService,
+          subtitleService: widget.subtitleService,
+          autoPlayOnOpen: true,
+          inheritPosition: inherit,
+          alignEpisodeTitle: playingTitle,
+          alignEpisodeIndex: playingIndex,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -439,6 +648,28 @@ class _VodDetailPageState extends State<VodDetailPage> {
             overflow: TextOverflow.ellipsis,
           ),
           actions: [
+            IconButton(
+              tooltip: '换源',
+              onPressed: _openSourceSwitch,
+              icon: const Icon(Icons.swap_horiz_rounded),
+            ),
+            if (widget.followRepository != null)
+              ListenableBuilder(
+                listenable: widget.followRepository!,
+                builder: (context, _) {
+                  final followed = widget.followRepository!
+                      .isFollowed(widget.source.id, vodId);
+                  return IconButton(
+                    tooltip: followed ? '取消追更' : '加入追更',
+                    onPressed: _toggleFollow,
+                    icon: Icon(
+                      followed
+                          ? Icons.notifications_active_rounded
+                          : Icons.notifications_none_rounded,
+                    ),
+                  );
+                },
+              ),
             ListenableBuilder(
               listenable: widget.favoritesRepository,
               builder: (context, _) {
@@ -491,6 +722,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                         videoKey: _videoKey,
                         playerController: widget.playerController,
                         settingsController: widget.settingsController,
+                        subtitleService: widget.subtitleService,
                         statusOverride: _episodeHint,
                         onPreviousEpisode:
                             hasPrev ? () => _playAdjacent(-1) : null,

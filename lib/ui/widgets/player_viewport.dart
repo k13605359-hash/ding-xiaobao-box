@@ -1,11 +1,15 @@
 import 'dart:async';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
+import '../../services/subtitle_service.dart';
+import 'picked_file.dart';
 
 /// 格式化播放时间（mm:ss 或 hh:mm:ss）。
 String formatPlaybackDuration(Duration d) {
@@ -46,6 +50,7 @@ class PlayerViewport extends StatefulWidget {
     this.emptyHint = '请选择剧集开始播放',
     this.onPreviousEpisode,
     this.onNextEpisode,
+    this.subtitleService,
   });
 
   final GlobalKey<VideoState> videoKey;
@@ -55,6 +60,7 @@ class PlayerViewport extends StatefulWidget {
   final String emptyHint;
   final VoidCallback? onPreviousEpisode;
   final VoidCallback? onNextEpisode;
+  final SubtitleService? subtitleService;
 
   @override
   State<PlayerViewport> createState() => _PlayerViewportState();
@@ -110,6 +116,180 @@ class _PlayerViewportState extends State<PlayerViewport> {
     final next = (widget.playerController.volume + delta).clamp(0.0, 100.0);
     await widget.playerController.setVolume(next);
     _showOsd('音量 ${next.round()}%');
+  }
+
+  Future<void> _openSubtitleSheet() async {
+    final player = widget.playerController;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: ListenableBuilder(
+            listenable: player,
+            builder: (context, _) {
+              final tracks = player.subtitleTracks;
+              return ListView(
+                shrinkWrap: true,
+                children: [
+                  SwitchListTile(
+                    title: const Text('显示字幕'),
+                    value: player.subtitlesEnabled,
+                    onChanged: (v) => player.setSubtitlesEnabled(v),
+                  ),
+                  ListTile(
+                    title: const Text('关闭字幕'),
+                    trailing: player.selectedSubtitle.id == 'no'
+                        ? const Icon(Icons.check_rounded)
+                        : null,
+                    onTap: () => player.selectSubtitleTrack(SubtitleTrack.no()),
+                  ),
+                  ListTile(
+                    title: const Text('自动选择内置字幕'),
+                    onTap: () =>
+                        player.selectSubtitleTrack(SubtitleTrack.auto()),
+                  ),
+                  for (final track in tracks)
+                    ListTile(
+                      title: Text(
+                        (track.title?.trim().isNotEmpty ?? false)
+                            ? track.title!
+                            : (track.language ?? '字幕轨 ${track.id}'),
+                      ),
+                      subtitle: track.language == null
+                          ? null
+                          : Text(track.language!),
+                      trailing: player.selectedSubtitle.id == track.id
+                          ? const Icon(Icons.check_rounded)
+                          : null,
+                      onTap: () => player.selectSubtitleTrack(track),
+                    ),
+                  const Divider(),
+                  ListTile(
+                    leading: const Icon(Icons.link_rounded),
+                    title: const Text('加载远程字幕（WebVTT / SRT）'),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      unawaited(_loadRemoteSubtitle());
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.file_open_outlined),
+                    title: const Text('导入本地字幕文件'),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      unawaited(_loadLocalSubtitle());
+                    },
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                    child: Wrap(
+                      spacing: 8,
+                      children: [
+                        const Text('字幕大小'),
+                        for (final size in const [16.0, 22.0, 28.0])
+                          ChoiceChip(
+                            label: Text(
+                              size <= 16
+                                  ? '小'
+                                  : size >= 28
+                                      ? '大'
+                                      : '中',
+                            ),
+                            selected: (widget.settingsController
+                                        .subtitleFontSize -
+                                    size)
+                                .abs() <
+                                0.1,
+                            onSelected: (_) => widget.settingsController
+                                .setSubtitleFontSize(size),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _loadRemoteSubtitle() async {
+    final controller = TextEditingController();
+    final url = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('加载远程字幕'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: '字幕地址（http/https）',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
+            child: const Text('加载'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (url == null || url.isEmpty) return;
+    try {
+      final service = widget.subtitleService ?? SubtitleService();
+      final vtt = await service.loadRemote(
+        url,
+        allowLan: widget.settingsController.allowLanSources,
+      );
+      await widget.playerController.loadExternalSubtitleData(
+        vtt,
+        title: '远程字幕',
+      );
+      _showOsd('已加载远程字幕');
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('字幕加载失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _loadLocalSubtitle() async {
+    try {
+      const group = XTypeGroup(
+        label: '字幕文件',
+        extensions: ['vtt', 'srt'],
+      );
+      final file = await openFile(acceptedTypeGroups: const [group]);
+      if (file == null) return;
+      final bytes = await readPickedFile(file, maxBytes: 2 * 1024 * 1024);
+      if (bytes == null) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('字幕文件超过 2 MB 安全上限。')),
+        );
+        return;
+      }
+      final service = widget.subtitleService ?? SubtitleService();
+      final vtt = service.loadFromBytes(bytes);
+      await widget.playerController.loadExternalSubtitleData(
+        vtt,
+        title: file.name,
+      );
+      _showOsd('已加载本地字幕');
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('字幕导入失败：$e')),
+      );
+    }
   }
 
   Future<void> _toggleMute() async {
@@ -303,6 +483,15 @@ class _PlayerViewportState extends State<PlayerViewport> {
                             child: Video(
                               key: widget.videoKey,
                               controller: videoController,
+                              subtitleViewConfiguration:
+                                  SubtitleViewConfiguration(
+                                style: TextStyle(
+                                  fontSize: widget
+                                      .settingsController.subtitleFontSize,
+                                  color: Colors.white,
+                                  backgroundColor: const Color(0xaa000000),
+                                ),
+                              ),
                             ),
                           ),
                         )
@@ -431,6 +620,16 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     ),
                     const SizedBox(width: 8),
                     _buildSpeedControlButton(overlayStyle: false),
+                    IconButton(
+                      tooltip: '字幕',
+                      color: Colors.white,
+                      onPressed: _openSubtitleSheet,
+                      icon: Icon(
+                        player.subtitlesEnabled
+                            ? Icons.closed_caption_rounded
+                            : Icons.closed_caption_disabled_rounded,
+                      ),
+                    ),
                     if (widget.onPreviousEpisode != null)
                       IconButton(
                         tooltip: '上一集（P）',

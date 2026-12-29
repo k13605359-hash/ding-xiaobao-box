@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../data/models/library_models.dart';
+import '../../data/models/search_models.dart';
 import '../../data/models/video_source.dart';
 import '../../data/models/vod_models.dart';
+import '../../data/repositories/association_repository.dart';
 import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/source_repository.dart';
+import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
@@ -27,6 +32,8 @@ class BrowsePage extends StatefulWidget {
     required this.playerController,
     required this.historyRepository,
     required this.favoritesRepository,
+    this.followRepository,
+    this.associationRepository,
     required this.onOpenSources,
     required this.onOpenBatchImport,
     required this.onOpenHistory,
@@ -39,6 +46,8 @@ class BrowsePage extends StatefulWidget {
   final AppPlayerController playerController;
   final WatchHistoryRepository historyRepository;
   final FavoritesRepository favoritesRepository;
+  final FollowRepository? followRepository;
+  final AssociationRepository? associationRepository;
   final VoidCallback onOpenSources;
   final VoidCallback onOpenBatchImport;
   final VoidCallback onOpenHistory;
@@ -61,6 +70,10 @@ class _BrowsePageState extends State<BrowsePage> {
   bool _loading = false;
   bool _loadingMore = false;
   String? _errorMessage;
+  String? _homeTagFilter;
+  bool _crossSourceMode = false;
+  List<AggregatedSearchHit> _crossSourceItems = const [];
+  bool _crossSourceLoading = false;
 
   @override
   void initState() {
@@ -208,6 +221,9 @@ class _BrowsePageState extends State<BrowsePage> {
           settingsController: widget.settingsController,
           historyRepository: widget.historyRepository,
           favoritesRepository: widget.favoritesRepository,
+          sourceRepository: widget.sourceRepository,
+          followRepository: widget.followRepository,
+          associationRepository: widget.associationRepository,
           autoResume: autoResume,
         ),
       ),
@@ -247,6 +263,107 @@ class _BrowsePageState extends State<BrowsePage> {
       SnackBar(
         content: Text(added ? '已加入收藏夹' : '已取消收藏'),
         duration: const Duration(milliseconds: 1300),
+      ),
+    );
+  }
+
+  Future<void> _loadCrossSourceLatest() async {
+    final sources = _homeTagFilter == null
+        ? widget.sourceRepository.sources
+        : widget.sourceRepository.sourcesWithTag(_homeTagFilter);
+    if (sources.isEmpty) return;
+    setState(() {
+      _crossSourceMode = true;
+      _crossSourceLoading = true;
+    });
+    final hits = <SearchSourceHit>[];
+    var cursor = 0;
+    Future<void> worker() async {
+      while (true) {
+        final idx = cursor;
+        if (idx >= sources.length) return;
+        cursor += 1;
+        final source = sources[idx];
+        try {
+          final page = await widget.vodService.fetchPage(
+            source,
+            page: 1,
+            allowLan: widget.settingsController.allowLanSources,
+          );
+          for (final item in page.items.take(8)) {
+            hits.add(
+              SearchSourceHit(
+                source: source,
+                summary: item,
+                lineCount: AggregateSearchService.countPlayLines(item.playFrom),
+              ),
+            );
+          }
+        } catch (_) {}
+      }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < 4 && i < sources.length; i++) worker(),
+    ]);
+    if (!mounted) return;
+    setState(() {
+      _crossSourceItems = AggregateSearchService.aggregateHits(
+        hits,
+        keyword: '',
+      );
+      _crossSourceLoading = false;
+    });
+  }
+
+  Widget _buildHomeExploreBar(ThemeData theme, ColorScheme colorScheme) {
+    final tags = widget.sourceRepository.allTags;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              ActionChip(
+                avatar: const Icon(Icons.hub_outlined, size: 16),
+                label: Text(_crossSourceMode ? '返回当前源' : '跨源最新'),
+                onPressed: () {
+                  if (_crossSourceMode) {
+                    setState(() {
+                      _crossSourceMode = false;
+                      _crossSourceItems = const [];
+                    });
+                    return;
+                  }
+                  unawaited(_loadCrossSourceLatest());
+                },
+              ),
+              if (tags.isNotEmpty)
+                FilterChip(
+                  label: const Text('全部标签'),
+                  selected: _homeTagFilter == null,
+                  onSelected: (_) => setState(() => _homeTagFilter = null),
+                ),
+              for (final tag in tags)
+                FilterChip(
+                  label: Text(tag),
+                  selected: _homeTagFilter == tag,
+                  onSelected: (_) {
+                    setState(() => _homeTagFilter = tag);
+                    final matched =
+                        widget.sourceRepository.sourcesWithTag(tag);
+                    if (matched.isNotEmpty) {
+                      widget.settingsController
+                          .setActiveSourceId(matched.first.id);
+                    }
+                  },
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -602,6 +719,7 @@ class _BrowsePageState extends State<BrowsePage> {
                         ),
                       ),
                     _buildContinueWatchingStrip(theme, colorScheme, allowLan),
+                    _buildHomeExploreBar(theme, colorScheme),
                     Row(
                       children: [
                         Expanded(
@@ -672,7 +790,44 @@ class _BrowsePageState extends State<BrowsePage> {
                 ),
               ),
             ),
-            if (_loading)
+            if (_crossSourceMode)
+              _crossSourceLoading
+                  ? const SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  : _crossSourceItems.isEmpty
+                      ? const SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Center(child: Text('跨源暂无最新内容')),
+                        )
+                      : SliverPadding(
+                          padding: EdgeInsets.symmetric(horizontal: hPad),
+                          sliver: SliverGrid(
+                            gridDelegate:
+                                const SliverGridDelegateWithMaxCrossAxisExtent(
+                              maxCrossAxisExtent: 190,
+                              childAspectRatio: 0.67,
+                              crossAxisSpacing: 14,
+                              mainAxisSpacing: 14,
+                            ),
+                            delegate: SliverChildBuilderDelegate(
+                              (context, index) {
+                                final hit = _crossSourceItems[index];
+                                return VodPosterCard(
+                                  item: hit.toSummary(),
+                                  allowLan: allowLan,
+                                  onTap: () => _openDetail(
+                                    hit.primary.source,
+                                    hit.primary.summary,
+                                  ),
+                                );
+                              },
+                              childCount: _crossSourceItems.length,
+                            ),
+                          ),
+                        )
+            else if (_loading)
               const SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(child: CircularProgressIndicator()),

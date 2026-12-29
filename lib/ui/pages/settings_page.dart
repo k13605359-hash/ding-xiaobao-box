@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/constants/app_meta.dart';
 import '../../core/network/cover_image_loader.dart';
+import '../../core/network/proxy_config.dart';
 import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/source_repository.dart';
 import '../../services/app_player_controller.dart';
@@ -476,6 +477,18 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 14),
 
+                    // 3.5 网络代理
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: _ProxySettingsCard(
+                          settings: settings,
+                          playerController: widget.playerController,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
                     // 4. 单文件 JSON 备份导入导出
                     Card(
                       child: Padding(
@@ -749,6 +762,140 @@ class _SettingsPageState extends State<SettingsPage> {
           );
         },
       ),
+    );
+  }
+}
+
+class _ProxySettingsCard extends StatefulWidget {
+  const _ProxySettingsCard({
+    required this.settings,
+    required this.playerController,
+  });
+
+  final AppSettingsController settings;
+  final AppPlayerController playerController;
+
+  @override
+  State<_ProxySettingsCard> createState() => _ProxySettingsCardState();
+}
+
+class _ProxySettingsCardState extends State<_ProxySettingsCard> {
+  late final TextEditingController _hostController =
+      TextEditingController(text: widget.settings.proxy.host);
+  late final TextEditingController _portController = TextEditingController(
+    text: widget.settings.proxy.port > 0
+        ? widget.settings.proxy.port.toString()
+        : '',
+  );
+
+  @override
+  void dispose() {
+    _hostController.dispose();
+    _portController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _apply(NetworkProxyMode mode) async {
+    final next = NetworkProxySettings(
+      mode: mode,
+      host: _hostController.text,
+      port: int.tryParse(_portController.text.trim()) ?? 0,
+    );
+    if (mode == NetworkProxyMode.custom &&
+        (NetworkProxySettings.sanitizeHost(next.host).isEmpty ||
+            NetworkProxySettings.sanitizePort(next.port) == 0)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请填写有效的代理主机与端口（1–65535）。')),
+      );
+      return;
+    }
+    await widget.settings.setProxy(next);
+    await widget.playerController.applyNetworkProxy();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('代理设置已保存并立即生效。')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final proxy = widget.settings.proxy;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '网络代理',
+          style: theme.textTheme.titleMedium?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '接口、封面与播放拉流共用此配置。安全校验（协议白名单、DNS 内网拦截、重定向复检）始终生效。',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            ChoiceChip(
+              label: const Text('跟随系统'),
+              selected: proxy.mode == NetworkProxyMode.system,
+              onSelected: (_) => _apply(NetworkProxyMode.system),
+            ),
+            ChoiceChip(
+              label: const Text('自定义 HTTP(S)'),
+              selected: proxy.mode == NetworkProxyMode.custom,
+              onSelected: (_) => _apply(NetworkProxyMode.custom),
+            ),
+            ChoiceChip(
+              label: const Text('关闭代理'),
+              selected: proxy.mode == NetworkProxyMode.off,
+              onSelected: (_) => _apply(NetworkProxyMode.off),
+            ),
+          ],
+        ),
+        if (proxy.mode == NetworkProxyMode.custom) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  controller: _hostController,
+                  decoration: const InputDecoration(
+                    labelText: '代理主机',
+                    hintText: '127.0.0.1 或 proxy.example.com',
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextField(
+                  controller: _portController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '端口',
+                    hintText: '7890',
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilledButton.tonal(
+              onPressed: () => _apply(NetworkProxyMode.custom),
+              child: const Text('保存自定义代理'),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

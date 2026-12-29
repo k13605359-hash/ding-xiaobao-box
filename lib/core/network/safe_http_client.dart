@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import '../constants/app_meta.dart';
 import '../security/log_sanitizer.dart';
 import '../security/security_guard.dart';
+import 'proxy_config.dart';
 
 /// DNS 解析函数签名（便于测试注入）。
 typedef HostLookup = Future<List<InternetAddress>> Function(String host);
@@ -177,6 +178,7 @@ class SafeHttpClient {
 
       final client = _httpClientFactory();
       try {
+        _applyProxy(client);
         final remainingForConn = _remainingTime(deadline);
         client.connectionTimeout = remainingForConn;
 
@@ -268,6 +270,15 @@ class SafeHttpClient {
     }
 
     throw SafeHttpException('重定向次数超过上限（最多 $maxRedirects 次）。');
+  }
+
+  /// 将当前代理配置写入 HttpClient；测试 Fake 客户端忽略不支持的 setter。
+  static void _applyProxy(HttpClient client) {
+    try {
+      client.findProxy = NetworkProxyRuntime.findProxy;
+    } catch (_) {
+      // 单测 FakeHttpClient 未实现 findProxy 时保持直连，不影响安全校验路径。
+    }
   }
 
   static bool _isRedirectStatus(int code) {

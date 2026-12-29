@@ -23,6 +23,13 @@ abstract final class AppMeta {
       'app_ignored_update_version_v1';
   static const String lastUpdateCheckMsPrefsKey =
       'app_last_update_check_ms_v1';
+  static const String searchHistoryPrefsKey = 'search_history_v1';
+  static const String followsPrefsKey = 'follows_v1';
+  static const String associationsPrefsKey = 'source_associations_v1';
+  static const String proxyModePrefsKey = 'network_proxy_mode_v1';
+  static const String proxyHostPrefsKey = 'network_proxy_host_v1';
+  static const String proxyPortPrefsKey = 'network_proxy_port_v1';
+  static const String subtitleFontSizePrefsKey = 'player_subtitle_font_v1';
 
   static const String repoOwner = 'k13605359-hash';
   static const String repoName = 'ding-xiaobao-box';

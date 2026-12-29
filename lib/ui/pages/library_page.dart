@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../data/models/library_models.dart';
 import '../../data/models/vod_models.dart';
+import '../../data/repositories/association_repository.dart';
 import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/source_repository.dart';
+import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
+import '../../services/follow_update_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
 import '../widgets/player_viewport.dart';
@@ -12,7 +17,7 @@ import '../widgets/safe_cover_image.dart';
 import 'vod_detail_page.dart';
 
 /// 个人片库标签页。
-enum LibraryTab { history, favorites }
+enum LibraryTab { history, favorites, follows }
 
 /// 个人片库页（由「我」入口进入）：集中管理「观看历史（断点续播）」与「我的收藏」。
 class LibraryPage extends StatefulWidget {
@@ -24,6 +29,10 @@ class LibraryPage extends StatefulWidget {
     required this.playerController,
     required this.historyRepository,
     required this.favoritesRepository,
+    this.followRepository,
+    this.followUpdateService,
+    this.associationRepository,
+    this.aggregateSearchService,
     this.initialTab = LibraryTab.history,
   });
 
@@ -33,6 +42,10 @@ class LibraryPage extends StatefulWidget {
   final AppPlayerController playerController;
   final WatchHistoryRepository historyRepository;
   final FavoritesRepository favoritesRepository;
+  final FollowRepository? followRepository;
+  final FollowUpdateService? followUpdateService;
+  final AssociationRepository? associationRepository;
+  final AggregateSearchService? aggregateSearchService;
   final LibraryTab initialTab;
 
   @override
@@ -41,6 +54,36 @@ class LibraryPage extends StatefulWidget {
 
 class _LibraryPageState extends State<LibraryPage> {
   late LibraryTab _tab = widget.initialTab;
+  bool _selectingHistory = false;
+  final Set<String> _selectedHistoryKeys = {};
+  bool _checkingFollows = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.followUpdateService != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_checkFollows(silent: true));
+      });
+    }
+  }
+
+  Future<void> _checkFollows({bool silent = false}) async {
+    final service = widget.followUpdateService;
+    if (service == null || _checkingFollows) return;
+    setState(() => _checkingFollows = true);
+    try {
+      final report = await service.checkAll(
+        allowLan: widget.settingsController.allowLanSources,
+      );
+      if (!mounted || silent) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(report.summary)),
+      );
+    } finally {
+      if (mounted) setState(() => _checkingFollows = false);
+    }
+  }
 
   void _openItem({
     required String sourceId,
@@ -65,6 +108,10 @@ class _LibraryPageState extends State<LibraryPage> {
           settingsController: widget.settingsController,
           historyRepository: widget.historyRepository,
           favoritesRepository: widget.favoritesRepository,
+          sourceRepository: widget.sourceRepository,
+          followRepository: widget.followRepository,
+          associationRepository: widget.associationRepository,
+          aggregateSearchService: widget.aggregateSearchService,
           autoResume: autoResume,
         ),
       ),
@@ -105,17 +152,39 @@ class _LibraryPageState extends State<LibraryPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(_tab == LibraryTab.history ? '观看历史' : '我的收藏'),
+        title: Text(
+          _tab == LibraryTab.history
+              ? '观看历史'
+              : _tab == LibraryTab.favorites
+                  ? '我的收藏'
+                  : '追更',
+        ),
+        actions: [
+          if (_tab == LibraryTab.follows)
+            IconButton(
+              tooltip: '检查更新',
+              onPressed: _checkingFollows ? null : () => _checkFollows(),
+              icon: _checkingFollows
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded),
+            ),
+        ],
       ),
       body: ListenableBuilder(
         listenable: Listenable.merge([
           widget.historyRepository,
           widget.favoritesRepository,
           widget.settingsController,
+          if (widget.followRepository != null) widget.followRepository!,
         ]),
         builder: (context, _) {
           final historyItems = widget.historyRepository.items;
           final favoriteItems = widget.favoritesRepository.items;
+          final followItems = widget.followRepository?.items ?? const <FollowEntry>[];
           final allowLan = widget.settingsController.allowLanSources;
 
           return Padding(
@@ -128,22 +197,39 @@ class _LibraryPageState extends State<LibraryPage> {
                   children: [
                     Align(
                       alignment: Alignment.centerLeft,
-                      child: SegmentedButton<LibraryTab>(
-                        segments: [
-                          ButtonSegment(
-                            value: LibraryTab.history,
-                            icon: const Icon(Icons.history_rounded, size: 18),
-                            label: Text('观看历史 (${historyItems.length})'),
-                          ),
-                          ButtonSegment(
-                            value: LibraryTab.favorites,
-                            icon: const Icon(Icons.favorite_rounded, size: 18),
-                            label: Text('我的收藏 (${favoriteItems.length})'),
-                          ),
-                        ],
-                        selected: {_tab},
-                        onSelectionChanged: (sel) =>
-                            setState(() => _tab = sel.first),
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SegmentedButton<LibraryTab>(
+                          segments: [
+                            ButtonSegment(
+                              value: LibraryTab.history,
+                              icon: const Icon(Icons.history_rounded, size: 18),
+                              label: Text('观看历史 (${historyItems.length})'),
+                            ),
+                            ButtonSegment(
+                              value: LibraryTab.favorites,
+                              icon: const Icon(Icons.favorite_rounded, size: 18),
+                              label: Text('我的收藏 (${favoriteItems.length})'),
+                            ),
+                            if (widget.followRepository != null)
+                              ButtonSegment(
+                                value: LibraryTab.follows,
+                                icon: Badge(
+                                  isLabelVisible: followItems
+                                      .any((e) => e.hasUpdate),
+                                  smallSize: 8,
+                                  child: const Icon(
+                                    Icons.notifications_outlined,
+                                    size: 18,
+                                  ),
+                                ),
+                                label: Text('追更 (${followItems.length})'),
+                              ),
+                          ],
+                          selected: {_tab},
+                          onSelectionChanged: (sel) =>
+                              setState(() => _tab = sel.first),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 14),
@@ -152,6 +238,16 @@ class _LibraryPageState extends State<LibraryPage> {
                         child: _buildHistoryView(
                           context,
                           historyItems,
+                          allowLan,
+                          theme,
+                          colorScheme,
+                        ),
+                      )
+                    else if (_tab == LibraryTab.follows)
+                      Expanded(
+                        child: _buildFollowsView(
+                          context,
+                          followItems,
                           allowLan,
                           theme,
                           colorScheme,
@@ -229,6 +325,35 @@ class _LibraryPageState extends State<LibraryPage> {
             ),
             const SizedBox(width: 8),
             TextButton.icon(
+              onPressed: () => setState(() {
+                _selectingHistory = !_selectingHistory;
+                if (!_selectingHistory) _selectedHistoryKeys.clear();
+              }),
+              icon: Icon(
+                _selectingHistory
+                    ? Icons.close_rounded
+                    : Icons.checklist_rounded,
+                size: 18,
+              ),
+              label: Text(_selectingHistory ? '取消多选' : '多选'),
+            ),
+            if (_selectingHistory)
+              TextButton.icon(
+                onPressed: _selectedHistoryKeys.isEmpty
+                    ? null
+                    : () async {
+                        await widget.historyRepository
+                            .removeMany(_selectedHistoryKeys);
+                        if (!mounted) return;
+                        setState(() {
+                          _selectedHistoryKeys.clear();
+                          _selectingHistory = false;
+                        });
+                      },
+                icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                label: Text('删除所选 (${_selectedHistoryKeys.length})'),
+              ),
+            TextButton.icon(
               onPressed: () => _confirmClear(
                 title: '清空观看历史',
                 content: '确定要清空全部 ${items.length} 条观看历史吗？此操作不可撤销。',
@@ -249,12 +374,24 @@ class _LibraryPageState extends State<LibraryPage> {
               return _HistoryCard(
                 entry: entry,
                 allowLan: allowLan,
-                onTap: () => _openItem(
-                  sourceId: entry.sourceId,
-                  sourceName: entry.sourceName,
-                  summary: entry.toSummary(),
-                  autoResume: true,
-                ),
+                selecting: _selectingHistory,
+                selected: _selectedHistoryKeys.contains(entry.key),
+                onTap: () {
+                  if (_selectingHistory) {
+                    setState(() {
+                      if (!_selectedHistoryKeys.add(entry.key)) {
+                        _selectedHistoryKeys.remove(entry.key);
+                      }
+                    });
+                    return;
+                  }
+                  _openItem(
+                    sourceId: entry.sourceId,
+                    sourceName: entry.sourceName,
+                    summary: entry.toSummary(),
+                    autoResume: true,
+                  );
+                },
                 onDelete: () => widget.historyRepository.remove(entry.key),
               );
             },
@@ -355,6 +492,90 @@ class _LibraryPageState extends State<LibraryPage> {
       ],
     );
   }
+
+  Widget _buildFollowsView(
+    BuildContext context,
+    List<FollowEntry> items,
+    bool allowLan,
+    ThemeData theme,
+    ColorScheme colorScheme,
+  ) {
+    if (items.isEmpty) {
+      return Center(
+        child: Text(
+          '还没有追更作品。在详情页点击铃铛即可加入，进入片库时会自动检查新集。',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      itemCount: items.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 10),
+      itemBuilder: (context, index) {
+        final entry = items[index];
+        return Card(
+          child: ListTile(
+            leading: SizedBox(
+              width: 42,
+              height: 58,
+              child: SafeCoverImage(
+                url: entry.pic,
+                allowLan: allowLan,
+                fit: BoxFit.cover,
+                fallback: const Icon(Icons.movie_outlined),
+              ),
+            ),
+            title: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    entry.vodName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (entry.hasUpdate)
+                  Container(
+                    width: 8,
+                    height: 8,
+                    margin: const EdgeInsets.only(left: 6),
+                    decoration: BoxDecoration(
+                      color: colorScheme.error,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+              ],
+            ),
+            subtitle: Text(
+              [
+                entry.sourceName,
+                if (entry.remarks.isNotEmpty) entry.remarks,
+                if (entry.knownEpisodeCount > 0) '已知 ${entry.knownEpisodeCount} 集',
+                if (entry.hasUpdate) '有新集',
+              ].join(' · '),
+            ),
+            trailing: IconButton(
+              tooltip: '取消追更',
+              onPressed: () => widget.followRepository?.remove(entry.key),
+              icon: const Icon(Icons.close_rounded),
+            ),
+            onTap: () {
+              unawaited(widget.followRepository?.markSeen(entry.key));
+              _openItem(
+                sourceId: entry.sourceId,
+                sourceName: entry.sourceName,
+                summary: entry.toSummary(),
+                autoResume: true,
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _HistoryCard extends StatelessWidget {
@@ -363,12 +584,16 @@ class _HistoryCard extends StatelessWidget {
     required this.allowLan,
     required this.onTap,
     required this.onDelete,
+    this.selecting = false,
+    this.selected = false,
   });
 
   final WatchHistoryEntry entry;
   final bool allowLan;
   final VoidCallback onTap;
   final VoidCallback onDelete;
+  final bool selecting;
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
@@ -396,6 +621,18 @@ class _HistoryCard extends StatelessWidget {
           padding: const EdgeInsets.all(10),
           child: Row(
             children: [
+              if (selecting)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Icon(
+                    selected
+                        ? Icons.check_circle_rounded
+                        : Icons.radio_button_unchecked_rounded,
+                    color: selected
+                        ? Theme.of(context).colorScheme.primary
+                        : Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: SafeCoverImage(

@@ -312,11 +312,13 @@ class VodService {
     String baseUrl,
     Map<String, String> params, {
     required bool allowLan,
+    Duration? timeout,
   }) async {
     final uri = StandardVodParser.buildRequestUri(baseUrl, params);
     final response = await _httpClient.getText(
       uri.toString(),
       allowLan: allowLan,
+      timeout: timeout ?? SafeHttpClient.defaultTimeout,
     );
     return StandardVodParser.parseResponse(
       response.body,

@@ -41,6 +41,40 @@ class SourceRepository extends ChangeNotifier {
   Set<String> get existingUrlKeys =>
       _sources.map((s) => VideoSource.normalizedUrlKey(s.url)).toSet();
 
+  /// 全部已用标签（按出现顺序去重）。
+  List<String> get allTags {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final source in _sources) {
+      for (final tag in source.tags) {
+        if (seen.add(tag.toLowerCase())) {
+          result.add(tag);
+        }
+      }
+    }
+    return List<String>.unmodifiable(result);
+  }
+
+  List<VideoSource> sourcesWithTag(String? tag) {
+    final needle = tag?.trim() ?? '';
+    if (needle.isEmpty) return sources;
+    return _sources
+        .where(
+          (s) => s.tags.any((t) => t.toLowerCase() == needle.toLowerCase()),
+        )
+        .toList(growable: false);
+  }
+
+  Future<void> setSourceTags(String sourceId, Iterable<String> tags) async {
+    final idx = _sources.indexWhere((s) => s.id == sourceId);
+    if (idx == -1) return;
+    _sources[idx] = _sources[idx].copyWith(
+      tags: VideoSource.normalizeTags(tags),
+    );
+    notifyListeners();
+    await _persist();
+  }
+
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(AppMeta.sourcesPrefsKey);

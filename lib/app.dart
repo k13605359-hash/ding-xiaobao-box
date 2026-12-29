@@ -8,11 +8,16 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/constants/app_meta.dart';
+import 'data/repositories/association_repository.dart';
 import 'data/repositories/library_repository.dart';
+import 'data/repositories/search_history_repository.dart';
 import 'data/repositories/source_repository.dart';
+import 'services/aggregate_search_service.dart';
 import 'services/app_player_controller.dart';
 import 'services/backup_service.dart';
+import 'services/follow_update_service.dart';
 import 'services/settings_service.dart';
+import 'services/subtitle_service.dart';
 import 'services/update_service.dart';
 import 'services/vod_service.dart';
 import 'ui/shell/adaptive_home_shell.dart';
@@ -47,7 +52,20 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
   late final WatchHistoryRepository _historyRepository =
       WatchHistoryRepository();
   late final FavoritesRepository _favoritesRepository = FavoritesRepository();
+  late final FollowRepository _followRepository = FollowRepository();
+  late final SearchHistoryRepository _searchHistoryRepository =
+      SearchHistoryRepository();
+  late final AssociationRepository _associationRepository =
+      AssociationRepository();
   late final VodService _vodService = widget.vodService ?? VodService();
+  late final AggregateSearchService _aggregateSearchService =
+      AggregateSearchService(vodService: _vodService);
+  late final FollowUpdateService _followUpdateService = FollowUpdateService(
+    vodService: _vodService,
+    follows: _followRepository,
+    sources: _sourceRepository,
+  );
+  late final SubtitleService _subtitleService = SubtitleService();
   late final bool _ownsUpdateService = widget.updateService == null;
   late final UpdateService _updateService =
       widget.updateService ?? UpdateService();
@@ -59,6 +77,9 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
     favorites: _favoritesRepository,
     history: _historyRepository,
     settings: _settingsController,
+    follows: _followRepository,
+    associations: _associationRepository,
+    searchHistory: _searchHistoryRepository,
   );
 
   @override
@@ -73,6 +94,9 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       _sourceRepository.load(),
       _historyRepository.load(),
       _favoritesRepository.load(),
+      _followRepository.load(),
+      _searchHistoryRepository.load(),
+      _associationRepository.load(),
     ]);
     final activeId = _settingsController.activeSourceId;
     if (_sourceRepository.sources.isEmpty) {
@@ -85,15 +109,25 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       );
     }
     await _playerController.setRate(_settingsController.playbackSpeed);
+    await _playerController.applyNetworkProxy();
+    _settingsController.addListener(_onSettingsChanged);
+  }
+
+  void _onSettingsChanged() {
+    unawaited(_playerController.applyNetworkProxy());
   }
 
   @override
   void dispose() {
+    _settingsController.removeListener(_onSettingsChanged);
     unawaited(_playerController.disposeOnce());
     _settingsController.dispose();
     _sourceRepository.dispose();
     _historyRepository.dispose();
     _favoritesRepository.dispose();
+    _followRepository.dispose();
+    _searchHistoryRepository.dispose();
+    _associationRepository.dispose();
     if (_ownsUpdateService) {
       _updateService.dispose();
     }
@@ -130,6 +164,12 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
                   playerController: _playerController,
                   historyRepository: _historyRepository,
                   favoritesRepository: _favoritesRepository,
+                  followRepository: _followRepository,
+                  searchHistoryRepository: _searchHistoryRepository,
+                  associationRepository: _associationRepository,
+                  aggregateSearchService: _aggregateSearchService,
+                  followUpdateService: _followUpdateService,
+                  subtitleService: _subtitleService,
                   backupService: _backupService,
                   updateService: _updateService,
                   enableAutoUpdateCheck: widget.enableAutoUpdateCheck ??

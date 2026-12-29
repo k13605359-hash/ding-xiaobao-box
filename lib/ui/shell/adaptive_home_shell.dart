@@ -3,11 +3,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../data/models/video_source.dart';
+import '../../data/repositories/association_repository.dart';
 import '../../data/repositories/library_repository.dart';
+import '../../data/repositories/search_history_repository.dart';
 import '../../data/repositories/source_repository.dart';
+import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/backup_service.dart';
+import '../../services/follow_update_service.dart';
 import '../../services/settings_service.dart';
+import '../../services/subtitle_service.dart';
 import '../../services/update_service.dart';
 import '../../services/vod_service.dart';
 import '../pages/browse_page.dart';
@@ -33,6 +38,12 @@ class AdaptiveHomeShell extends StatefulWidget {
     required this.playerController,
     required this.historyRepository,
     required this.favoritesRepository,
+    required this.followRepository,
+    required this.searchHistoryRepository,
+    required this.associationRepository,
+    required this.aggregateSearchService,
+    required this.followUpdateService,
+    required this.subtitleService,
     required this.backupService,
     required this.updateService,
     this.enableAutoUpdateCheck = true,
@@ -44,6 +55,12 @@ class AdaptiveHomeShell extends StatefulWidget {
   final AppPlayerController playerController;
   final WatchHistoryRepository historyRepository;
   final FavoritesRepository favoritesRepository;
+  final FollowRepository followRepository;
+  final SearchHistoryRepository searchHistoryRepository;
+  final AssociationRepository associationRepository;
+  final AggregateSearchService aggregateSearchService;
+  final FollowUpdateService followUpdateService;
+  final SubtitleService subtitleService;
   final BackupService backupService;
   final UpdateService updateService;
   final bool enableAutoUpdateCheck;
@@ -135,6 +152,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       playerController: widget.playerController,
       historyRepository: widget.historyRepository,
       favoritesRepository: widget.favoritesRepository,
+      followRepository: widget.followRepository,
+      associationRepository: widget.associationRepository,
       refreshSignal: _browseRefreshSignal,
       onOpenSources: () => _selectTab(_sourcesIndex),
       onOpenBatchImport: () {
@@ -156,6 +175,10 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       playerController: widget.playerController,
       historyRepository: widget.historyRepository,
       favoritesRepository: widget.favoritesRepository,
+      searchHistoryRepository: widget.searchHistoryRepository,
+      followRepository: widget.followRepository,
+      associationRepository: widget.associationRepository,
+      aggregateSearchService: widget.aggregateSearchService,
       onOpenSources: () => _selectTab(_sourcesIndex),
     ),
   ];
@@ -201,6 +224,10 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           playerController: widget.playerController,
           historyRepository: widget.historyRepository,
           favoritesRepository: widget.favoritesRepository,
+          followRepository: widget.followRepository,
+          followUpdateService: widget.followUpdateService,
+          associationRepository: widget.associationRepository,
+          aggregateSearchService: widget.aggregateSearchService,
           initialTab: initialTab,
         ),
       ),
@@ -378,6 +405,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               widget.settingsController,
               widget.historyRepository,
               widget.favoritesRepository,
+              widget.followRepository,
               widget.sourceRepository,
               widget.updateService,
             ]),
@@ -447,6 +475,22 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                       onTap: () {
                         Navigator.of(sheetContext).pop();
                         _openLibrary(LibraryTab.favorites);
+                      },
+                    ),
+                    ListTile(
+                      leading: Badge(
+                        isLabelVisible:
+                            widget.followRepository.updateCount > 0,
+                        smallSize: 8,
+                        child: const Icon(Icons.notifications_outlined),
+                      ),
+                      title: Text(
+                        '追更 (${widget.followRepository.items.length})',
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () {
+                        Navigator.of(sheetContext).pop();
+                        _openLibrary(LibraryTab.follows);
                       },
                     ),
                     ListTile(
@@ -730,6 +774,15 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           child: Text('我的收藏 (${widget.favoritesRepository.items.length})'),
         ),
         MenuItemButton(
+          leadingIcon: Badge(
+            isLabelVisible: widget.followRepository.updateCount > 0,
+            smallSize: 8,
+            child: const Icon(Icons.notifications_outlined, size: 18),
+          ),
+          onPressed: () => _openLibrary(LibraryTab.follows),
+          child: Text('追更 (${widget.followRepository.items.length})'),
+        ),
+        MenuItemButton(
           leadingIcon: const Icon(Icons.subscriptions_outlined, size: 18),
           onPressed: () => _selectTab(_sourcesIndex),
           child: const Text('导入与管理视频源'),
@@ -954,6 +1007,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
         widget.settingsController,
         widget.historyRepository,
         widget.favoritesRepository,
+        widget.followRepository,
         widget.updateService,
       ]),
       builder: (context, _) {

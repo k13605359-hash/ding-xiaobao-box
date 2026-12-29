@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/constants/app_meta.dart';
 import '../core/network/cover_image_loader.dart';
+import '../core/network/proxy_config.dart';
 import '../core/security/security_guard.dart';
 
 /// 应用级设置控制器：安全开关、激活源、主题（默认跟随系统）、播放偏好及软件自身名称/图标自定义。
@@ -34,6 +35,8 @@ class AppSettingsController extends ChangeNotifier {
   bool _autoCheckUpdate = true;
   String _ignoredUpdateVersion = '';
   int _lastUpdateCheckMs = 0;
+  NetworkProxySettings _proxy = NetworkProxySettings.defaults;
+  double _subtitleFontSize = 22;
   bool _loaded = false;
 
   bool get allowLanSources => _allowLanSources;
@@ -62,6 +65,8 @@ class AppSettingsController extends ChangeNotifier {
   bool get autoCheckUpdate => _autoCheckUpdate;
   String get ignoredUpdateVersion => _ignoredUpdateVersion;
   int get lastUpdateCheckMs => _lastUpdateCheckMs;
+  NetworkProxySettings get proxy => _proxy;
+  double get subtitleFontSize => _subtitleFontSize;
 
   bool get loaded => _loaded;
 
@@ -82,6 +87,21 @@ class AppSettingsController extends ChangeNotifier {
     _ignoredUpdateVersion =
         (prefs.getString(AppMeta.ignoredUpdateVersionPrefsKey) ?? '').trim();
     _lastUpdateCheckMs = prefs.getInt(AppMeta.lastUpdateCheckMsPrefsKey) ?? 0;
+    _proxy = NetworkProxySettings(
+      mode: NetworkProxySettings.parseMode(
+        prefs.getString(AppMeta.proxyModePrefsKey),
+      ),
+      host: NetworkProxySettings.sanitizeHost(
+        prefs.getString(AppMeta.proxyHostPrefsKey) ?? '',
+      ),
+      port: NetworkProxySettings.sanitizePort(
+        prefs.getInt(AppMeta.proxyPortPrefsKey) ?? 0,
+      ),
+    );
+    NetworkProxyRuntime.apply(_proxy);
+    _subtitleFontSize = _normalizeSubtitleFont(
+      prefs.getDouble(AppMeta.subtitleFontSizePrefsKey) ?? 22,
+    );
 
     final savedIconPath = prefs.getString(AppMeta.customAppIconPathPrefsKey);
     _customAppIconPath = null;
@@ -329,6 +349,45 @@ class AppSettingsController extends ChangeNotifier {
     _lastUpdateCheckMs = epochMs;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(AppMeta.lastUpdateCheckMsPrefsKey, epochMs);
+  }
+
+  Future<void> setProxy(NetworkProxySettings settings) async {
+    final sanitized = NetworkProxySettings(
+      mode: settings.mode,
+      host: NetworkProxySettings.sanitizeHost(settings.host),
+      port: NetworkProxySettings.sanitizePort(settings.port),
+    );
+    _proxy = sanitized;
+    NetworkProxyRuntime.apply(sanitized);
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(AppMeta.proxyModePrefsKey, sanitized.mode.name);
+    if (sanitized.host.isEmpty) {
+      await prefs.remove(AppMeta.proxyHostPrefsKey);
+    } else {
+      await prefs.setString(AppMeta.proxyHostPrefsKey, sanitized.host);
+    }
+    if (sanitized.port <= 0) {
+      await prefs.remove(AppMeta.proxyPortPrefsKey);
+    } else {
+      await prefs.setInt(AppMeta.proxyPortPrefsKey, sanitized.port);
+    }
+  }
+
+  Future<void> setSubtitleFontSize(double size) async {
+    final normalized = _normalizeSubtitleFont(size);
+    if ((_subtitleFontSize - normalized).abs() < 0.1) return;
+    _subtitleFontSize = normalized;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(AppMeta.subtitleFontSizePrefsKey, normalized);
+  }
+
+  static double _normalizeSubtitleFont(double raw) {
+    if (raw.isNaN) return 22;
+    if (raw <= 18) return 16;
+    if (raw >= 26) return 28;
+    return 22;
   }
 
   static String _detectImageExtension(Uint8List bytes, {String? fileName}) {

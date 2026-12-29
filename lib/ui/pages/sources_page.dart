@@ -40,6 +40,7 @@ class SourcesPage extends StatefulWidget {
 class _SourcesPageState extends State<SourcesPage> {
   final Map<String, String> _quickTestMessages = {};
   final Set<String> _testingIds = {};
+  String? _tagFilter;
 
   @override
   void initState() {
@@ -163,6 +164,37 @@ class _SourcesPageState extends State<SourcesPage> {
     }
   }
 
+  Future<void> _editTags(VideoSource source) async {
+    final controller = TextEditingController(text: source.tags.join('，'));
+    final saved = await showDialog<List<String>>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('编辑「${source.name}」标签'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: '标签（用逗号分隔，如 主力，4K，动漫）',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(
+              VideoSource.normalizeTags(controller.text.split(RegExp(r'[,，]'))),
+            ),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (saved == null) return;
+    await widget.sourceRepository.setSourceTags(source.id, saved);
+  }
+
   Future<void> _confirmDelete(VideoSource source) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -201,7 +233,10 @@ class _SourcesPageState extends State<SourcesPage> {
       listenable:
           Listenable.merge([widget.sourceRepository, widget.settingsController]),
       builder: (context, _) {
-        final sources = widget.sourceRepository.sources;
+        final sources = _tagFilter == null
+            ? widget.sourceRepository.sources
+            : widget.sourceRepository.sourcesWithTag(_tagFilter);
+        final tags = widget.sourceRepository.allTags;
         final activeId = widget.settingsController.activeSourceId;
         final allowLan = widget.settingsController.allowLanSources;
 
@@ -260,8 +295,28 @@ class _SourcesPageState extends State<SourcesPage> {
                       ),
                     ),
                   ),
+                  if (tags.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        FilterChip(
+                          label: const Text('全部标签'),
+                          selected: _tagFilter == null,
+                          onSelected: (_) => setState(() => _tagFilter = null),
+                        ),
+                        for (final tag in tags)
+                          FilterChip(
+                            label: Text(tag),
+                            selected: _tagFilter == tag,
+                            onSelected: (_) => setState(() => _tagFilter = tag),
+                          ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 16),
-                  if (sources.isEmpty)
+                  if (widget.sourceRepository.sources.isEmpty)
                     Card(
                       child: Padding(
                         padding: const EdgeInsets.all(30),
@@ -304,6 +359,7 @@ class _SourcesPageState extends State<SourcesPage> {
                             .setActiveSourceId(source.id),
                         onTest: () => _quickTest(source),
                         onEdit: () => _openEditor(existing: source),
+                        onEditTags: () => _editTags(source),
                         onDelete: () => _confirmDelete(source),
                       ),
                       const SizedBox(height: 10),
@@ -327,6 +383,7 @@ class _SourceCard extends StatelessWidget {
     required this.onSetActive,
     required this.onTest,
     required this.onEdit,
+    required this.onEditTags,
     required this.onDelete,
   });
 
@@ -337,6 +394,7 @@ class _SourceCard extends StatelessWidget {
   final VoidCallback onSetActive;
   final VoidCallback onTest;
   final VoidCallback onEdit;
+  final VoidCallback onEditTags;
   final VoidCallback onDelete;
 
   @override
@@ -389,6 +447,12 @@ class _SourceCard extends StatelessWidget {
                     visualDensity: VisualDensity.compact,
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
+                for (final tag in source.tags)
+                  Chip(
+                    label: Text(tag),
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
               ],
             ),
             const SizedBox(height: 8),
@@ -429,6 +493,11 @@ class _SourceCard extends StatelessWidget {
                   onPressed: onEdit,
                   icon: const Icon(Icons.edit_outlined, size: 16),
                   label: const Text('编辑'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: onEditTags,
+                  icon: const Icon(Icons.sell_outlined, size: 16),
+                  label: const Text('标签'),
                 ),
                 OutlinedButton.icon(
                   onPressed: onDelete,
@@ -504,6 +573,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       type: VideoSourceType.standardJson,
       url: url,
       createdAt: widget.existing?.createdAt ?? DateTime.now(),
+      tags: widget.existing?.tags ?? const [],
     );
   }
 
