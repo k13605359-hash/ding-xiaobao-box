@@ -19,6 +19,14 @@ typedef PlaybackProgressCallback = FutureOr<void> Function(
   Duration duration,
 );
 
+enum _ProxyApplyOutcome {
+  applied,
+  staleByNewerProxy,
+  staleByStream,
+  blocked,
+  failed,
+}
+
 /// 应用级单一可复用播放器控制器：
 /// - 遵循 media_kit 1.2.6 避坑规范（全局复用单一 Player，防 Windows #1449 重复 dispose）。
 /// - 严格收紧 protocolWhitelist 为 ['tcp', 'tls', 'http', 'https', 'crypto']，防恶意 m3u8 借 libmpv 读本机文件。
@@ -33,7 +41,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     this.externalSyncTimeout = const Duration(seconds: 3),
     this.requireExternalTrackSyncForTest = false,
     this.proxyApplyOverrideForTest,
+    this.nativeProxyWriteHookForTest,
     this.setSubtitleTrackOverrideForTest,
+    this.onPostReconnectRestoreForTest,
   })  : _hostLookup = hostLookup ?? InternetAddress.lookup,
         _customHostLookup = hostLookup != null {
     WidgetsBinding.instance.addObserver(this);
@@ -55,10 +65,20 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   final Future<bool> Function(ProxyResolution resolution)?
       proxyApplyOverrideForTest;
 
+  /// 测试辅助：注入真实 _nativeProxyQueue 队内写入回调（不短路 FIFO 排队、代次核验与写前安全复核）。
+  @visibleForTesting
+  final Future<bool> Function(ProxyResolution liveRes, Uri? targetUri)?
+      nativeProxyWriteHookForTest;
+
   /// 测试辅助：可控异步字幕轨道写入回调，用于覆盖旧导入迟到抛错等异常并发链路（P1-C）。
   @visibleForTesting
   final Future<void> Function(SubtitleTrack track)?
       setSubtitleTrackOverrideForTest;
+
+  /// 测试辅助：在重连 post-open 代理收口通过后回调（无原生播放器时也可断言倍速与进度恢复）。
+  @visibleForTesting
+  final void Function(double rate, Duration? seekPosition)?
+      onPostReconnectRestoreForTest;
 
   /// libmpv 常见可恢复解码/音频回退日志特征（不应触发断流重连或中断播放）。
   static const List<String> _recoverableLogHints = [
@@ -146,14 +166,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   String _externalSubtitleTitle = '';
   String _appliedProxyUrl = '';
   int _proxyApplySeq = 0;
-  bool _activeUrlDirectDnsVerified = false;
   Future<void> _nativeProxyQueue = Future<void>.value();
   NetworkProxySettings? _lastAppliedProxySettings;
   ({
     NetworkProxySettings settings,
     int generation,
     Uri? targetUri,
-    Future<bool> future,
+    int? openGeneration,
+    bool liveAllowLan,
+    Future<_ProxyApplyOutcome> detailedFuture,
+    Future<bool> boolFuture,
   })? _inflightProxyApply;
 
   PlaybackProgressCallback? _onProgress;
@@ -226,14 +248,19 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         await platform.setProperty('network-timeout', '15');
         await platform.setProperty('cache-secs', '30');
         final initGen = NetworkProxyRuntime.generation;
+        final initOpenGen = _openGeneration;
+        final initActiveUrl = _activeCleanUrl;
         final initTarget =
-            _activeCleanUrl != null ? Uri.tryParse(_activeCleanUrl!) : null;
+            initActiveUrl != null ? Uri.tryParse(initActiveUrl) : null;
         final initRes = NetworkProxyRuntime.resolveFor(initTarget);
         await _applyProxyGuarded(
           platform: platform,
           targetUri: initTarget,
           expectedGen: initGen,
           expectedResolution: initRes,
+          isStreamStale: () =>
+              _openGeneration != initOpenGen ||
+              _activeCleanUrl != initActiveUrl,
         );
       }();
     }
@@ -556,7 +583,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _lastProgressReport = DateTime.fromMillisecondsSinceEpoch(0);
 
     _activeCleanUrl = cleanUrl;
-    _activeUrlDirectDnsVerified = false;
     _activeHeaders = effectiveHeaders;
     _activeAllowLan = allowLanProvider?.call() ?? allowLan;
     _activeAllowLanProvider = allowLanProvider;
@@ -578,7 +604,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     if (!enableNativePlayer) {
-      if (proxyApplyOverrideForTest != null || _customHostLookup) {
+      if (proxyApplyOverrideForTest != null ||
+          nativeProxyWriteHookForTest != null ||
+          _customHostLookup) {
         final reconcile = await _reconcileProxyAndSafetyForPlayback(
           cleanUrl: cleanUrl,
           targetUri: targetUri,
@@ -596,16 +624,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         if (!reconcile.ok) {
           _hasPlaybackError = true;
           _isPlaying = false;
-          _activeUrlDirectDnsVerified = false;
           _statusText = reconcile.blockMessage ?? '播放内核安全代理/白名单配置失败，已中止播放。';
           notifyListeners();
           return false;
         }
-        _activeUrlDirectDnsVerified = reconcile.directDnsVerified;
-      } else {
-        _activeUrlDirectDnsVerified =
-            !NetworkProxyRuntime.resolveFor(targetUri).isProxied &&
-                (initialDirectDnsVerified || SecurityGuard.isIpLiteral(host));
       }
       _isPlaying = true;
       _statusText = '当前为测试模式，已校验并接收直链：$sanitized';
@@ -668,12 +690,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _hasPlaybackError = true;
         _hasNativeStream = false;
         _mediaReady = false;
-        _activeUrlDirectDnsVerified = false;
         _statusText = reconcile.blockMessage ?? '播放内核安全代理/白名单配置失败，已中止播放。';
         notifyListeners();
         return false;
       }
-      _activeUrlDirectDnsVerified = reconcile.directDnsVerified;
 
       final start = (startPosition != null && startPosition > Duration.zero)
           ? startPosition
@@ -684,13 +704,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         Media(cleanUrl, httpHeaders: effectiveHeaders, start: start),
       );
       if (_disposed || generation != _openGeneration) return false;
-      // open 进行中若代理发生变更，做 1 次轻量收口（不加锁不循环，直接调 applyNetworkProxy 自动复用或更新最新代次）。
+      // open 进行中若代理发生变更，按结构化结果收口（不误读旧 _hasPlaybackError，失败时 Fail-Closed 停播）。
       if (NetworkProxyRuntime.generation != reconcile.appliedGen) {
-        await applyNetworkProxy();
-        if (_disposed ||
-            _manualStop ||
-            _hasPlaybackError ||
-            generation != _openGeneration) {
+        final settled = await _settlePostOpenProxy(
+          generation: generation,
+          activeUrl: cleanUrl,
+          player: _player,
+        );
+        if (!settled) {
           return false;
         }
       }
@@ -881,7 +902,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     _activeCleanUrl = null;
-    _activeUrlDirectDnsVerified = false;
     _currentTitle = '';
     _currentUrlSanitized = '';
     _resetSubtitleState();
@@ -959,12 +979,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     String safeError, {
     Duration delay = Duration.zero,
     Future<void> Function()? onOpen,
+    void Function(double rate, Duration? seekPosition)? onPostReconnectRestore,
   }) {
     _isPlaying = false;
     return _maybeRetryAfterError(
       safeError,
       delayOverride: delay,
       openOverrideForTest: onOpen,
+      onPostReconnectRestore: onPostReconnectRestore,
       allowWithoutNativePlayerForTest: true,
     );
   }
@@ -1024,6 +1046,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     String safeError, {
     Duration? delayOverride,
     Future<void> Function()? openOverrideForTest,
+    void Function(double rate, Duration? seekPosition)? onPostReconnectRestore,
     bool allowWithoutNativePlayerForTest = false,
   }) async {
     final activeUrl = _activeCleanUrl;
@@ -1064,7 +1087,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (!urlCheck.allowed || urlCheck.normalizedUri == null) {
         _retryCount = 3;
         _hasPlaybackError = true;
-        _activeUrlDirectDnsVerified = false;
         _statusText = '重连已拦截：${urlCheck.message}';
         notifyListeners();
         if (player != null) {
@@ -1103,7 +1125,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (!reconcile.ok) {
         _retryCount = 3;
         _hasPlaybackError = true;
-        _activeUrlDirectDnsVerified = false;
         _statusText =
             '重连已拦截：${reconcile.blockMessage ?? '安全白名单配置失败，已中止重连。'}';
         notifyListeners();
@@ -1112,7 +1133,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         }
         return;
       }
-      _activeUrlDirectDnsVerified = reconcile.directDnsVerified;
 
       _pendingOpenError = null;
       _pendingPlayingError = null;
@@ -1155,17 +1175,24 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _activeCleanUrl != activeUrl) {
         return;
       }
-      // open 进行中若代理发生变更，做 1 次轻量收口（不加锁不循环，直接调 applyNetworkProxy 自动复用或更新最新代次）。
+      // open 进行中若代理发生变更，按结构化结果收口，绝不沿用重连起步的旧 _hasPlaybackError 误杀恢复。
       if (NetworkProxyRuntime.generation != reconcile.appliedGen) {
-        await applyNetworkProxy();
-        if (_disposed ||
-            _manualStop ||
-            _hasPlaybackError ||
-            generation != _openGeneration ||
-            _activeCleanUrl != activeUrl) {
+        final settled = await _settlePostOpenProxy(
+          generation: generation,
+          activeUrl: activeUrl,
+          player: player,
+        );
+        if (!settled) {
+          if (generation == _openGeneration && !_manualStop) {
+            _retryCount = 3;
+          }
           return;
         }
       }
+      final seekTarget =
+          (lastPosition > Duration.zero && knownDuration > Duration.zero)
+              ? lastPosition
+              : null;
       if (player != null) {
         await player.setRate(_rate);
         if (_disposed ||
@@ -1174,8 +1201,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             _activeCleanUrl != activeUrl) {
           return;
         }
-        if (lastPosition > Duration.zero && knownDuration > Duration.zero) {
-          await player.seek(lastPosition);
+        if (seekTarget != null) {
+          await player.seek(seekTarget);
           if (_disposed ||
               _manualStop ||
               generation != _openGeneration ||
@@ -1184,14 +1211,21 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
       }
+      (onPostReconnectRestore ?? onPostReconnectRestoreForTest)
+          ?.call(_rate, seekTarget);
+      // 将「外挂字幕恢复」与「播放流重连」彻底解耦：同步写入 _pendingRollbackSnapshot 后立即返回释放 _retrying，
+      // 保证 3 秒字幕确认等待期内若再次断流，重连 2 可立刻启动并保住已确认外挂 X。
       if (_subtitlesEnabled &&
           confirmedExt != null &&
           reconnectSubSeq == _externalLoadSeq) {
         _usedExternalTitles.add(confirmedExt.title);
-        await _reattachExternalSubtitle(
-          confirmedExt,
-          expectedLoadSeq: reconnectSubSeq,
-          allocateTitle: false,
+        unawaited(
+          _restoreExternalSubtitleAfterReconnect(
+            confirmedExt,
+            expectedOpenGen: generation,
+            expectedActiveUrl: activeUrl,
+            expectedLoadSeq: reconnectSubSeq,
+          ),
         );
       }
     } catch (e) {
@@ -1279,7 +1313,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _isPlaying = false;
     _isBuffering = false;
     _activeCleanUrl = null;
-    _activeUrlDirectDnsVerified = false;
     _currentUrlSanitized = '';
     _resetSubtitleState();
     _statusText = '已停止播放。';
@@ -1533,48 +1566,99 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// 四入口统一代理写入守卫：
-  /// - 真实 NativePlayer 经 _nativeProxyQueue 严格串行化「代次校验 → 三项写入 → 三项回读」；
-  /// - 仅 applyNetworkProxy() 传递 expectedSeq 参与同代次去重，起播/重连/初始化按 NetworkProxyRuntime.generation 守卫，
-  ///   彻底避免同代次并发互相误伤导致假失败；
+  /// - 真实 NativePlayer 与 nativeProxyWriteHookForTest 均经 _nativeProxyQueue 严格串行化
+  ///   「流/代次校验 → 队内实时安全复核 → 三项写入 → 三项回读」（绝不在队内重入停播/入队，防死锁）；
+  /// - 仅 applyNetworkProxy() 传递 expectedSeq 参与同代次去重，起播/重连/初始化按 NetworkProxyRuntime.generation 守卫；
   /// - 测试钩子 proxyApplyOverrideForTest 保持非 FIFO 并发代次守卫，兼容既有乱序测试。
-  Future<({bool ok, int appliedGen, ProxyResolution resolution})>
-      _applyProxyGuarded({
+  Future<({
+    bool ok,
+    bool stale,
+    bool staleByStream,
+    String? blockedMessage,
+    int appliedGen,
+    ProxyResolution resolution,
+  })> _applyProxyGuarded({
     NativePlayer? platform,
     required Uri? targetUri,
     required int expectedGen,
     required ProxyResolution expectedResolution,
     int? expectedSeq,
+    bool Function()? isStreamStale,
+    bool Function(ProxyResolution writtenRes)? isPostWriteStreamStale,
+    SecurityCheckResult Function(ProxyResolution liveRes)? preWriteSafetyCheck,
+    bool forceDirect = false,
   }) async {
-    bool isStale() =>
+    bool isProxyStale() =>
         _disposed ||
         NetworkProxyRuntime.generation != expectedGen ||
         (expectedSeq != null && expectedSeq != _proxyApplySeq);
 
+    bool isStreamExpired() => isStreamStale?.call() ?? false;
+
+    bool isPostWriteExpired(ProxyResolution res) =>
+        isPostWriteStreamStale != null
+            ? isPostWriteStreamStale(res)
+            : isStreamExpired();
+
+    bool isAnyStale() => isProxyStale() || isStreamExpired();
+
+    ({
+      bool ok,
+      bool stale,
+      bool staleByStream,
+      String? blockedMessage,
+      int appliedGen,
+      ProxyResolution resolution,
+    }) staleResult(ProxyResolution res, {required bool streamExpired}) {
+      return (
+        ok: false,
+        stale: true,
+        staleByStream: streamExpired && !isProxyStale(),
+        blockedMessage: null,
+        appliedGen: expectedGen,
+        resolution: res,
+      );
+    }
+
     if (proxyApplyOverrideForTest != null) {
-      if (isStale()) {
-        return (
-          ok: false,
-          appliedGen: expectedGen,
-          resolution: expectedResolution,
+      if (isAnyStale()) {
+        return staleResult(
+          expectedResolution,
+          streamExpired: isStreamExpired(),
         );
+      }
+      final liveRes =
+          forceDirect ? const ProxyResolution.direct() : expectedResolution;
+      if (preWriteSafetyCheck != null) {
+        final check = preWriteSafetyCheck(liveRes);
+        if (!check.allowed) {
+          return (
+            ok: false,
+            stale: false,
+            staleByStream: false,
+            blockedMessage: check.message,
+            appliedGen: expectedGen,
+            resolution: liveRes,
+          );
+        }
       }
       bool ok;
       try {
-        ok = await proxyApplyOverrideForTest!(expectedResolution);
+        ok = await proxyApplyOverrideForTest!(liveRes);
       } catch (_) {
         ok = false;
       }
-      if (isStale()) {
-        return (
-          ok: false,
-          appliedGen: expectedGen,
-          resolution: expectedResolution,
-        );
+      final postStreamExpired = isPostWriteExpired(liveRes);
+      if (isProxyStale() || postStreamExpired) {
+        return staleResult(liveRes, streamExpired: postStreamExpired);
       }
       return (
         ok: ok,
+        stale: false,
+        staleByStream: false,
+        blockedMessage: null,
         appliedGen: expectedGen,
-        resolution: expectedResolution,
+        resolution: liveRes,
       );
     }
 
@@ -1582,37 +1666,86 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         (_player?.platform is NativePlayer
             ? _player!.platform as NativePlayer
             : null);
-    if (native == null) {
+    final hook = nativeProxyWriteHookForTest;
+    if (native == null && hook == null) {
+      if (isAnyStale()) {
+        return staleResult(
+          expectedResolution,
+          streamExpired: isStreamExpired(),
+        );
+      }
+      final liveRes = forceDirect
+          ? const ProxyResolution.direct()
+          : NetworkProxyRuntime.resolveFor(targetUri);
+      if (preWriteSafetyCheck != null) {
+        final check = preWriteSafetyCheck(liveRes);
+        if (!check.allowed) {
+          return (
+            ok: false,
+            stale: false,
+            staleByStream: false,
+            blockedMessage: check.message,
+            appliedGen: expectedGen,
+            resolution: liveRes,
+          );
+        }
+      }
       return (
-        ok: !isStale(),
+        ok: true,
+        stale: false,
+        staleByStream: false,
+        blockedMessage: null,
         appliedGen: expectedGen,
-        resolution: expectedResolution,
+        resolution: liveRes,
       );
     }
 
     return _enqueueNativeProxyWrite(() async {
-      if (isStale()) {
-        return (
-          ok: false,
-          appliedGen: expectedGen,
-          resolution: expectedResolution,
+      if (isAnyStale()) {
+        return staleResult(
+          expectedResolution,
+          streamExpired: isStreamExpired(),
         );
       }
-      final liveRes = NetworkProxyRuntime.resolveFor(targetUri);
-      final ok = await _applyNativeProxy(
-        native,
-        targetUri: targetUri,
-        resolution: liveRes,
-      );
-      if (isStale()) {
-        return (
-          ok: false,
-          appliedGen: expectedGen,
+      final liveRes = forceDirect
+          ? const ProxyResolution.direct()
+          : NetworkProxyRuntime.resolveFor(targetUri);
+      if (preWriteSafetyCheck != null) {
+        final check = preWriteSafetyCheck(liveRes);
+        if (!check.allowed) {
+          return (
+            ok: false,
+            stale: false,
+            staleByStream: false,
+            blockedMessage: check.message,
+            appliedGen: expectedGen,
+            resolution: liveRes,
+          );
+        }
+      }
+      bool ok;
+      if (native != null) {
+        ok = await _applyNativeProxy(
+          native,
+          targetUri: targetUri,
           resolution: liveRes,
         );
+      } else {
+        try {
+          ok = await hook!(liveRes, targetUri);
+        } catch (_) {
+          ok = false;
+        }
+      }
+      final postStreamExpired = isPostWriteExpired(liveRes);
+      if (isProxyStale() || postStreamExpired) {
+        return staleResult(liveRes, streamExpired: postStreamExpired);
       }
       return (
         ok: ok,
+        stale: false,
+        staleByStream: false,
+        blockedMessage: null,
         appliedGen: expectedGen,
         resolution: liveRes,
       );
@@ -1621,15 +1754,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 起播与重连共用的有限重裁决闭环（最多 3 轮：1 次初判 + 2 次重裁决）：
   /// - 实时锁定 NetworkProxyRuntime.generation 与 resolveFor(targetUri)；
-  /// - 若变为直连且尚未完成本机 DNS 校验（如 Proxy→Direct 切换），强制补做 Fail-Closed DNS；
-  /// - 经统一守卫写入内核并同步复核实时 allowLan，超 3 轮仍变动则 Fail-Closed 安全中止。
+  /// - 只要任一轮切向代理即清空直连 DNS 局部缓存，确保 Direct → Proxy → Direct 必重跑新鲜 DNS；
+  /// - 经统一守卫写入内核前在队内同步复核实时 allowLan 与已解析 IP，超 3 轮仍变动则 Fail-Closed 安全中止。
   Future<({
     bool ok,
     bool cancelled,
     String? blockMessage,
     int appliedGen,
     ProxyResolution resolution,
-    bool directDnsVerified,
     List<InternetAddress> resolvedAddresses,
   })> _reconcileProxyAndSafetyForPlayback({
     required String cleanUrl,
@@ -1655,12 +1787,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           blockMessage: null,
           appliedGen: NetworkProxyRuntime.generation,
           resolution: const ProxyResolution.direct(),
-          directDnsVerified: directDnsVerified,
           resolvedAddresses: resolvedAddresses,
         );
       }
       final proxyGen = NetworkProxyRuntime.generation;
       final proxyRes = NetworkProxyRuntime.resolveFor(targetUri);
+      if (proxyRes.isProxied) {
+        directDnsVerified = false;
+        resolvedAddresses = const <InternetAddress>[];
+      }
 
       if (!proxyRes.isProxied &&
           !directDnsVerified &&
@@ -1679,7 +1814,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             blockMessage: null,
             appliedGen: proxyGen,
             resolution: proxyRes,
-            directDnsVerified: directDnsVerified,
             resolvedAddresses: resolvedAddresses,
           );
         }
@@ -1693,7 +1827,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             blockMessage: dnsLookupRes.result.message,
             appliedGen: proxyGen,
             resolution: proxyRes,
-            directDnsVerified: false,
             resolvedAddresses: const <InternetAddress>[],
           );
         }
@@ -1711,7 +1844,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             blockMessage: urlRecheck.message,
             appliedGen: proxyGen,
             resolution: proxyRes,
-            directDnsVerified: directDnsVerified,
             resolvedAddresses: resolvedAddresses,
           );
         }
@@ -1727,7 +1859,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
               blockMessage: ipRecheck.message,
               appliedGen: proxyGen,
               resolution: proxyRes,
-              directDnsVerified: false,
               resolvedAddresses: resolvedAddresses,
             );
           }
@@ -1739,6 +1870,24 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         targetUri: targetUri,
         expectedGen: proxyGen,
         expectedResolution: proxyRes,
+        isStreamStale: isCancelled,
+        preWriteSafetyCheck: (liveRes) {
+          final currentAllowLan = allowLanProvider?.call() ?? allowLan;
+          final urlCheck = SecurityGuard.checkUrl(
+            cleanUrl,
+            allowLan: currentAllowLan,
+          );
+          if (!urlCheck.allowed) {
+            return urlCheck;
+          }
+          if (!liveRes.isProxied && resolvedAddresses.isNotEmpty) {
+            return SafeHttpClient.checkResolvedAddresses(
+              resolvedAddresses,
+              allowLan: currentAllowLan,
+            );
+          }
+          return urlCheck;
+        },
       );
       if (isCancelled()) {
         return (
@@ -1747,7 +1896,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           blockMessage: null,
           appliedGen: proxyGen,
           resolution: proxyRes,
-          directDnsVerified: directDnsVerified,
+          resolvedAddresses: resolvedAddresses,
+        );
+      }
+      if (applyResult.blockedMessage != null) {
+        return (
+          ok: false,
+          cancelled: false,
+          blockMessage: applyResult.blockedMessage,
+          appliedGen: proxyGen,
+          resolution: proxyRes,
           resolvedAddresses: resolvedAddresses,
         );
       }
@@ -1761,7 +1919,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           blockMessage: '播放内核安全代理/白名单配置失败，已中止播放。',
           appliedGen: proxyGen,
           resolution: proxyRes,
-          directDnsVerified: directDnsVerified,
           resolvedAddresses: resolvedAddresses,
         );
       }
@@ -1777,7 +1934,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             blockMessage: finalUrlCheck.message,
             appliedGen: proxyGen,
             resolution: proxyRes,
-            directDnsVerified: directDnsVerified,
             resolvedAddresses: resolvedAddresses,
           );
         }
@@ -1793,7 +1949,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
               blockMessage: finalIpCheck.message,
               appliedGen: proxyGen,
               resolution: proxyRes,
-              directDnsVerified: false,
               resolvedAddresses: resolvedAddresses,
             );
           }
@@ -1810,8 +1965,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         blockMessage: null,
         appliedGen: proxyGen,
         resolution: applyResult.resolution,
-        directDnsVerified: !applyResult.resolution.isProxied &&
-            (directDnsVerified || SecurityGuard.isIpLiteral(host)),
         resolvedAddresses: resolvedAddresses,
       );
     }
@@ -1822,71 +1975,239 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       blockMessage: '代理配置持续变更，已安全中止本次播放，请稍后重试。',
       appliedGen: NetworkProxyRuntime.generation,
       resolution: const ProxyResolution.direct(),
-      directDnsVerified: false,
       resolvedAddresses: const <InternetAddress>[],
     );
   }
 
   /// 代理变更后写入播放内核（按当前目标流动态切换 stream-lavf-o 与 demuxer-lavf-o），
-  /// 内部统一串行代次保护与同目标并发合并，彻底杜绝 A→B→A 快速切换时旧结果回写污染（P1-A）。
-  Future<bool> applyNetworkProxy() {
-    final targetUri =
-        _activeCleanUrl != null ? Uri.tryParse(_activeCleanUrl!) : null;
+  /// 内部统一串行代次保护与同目标/同流代次/同 allowLan 并发合并，彻底杜绝 A→B→A 与跨剧集旧结果回写污染（P1-A）。
+  Future<bool> applyNetworkProxy() =>
+      _startOrReuseNetworkProxyApply().boolFuture;
+
+  Future<_ProxyApplyOutcome> _applyNetworkProxyDetailed() =>
+      _startOrReuseNetworkProxyApply().detailedFuture;
+
+  ({
+    NetworkProxySettings settings,
+    int generation,
+    Uri? targetUri,
+    int? openGeneration,
+    bool liveAllowLan,
+    Future<_ProxyApplyOutcome> detailedFuture,
+    Future<bool> boolFuture,
+  }) _startOrReuseNetworkProxyApply() {
+    final activeUrl = _manualStop ? null : _activeCleanUrl;
+    final targetUri = activeUrl != null ? Uri.tryParse(activeUrl) : null;
     final expectedSettings = NetworkProxyRuntime.current;
     final expectedGen = NetworkProxyRuntime.generation;
+    final openGenKey = activeUrl != null ? _openGeneration : null;
+    final observedOpenGen = _openGeneration;
+    final liveAllowLan = _activeAllowLanProvider?.call() ?? _activeAllowLan;
     final inflight = _inflightProxyApply;
     if (inflight != null &&
         inflight.settings == expectedSettings &&
         inflight.generation == expectedGen &&
-        inflight.targetUri == targetUri) {
-      return inflight.future;
+        inflight.targetUri == targetUri &&
+        inflight.openGeneration == openGenKey &&
+        inflight.liveAllowLan == liveAllowLan) {
+      return inflight;
     }
     final seq = ++_proxyApplySeq;
     final res = NetworkProxyRuntime.resolveFor(targetUri);
-    final future = _runNetworkProxyApply(
+    final detailedFuture = _runNetworkProxyApply(
       seq: seq,
       expectedGen: expectedGen,
       expectedSettings: expectedSettings,
       targetUri: targetUri,
       resolution: res,
+      activeUrlAtStart: activeUrl,
+      openGenAtStart: observedOpenGen,
+    );
+    final boolFuture = detailedFuture.then(
+      (outcome) => outcome == _ProxyApplyOutcome.applied,
     );
     final entry = (
       settings: expectedSettings,
       generation: expectedGen,
       targetUri: targetUri,
-      future: future,
+      openGeneration: openGenKey,
+      liveAllowLan: liveAllowLan,
+      detailedFuture: detailedFuture,
+      boolFuture: boolFuture,
     );
     _inflightProxyApply = entry;
-    future.whenComplete(() {
+    detailedFuture.whenComplete(() {
       if (identical(_inflightProxyApply, entry)) {
         _inflightProxyApply = null;
       }
     });
-    return future;
+    return entry;
   }
 
-  Future<bool> _runNetworkProxyApply({
+  /// 统一在 _nativeProxyQueue 队外执行安全拦截停播与空闲直连收口（绝不在队内重入，防止死锁）：
+  /// - 递增 _openGeneration 并记录 stopOpenGen，确保停播期间若用户起播新流 Y，空闲直连写绝不覆盖 Y；
+  /// - 空闲收口强制传 forceDirect: true，避免 targetUri == null 在 system 模式下误写系统代理。
+  Future<void> _abortActiveStreamOnProxyBlock({
+    required String reason,
+    required int seq,
+    required int expectedGen,
+    required NetworkProxySettings expectedSettings,
+  }) async {
+    // ① 先停播拦截（彻底清理 _activeCleanUrl 与字幕状态，防止后台恢复误重开）
+    _manualStop = true;
+    _wasPlayingBeforePause = false;
+    _retrying = false;
+    _retryToken += 1;
+    _opening = false;
+    _activeGeneration = 0;
+    final stopOpenGen = ++_openGeneration;
+    _hasPlaybackError = true;
+    _isPlaying = false;
+    _isBuffering = false;
+    _activeCleanUrl = null;
+    _currentUrlSanitized = '';
+    _resetSubtitleState();
+    _statusText = '代理切换已拦截：$reason';
+    notifyListeners();
+    final player = _player;
+    if (player != null) {
+      await _stopNativeSerialized(player);
+    }
+    if (_disposed ||
+        _openGeneration != stopOpenGen ||
+        _activeCleanUrl != null ||
+        seq != _proxyApplySeq ||
+        NetworkProxyRuntime.generation != expectedGen ||
+        NetworkProxyRuntime.current != expectedSettings) {
+      return;
+    }
+    // ② 停播后再把空闲内核强制写成严格直连（严格白名单、http_proxy=none，绑定 stopOpenGen 防覆写新流 Y）
+    final idleApply = await _applyProxyGuarded(
+      targetUri: null,
+      expectedGen: expectedGen,
+      expectedResolution: const ProxyResolution.direct(),
+      expectedSeq: seq,
+      forceDirect: true,
+      isStreamStale: () =>
+          _openGeneration != stopOpenGen || _activeCleanUrl != null,
+    );
+    if (!_disposed &&
+        _openGeneration == stopOpenGen &&
+        _activeCleanUrl == null &&
+        seq == _proxyApplySeq &&
+        NetworkProxyRuntime.generation == expectedGen &&
+        NetworkProxyRuntime.current == expectedSettings &&
+        idleApply.ok) {
+      _appliedProxyUrl = idleApply.resolution.mediaKitProxyUrl;
+      _lastAppliedProxySettings = expectedSettings;
+      notifyListeners();
+    }
+  }
+
+  /// 起播/重连 open() 后若检测到代理变更，按结构化结果做有限收口（最多跟随 2 次更新切换）：
+  /// - applied：继续倍速/进度/字幕恢复；
+  /// - blocked / staleByStream：流已停播或已切集，直接中止；
+  /// - failed / 持续 staleByNewerProxy：Fail-Closed 中止并停播已发出的 open()。
+  Future<bool> _settlePostOpenProxy({
+    required int generation,
+    required String activeUrl,
+    required Player? player,
+  }) async {
+    var outcome = await _applyNetworkProxyDetailed();
+    for (var i = 0;
+        outcome == _ProxyApplyOutcome.staleByNewerProxy &&
+            i < 2 &&
+            !_disposed &&
+            !_manualStop &&
+            generation == _openGeneration &&
+            _activeCleanUrl == activeUrl;
+        i++) {
+      final inflight = _inflightProxyApply;
+      if (inflight != null &&
+          inflight.generation == NetworkProxyRuntime.generation &&
+          inflight.openGeneration == generation) {
+        final inflightOutcome = await inflight.detailedFuture;
+        if (_disposed ||
+            _manualStop ||
+            generation != _openGeneration ||
+            _activeCleanUrl != activeUrl) {
+          return false;
+        }
+        outcome = inflightOutcome;
+        if (outcome != _ProxyApplyOutcome.staleByNewerProxy) {
+          break;
+        }
+        continue;
+      }
+      outcome = await _applyNetworkProxyDetailed();
+    }
+    if (_disposed ||
+        _manualStop ||
+        generation != _openGeneration ||
+        _activeCleanUrl != activeUrl) {
+      return false;
+    }
+    if (outcome == _ProxyApplyOutcome.applied) {
+      return true;
+    }
+    if (outcome == _ProxyApplyOutcome.blocked ||
+        outcome == _ProxyApplyOutcome.staleByStream) {
+      return false;
+    }
+    _hasPlaybackError = true;
+    _isPlaying = false;
+    _hasNativeStream = false;
+    _mediaReady = false;
+    _statusText = '代理切换收口失败，已安全中止播放。';
+    notifyListeners();
+    if (player != null) {
+      await _stopNativeSerialized(player);
+    }
+    return false;
+  }
+
+  Future<_ProxyApplyOutcome> _runNetworkProxyApply({
     required int seq,
     required int expectedGen,
     required NetworkProxySettings expectedSettings,
     required Uri? targetUri,
     required ProxyResolution resolution,
+    required String? activeUrlAtStart,
+    required int openGenAtStart,
   }) async {
-    // 播放中（active stream）Proxy → Direct 切直连补做 URL + Fail-Closed DNS 预检：
-    // 防止起播因代理跳过 DNS 或之后关闭局域网开关，播中切直连导致后续 HLS 分片直连未校验地址。
-    final activeUrlAtStart = _activeCleanUrl;
-    final openGenAtStart = _openGeneration;
-    var verifiedDirectDns = false;
-    if (activeUrlAtStart != null &&
-        !_manualStop &&
-        !resolution.isProxied &&
-        targetUri != null) {
+    final isActiveStream = activeUrlAtStart != null;
+    bool isStreamExpired() => isActiveStream
+        ? (_manualStop ||
+            _openGeneration != openGenAtStart ||
+            _activeCleanUrl != activeUrlAtStart)
+        : (_openGeneration != openGenAtStart || _activeCleanUrl != null);
+
+    // 若空闲期间发起的 apply 在写完瞬间恰遇新流起播，仅当新流所需代理通道与已写通道不一致时判过期，
+    // 既杜绝 system+NO_PROXY 串写，又不误杀同代理代次的并发设置写入。
+    bool isPostWriteExpired(ProxyResolution writtenRes) {
+      if (isActiveStream) {
+        return isStreamExpired();
+      }
+      if (_openGeneration == openGenAtStart && _activeCleanUrl == null) {
+        return false;
+      }
+      final currentUrl = _manualStop ? null : _activeCleanUrl;
+      if (currentUrl == null) return false;
+      final currentRes =
+          NetworkProxyRuntime.resolveFor(Uri.tryParse(currentUrl));
+      return currentRes.isProxied != writtenRes.isProxied ||
+          currentRes.mediaKitProxyUrl != writtenRes.mediaKitProxyUrl;
+    }
+
+    // 播放中（active stream）每次切向直连必做新鲜 URL + Fail-Closed DNS 预检（零跨切换缓存）：
+    // 防止 Direct → Proxy → 撤 allowLan → Direct 或 DNS Rebinding 绕过校验。
+    var resolvedAddresses = const <InternetAddress>[];
+    if (isActiveStream && !resolution.isProxied && targetUri != null) {
       final liveAllowLan = _activeAllowLanProvider?.call() ?? _activeAllowLan;
       final urlCheckFirst =
           SecurityGuard.checkUrl(activeUrlAtStart, allowLan: liveAllowLan);
       ({SecurityCheckResult result, List<InternetAddress> addresses})? dnsRes;
       if (urlCheckFirst.allowed &&
-          !_activeUrlDirectDnsVerified &&
           !SecurityGuard.isIpLiteral(targetUri.host) &&
           (enableNativePlayer || _customHostLookup)) {
         dnsRes = await _checkHostResolution(
@@ -1899,89 +2220,56 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             seq != _proxyApplySeq ||
             NetworkProxyRuntime.generation != expectedGen ||
             NetworkProxyRuntime.current != expectedSettings) {
-          return false;
+          return _ProxyApplyOutcome.staleByNewerProxy;
+        }
+        if (isStreamExpired()) {
+          return _ProxyApplyOutcome.staleByStream;
+        }
+        if (dnsRes.result.allowed) {
+          resolvedAddresses = dnsRes.addresses;
         }
       }
-      final stillSameActiveStream = _openGeneration == openGenAtStart &&
-          _activeCleanUrl == activeUrlAtStart &&
-          !_manualStop;
-      if (stillSameActiveStream) {
-        final recheckAllowLan =
-            _activeAllowLanProvider?.call() ?? _activeAllowLan;
-        final urlRecheck =
-            SecurityGuard.checkUrl(activeUrlAtStart, allowLan: recheckAllowLan);
-        final dnsBlocked = dnsRes != null && !dnsRes.result.allowed;
-        final ipRecheck = (dnsRes == null ||
-                dnsBlocked ||
-                recheckAllowLan ||
-                dnsRes.addresses.isEmpty)
-            ? null
-            : SafeHttpClient.checkResolvedAddresses(
-                dnsRes.addresses,
-                allowLan: false,
-              );
-        final blocked = !urlCheckFirst.allowed ||
-            dnsBlocked ||
-            !urlRecheck.allowed ||
-            (ipRecheck != null && !ipRecheck.allowed);
-        if (blocked) {
-          final reason = !urlCheckFirst.allowed
-              ? urlCheckFirst.message
-              : dnsBlocked
-                  ? dnsRes.result.message
-                  : !urlRecheck.allowed
-                      ? urlRecheck.message
-                      : ipRecheck!.message;
-          // ① 先停播拦截（彻底清理 _activeCleanUrl 与字幕状态，防止后台恢复误重开）
-          _manualStop = true;
-          _wasPlayingBeforePause = false;
-          _retrying = false;
-          _retryToken += 1;
-          _opening = false;
-          _activeGeneration = 0;
-          _openGeneration += 1;
-          _hasPlaybackError = true;
-          _isPlaying = false;
-          _isBuffering = false;
-          _activeCleanUrl = null;
-          _currentUrlSanitized = '';
-          _activeUrlDirectDnsVerified = false;
-          _resetSubtitleState();
-          _statusText = '代理切换已拦截：$reason';
-          notifyListeners();
-          final player = _player;
-          if (player != null) {
-            await _stopNativeSerialized(player);
-          }
-          if (_disposed ||
-              seq != _proxyApplySeq ||
-              NetworkProxyRuntime.generation != expectedGen ||
-              NetworkProxyRuntime.current != expectedSettings) {
-            return false;
-          }
-          // ② 停播后再把空闲内核写成最新直连（严格白名单、http_proxy=none）
-          final idleApply = await _applyProxyGuarded(
-            targetUri: null,
-            expectedGen: expectedGen,
-            expectedResolution: const ProxyResolution.direct(),
-            expectedSeq: seq,
-          );
-          if (!_disposed &&
-              seq == _proxyApplySeq &&
-              NetworkProxyRuntime.generation == expectedGen &&
-              NetworkProxyRuntime.current == expectedSettings &&
-              idleApply.ok) {
-            _appliedProxyUrl = idleApply.resolution.mediaKitProxyUrl;
-            _lastAppliedProxySettings = expectedSettings;
-            notifyListeners();
-          }
-          // ③ 返回 false 告知本次切直连已触发安全拦截
-          return false;
-        }
-        if (dnsRes != null || SecurityGuard.isIpLiteral(targetUri.host)) {
-          verifiedDirectDns = true;
-        }
+      if (isStreamExpired()) {
+        return _ProxyApplyOutcome.staleByStream;
       }
+      final recheckAllowLan =
+          _activeAllowLanProvider?.call() ?? _activeAllowLan;
+      final urlRecheck =
+          SecurityGuard.checkUrl(activeUrlAtStart, allowLan: recheckAllowLan);
+      final dnsBlocked = dnsRes != null && !dnsRes.result.allowed;
+      final ipRecheck = (dnsRes == null ||
+              dnsBlocked ||
+              recheckAllowLan ||
+              dnsRes.addresses.isEmpty)
+          ? null
+          : SafeHttpClient.checkResolvedAddresses(
+              dnsRes.addresses,
+              allowLan: false,
+            );
+      final blocked = !urlCheckFirst.allowed ||
+          dnsBlocked ||
+          !urlRecheck.allowed ||
+          (ipRecheck != null && !ipRecheck.allowed);
+      if (blocked) {
+        final reason = !urlCheckFirst.allowed
+            ? urlCheckFirst.message
+            : dnsBlocked
+                ? dnsRes.result.message
+                : !urlRecheck.allowed
+                    ? urlRecheck.message
+                    : ipRecheck!.message;
+        await _abortActiveStreamOnProxyBlock(
+          reason: reason,
+          seq: seq,
+          expectedGen: expectedGen,
+          expectedSettings: expectedSettings,
+        );
+        return _ProxyApplyOutcome.blocked;
+      }
+    }
+
+    if (isStreamExpired()) {
+      return _ProxyApplyOutcome.staleByStream;
     }
 
     final applyResult = await _applyProxyGuarded(
@@ -1989,28 +2277,63 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       expectedGen: expectedGen,
       expectedResolution: resolution,
       expectedSeq: seq,
+      isStreamStale: isStreamExpired,
+      isPostWriteStreamStale: isPostWriteExpired,
+      preWriteSafetyCheck: isActiveStream
+          ? (liveRes) {
+              final currentAllowLan =
+                  _activeAllowLanProvider?.call() ?? _activeAllowLan;
+              final urlCheck = SecurityGuard.checkUrl(
+                activeUrlAtStart,
+                allowLan: currentAllowLan,
+              );
+              if (!urlCheck.allowed) {
+                return urlCheck;
+              }
+              if (!liveRes.isProxied && resolvedAddresses.isNotEmpty) {
+                return SafeHttpClient.checkResolvedAddresses(
+                  resolvedAddresses,
+                  allowLan: currentAllowLan,
+                );
+              }
+              return urlCheck;
+            }
+          : null,
     );
     // 严格核对代次与最新配置：已被更新切换（如 A→B→A）取代的迟到结果绝不写回状态。
     if (_disposed ||
         seq != _proxyApplySeq ||
         NetworkProxyRuntime.generation != expectedGen ||
         NetworkProxyRuntime.current != expectedSettings) {
-      return false;
+      return _ProxyApplyOutcome.staleByNewerProxy;
+    }
+    if (applyResult.blockedMessage != null) {
+      if (isStreamExpired()) {
+        return _ProxyApplyOutcome.staleByStream;
+      }
+      await _abortActiveStreamOnProxyBlock(
+        reason: applyResult.blockedMessage!,
+        seq: seq,
+        expectedGen: expectedGen,
+        expectedSettings: expectedSettings,
+      );
+      return _ProxyApplyOutcome.blocked;
+    }
+    if (applyResult.stale || isPostWriteExpired(applyResult.resolution)) {
+      return (applyResult.staleByStream ||
+              isPostWriteExpired(applyResult.resolution))
+          ? _ProxyApplyOutcome.staleByStream
+          : _ProxyApplyOutcome.staleByNewerProxy;
     }
     if (applyResult.ok) {
-      if (verifiedDirectDns &&
-          _openGeneration == openGenAtStart &&
-          _activeCleanUrl == activeUrlAtStart &&
-          !_manualStop) {
-        _activeUrlDirectDnsVerified = true;
-      }
       _appliedProxyUrl = applyResult.resolution.mediaKitProxyUrl;
       _lastAppliedProxySettings = expectedSettings;
-    } else {
-      _statusText = '代理或安全白名单写入播放内核失败，下次起播前将强制校验并拦截。';
+      notifyListeners();
+      return _ProxyApplyOutcome.applied;
     }
+    _statusText = '代理或安全白名单写入播放内核失败，下次起播前将强制校验并拦截。';
     notifyListeners();
-    return applyResult.ok;
+    return _ProxyApplyOutcome.failed;
   }
 
   Future<bool> _applyNativeProxy(
@@ -2077,6 +2400,31 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 带 loadSeq + syncCompleter + 超时收敛的外挂字幕重挂 helper，
   /// 供断流重连恢复与 setSubtitlesEnabled(true) 共用，防止 _awaitingExternalTrackSync 永久卡死（P1-C）。
+  Future<void> _restoreExternalSubtitleAfterReconnect(
+    ({
+      String vtt,
+      String title,
+      String baseTitle,
+      String? syncedTrackId,
+    }) ext, {
+    required int expectedOpenGen,
+    required String expectedActiveUrl,
+    required int expectedLoadSeq,
+  }) async {
+    if (_disposed ||
+        _manualStop ||
+        expectedOpenGen != _openGeneration ||
+        expectedActiveUrl != _activeCleanUrl ||
+        expectedLoadSeq != _externalLoadSeq) {
+      return;
+    }
+    await _reattachExternalSubtitle(
+      ext,
+      expectedLoadSeq: expectedLoadSeq,
+      allocateTitle: false,
+    );
+  }
+
   Future<bool> _reattachExternalSubtitle(
     ({
       String vtt,

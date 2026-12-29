@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 /// 应用内网络代理模式（对标 HGhub ProxySettings：跟随系统 / 自定义 / 关闭）。
 enum NetworkProxyMode {
   system,
@@ -158,6 +160,10 @@ abstract final class NetworkProxyRuntime {
   static NetworkProxySettings _current = NetworkProxySettings.defaults;
   static int _generation = 0;
 
+  /// 测试辅助：覆盖系统代理环境变量（仅用于 system + NO_PROXY 并发回归单测）。
+  @visibleForTesting
+  static Map<String, String>? environmentOverrideForTest;
+
   static const String reconnectLavfOptions =
       'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5';
 
@@ -201,7 +207,8 @@ abstract final class NetworkProxyRuntime {
           mediaKitProxyUrl: 'http://$formattedHost:$safePort',
         );
       case NetworkProxyMode.system:
-        final env = environment ?? Platform.environment;
+        final env =
+            environment ?? environmentOverrideForTest ?? Platform.environment;
         if (targetUri != null && _matchesNoProxy(targetUri.host, env)) {
           return const ProxyResolution.direct();
         }

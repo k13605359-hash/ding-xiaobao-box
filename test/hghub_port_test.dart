@@ -2065,6 +2065,464 @@ void main() {
       expect(player.externalSubtitleTitle, '外挂X');
       expect(player.selectedSubtitle.id, '22');
     });
+
+    test('R6-ARCH 回归1: 重连1完成后立即释放_retrying，外挂X等待期内触发真·重连2不被吞且保住外挂X', () async {
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 300),
+      );
+      addTearDown(player.disposeOnce);
+
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/r6-reconnect.m3u8',
+          title: '第1集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      final loadX = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂X\n',
+        title: '外挂X',
+      );
+      player.debugHandleNativeTracks([SubtitleTrack('10', '外挂X', 'und')]);
+      expect(await loadX, isTrue);
+
+      var openCount = 0;
+      // 重连1：完成 open() 后异步恢复外挂X，绝不占着 _retrying 阻塞后续断流重连
+      await player.debugTriggerReconnect(
+        'drop1',
+        onOpen: () async {
+          openCount += 1;
+        },
+      );
+      expect(openCount, 1);
+      expect(player.isRetryingForTest, isFalse);
+
+      // 此时外挂X仍在 300ms 确认等待期，立即触发第2次断流重连
+      await player.debugTriggerReconnect(
+        'drop2',
+        onOpen: () async {
+          openCount += 1;
+        },
+      );
+      expect(openCount, 2);
+      expect(player.isRetryingForTest, isFalse);
+
+      // 上报重连2的原生新轨道，确认外挂X完整保住并挂回，且重连1旧等待已作废
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      player.debugHandleNativeTracks([SubtitleTrack('33', '外挂X', 'und')]);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(player.subtitlesEnabled, isTrue);
+      expect(player.externalSubtitleTitle, '外挂X');
+      expect(player.selectedSubtitle.id, '33');
+    });
+
+    test('R6-ARCH 回归2: 完整4步 直连(allowLan=true, 10.0.0.8) → 代理 → 撤allowLan → 再直连，必重跑DNS并停播拦截', () async {
+      var allowLan = true;
+      var dnsCalls = 0;
+      final writes = <({bool isProxied, Uri? targetUri})>[];
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (host) async {
+          dnsCalls += 1;
+          return [InternetAddress('10.0.0.8')];
+        },
+        nativeProxyWriteHookForTest: (liveRes, targetUri) async {
+          writes.add((isProxied: liveRes.isProxied, targetUri: targetUri));
+          return true;
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      const proxyOff = NetworkProxySettings(mode: NetworkProxyMode.off);
+      const proxyCustom = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+
+      // 1) allowLan=true 直连起播内网解析域名
+      NetworkProxyRuntime.apply(proxyOff);
+      expect(
+        await player.openRemoteStream(
+          'https://lan-vod.example.com/live.m3u8',
+          title: '内网测试',
+          allowLan: true,
+          allowLanProvider: () => allowLan,
+        ),
+        isTrue,
+      );
+      expect(dnsCalls, 1);
+
+      // 2) 播中切代理
+      NetworkProxyRuntime.apply(proxyCustom);
+      expect(await player.applyNetworkProxy(), isTrue);
+      expect(player.appliedProxyUrl, 'http://127.0.0.1:7890');
+
+      // 3) 撤销局域网权限
+      allowLan = false;
+
+      // 4) 再次切回直连：废除跨切换缓存后必须重跑第2次DNS并停播拦截，随后仅写空闲严格直连
+      NetworkProxyRuntime.apply(proxyOff);
+      expect(await player.applyNetworkProxy(), isFalse);
+      expect(dnsCalls, 2);
+      expect(player.isPlaying, isFalse);
+      expect(player.hasActiveMedia, isFalse);
+      expect(player.hasPlaybackError, isTrue);
+      expect(player.statusText, contains('代理切换已拦截'));
+      expect(writes.last.isProxied, isFalse);
+      expect(writes.last.targetUri, isNull);
+    });
+
+    test('R6-ARCH 回归3: 真实 _nativeProxyQueue FIFO 门控下 A1(挂起) → B1 → A2 仅落盘最终有效配置，过期代次出队零写入', () async {
+      final holdA1 = Completer<bool>();
+      final entered = <String>[];
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        nativeProxyWriteHookForTest: (liveRes, _) {
+          final label = liveRes.isProxied ? liveRes.mediaKitProxyUrl : 'DIRECT';
+          entered.add(label);
+          if (entered.length == 1) {
+            return holdA1.future;
+          }
+          return Future<bool>.value(true);
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      const proxyA = NetworkProxySettings(mode: NetworkProxyMode.off);
+      const proxyB = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+
+      NetworkProxyRuntime.apply(proxyA);
+      final fA1 = player.applyNetworkProxy();
+      await Future<void>.delayed(Duration.zero);
+      expect(entered, ['DIRECT']);
+
+      // A1 占住真实 FIFO 队头期间，连续切 B1 再切回 A2
+      NetworkProxyRuntime.apply(proxyB);
+      final fB1 = player.applyNetworkProxy();
+      NetworkProxyRuntime.apply(proxyA);
+      final fA2 = player.applyNetworkProxy();
+
+      // 放行 A1：B1 已过期应在队内被 isStale() 丢弃（零写入），最终仅 A2 落盘
+      holdA1.complete(true);
+      expect(await fA1, isFalse);
+      expect(await fB1, isFalse);
+      expect(await fA2, isTrue);
+      expect(entered, ['DIRECT', 'DIRECT']);
+      expect(player.lastAppliedProxySettings, proxyA);
+      expect(player.appliedProxyUrl, isEmpty);
+    });
+
+    test('R6-ARCH 回归4: _nativeProxyQueue 排队等待写入期间撤销 allowLan，队内写前复核拦截且零直连写入并停播收口', () async {
+      var allowLan = true;
+      final holdHead = Completer<bool>();
+      final writes = <({bool isProxied, Uri? targetUri})>[];
+      var writeIdx = 0;
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => [InternetAddress('10.0.0.8')],
+        nativeProxyWriteHookForTest: (liveRes, targetUri) {
+          writeIdx += 1;
+          writes.add((isProxied: liveRes.isProxied, targetUri: targetUri));
+          // 第2次写入（播中切代理）卡住队头，让随后的切直连请求在真实队列中排队等待
+          if (writeIdx == 2) {
+            return holdHead.future;
+          }
+          return Future<bool>.value(true);
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      const proxyOff = NetworkProxySettings(mode: NetworkProxyMode.off);
+      const proxyCustom = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+
+      // 起播走代理（不触发内网直连）
+      NetworkProxyRuntime.apply(proxyCustom);
+      expect(
+        await player.openRemoteStream(
+          'https://lan-queue.example.com/ep1.m3u8',
+          title: '队列撤权测试',
+          allowLan: true,
+          allowLanProvider: () => allowLan,
+        ),
+        isTrue,
+      );
+      expect(writes.length, 1);
+
+      // 切到另一代理占住 _nativeProxyQueue 队头
+      const proxyCustom2 = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7891,
+      );
+      NetworkProxyRuntime.apply(proxyCustom2);
+      final headFuture = player.applyNetworkProxy();
+      await Future<void>.delayed(Duration.zero);
+      expect(writes.length, 2);
+
+      // 此时 allowLan 仍为 true，发起切直连：前置 DNS 通过后进入 _nativeProxyQueue 排队
+      NetworkProxyRuntime.apply(proxyOff);
+      final directFuture = player.applyNetworkProxy();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      // 排队期间撤销局域网权限，再放行队头
+      allowLan = false;
+      holdHead.complete(true);
+      await headFuture;
+      expect(await directFuture, isFalse);
+
+      // 断言：活动流目标从未被写成直连，停播后仅落盘 targetUri==null 的空闲严格直连
+      final activeDirectWrites = writes.where(
+        (w) => !w.isProxied && w.targetUri != null,
+      );
+      expect(activeDirectWrites, isEmpty);
+      expect(player.isPlaying, isFalse);
+      expect(player.hasActiveMedia, isFalse);
+      expect(player.statusText, contains('代理切换已拦截'));
+      expect(writes.last.isProxied, isFalse);
+      expect(writes.last.targetUri, isNull);
+    });
+
+    test('R6-ARCH 回归5: system+NO_PROXY 跨剧集隔离，流X等DNS期间切流Y起播，X返回绝不覆盖Y', () async {
+      NetworkProxyRuntime.environmentOverrideForTest = {
+        'HTTP_PROXY': 'http://127.0.0.1:7890',
+        'HTTPS_PROXY': 'http://127.0.0.1:7890',
+        'NO_PROXY': 'ep-x.example.com',
+      };
+      addTearDown(() => NetworkProxyRuntime.environmentOverrideForTest = null);
+
+      final holdDnsX = Completer<List<InternetAddress>>();
+      var xDnsCalls = 0;
+      final writes = <({bool isProxied, Uri? targetUri})>[];
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (host) {
+          if (host == 'ep-x.example.com') {
+            xDnsCalls += 1;
+            if (xDnsCalls == 1) {
+              return Future<List<InternetAddress>>.value(
+                [InternetAddress('93.184.216.34')],
+              );
+            }
+            return holdDnsX.future;
+          }
+          return Future<List<InternetAddress>>.value(
+            [InternetAddress('93.184.216.35')],
+          );
+        },
+        nativeProxyWriteHookForTest: (liveRes, targetUri) async {
+          writes.add((isProxied: liveRes.isProxied, targetUri: targetUri));
+          return true;
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      // 起播流 X（命中 NO_PROXY → 直连）
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.system),
+      );
+      expect(
+        await player.openRemoteStream(
+          'https://ep-x.example.com/1.m3u8',
+          title: '流X',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      writes.clear();
+
+      // 对流 X 发起一次播中 applyNetworkProxy，并让其卡在第2次 DNS 解析
+      final applyXFuture = player.applyNetworkProxy();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(xDnsCalls, 2);
+
+      // DNS 挂起期间切换新流 Y（不命中 NO_PROXY → 必须走代理）
+      expect(
+        await player.openRemoteStream(
+          'https://ep-y.example.com/2.m3u8',
+          title: '流Y',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      expect(writes.length, 1);
+      expect(writes.single.isProxied, isTrue);
+      expect(writes.single.targetUri?.host, 'ep-y.example.com');
+
+      // 放行流 X 的迟到 DNS（即使返回内网 IP 也绝不能停播或覆写新流 Y）
+      holdDnsX.complete([InternetAddress('127.0.0.1')]);
+      expect(await applyXFuture, isFalse);
+
+      expect(player.isPlaying, isTrue);
+      expect(player.hasPlaybackError, isFalse);
+      expect(player.currentTitle, '流Y');
+      expect(player.appliedProxyUrl, 'http://127.0.0.1:7890');
+      // 确认流 X 零次落盘覆写
+      expect(writes.length, 1);
+    });
+
+    test('R6-ARCH 回归6: 重连 open() 期间切代理成功完整恢复倍速与外挂X，切直连DNS拦截则停播且零恢复', () async {
+      // 子场景 A：重连 open() 期间合法切换代理 → 不受起步旧 _hasPlaybackError 误杀，完整执行恢复
+      final playerOk = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 250),
+        nativeProxyWriteHookForTest: (_, _) async => true,
+      );
+      addTearDown(playerOk.disposeOnce);
+
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      const proxyB = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7891,
+      );
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await playerOk.openRemoteStream(
+          'https://example.com/reconnect-ok.m3u8',
+          title: '恢复成功测试',
+          rate: 1.5,
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      final loadXOk = playerOk.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂X\n',
+        title: '外挂X',
+      );
+      playerOk.debugHandleNativeTracks([SubtitleTrack('10', '外挂X', 'und')]);
+      expect(await loadXOk, isTrue);
+
+      final restoredRatesOk = <double>[];
+      await playerOk.debugTriggerReconnect(
+        'socket drop',
+        onOpen: () async {
+          // open() 期间切换到合法代理 B
+          NetworkProxyRuntime.apply(proxyB);
+        },
+        onPostReconnectRestore: (rate, _) => restoredRatesOk.add(rate),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      playerOk.debugHandleNativeTracks([SubtitleTrack('40', '外挂X', 'und')]);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(playerOk.appliedProxyUrl, 'http://127.0.0.1:7891');
+      expect(restoredRatesOk, [1.5]);
+      expect(playerOk.externalSubtitleTitle, '外挂X');
+      expect(playerOk.selectedSubtitle.id, '40');
+
+      // 子场景 B：重连 open() 期间切回直连且 DNS 解析为内网 IP（allowLan=false）→ 停播拦截且零恢复
+      final playerBlocked = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => [InternetAddress('10.0.0.9')],
+        nativeProxyWriteHookForTest: (_, _) async => true,
+      );
+      addTearDown(playerBlocked.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await playerBlocked.openRemoteStream(
+          'https://lan-reconnect.example.com/ep1.m3u8',
+          title: '恢复拦截测试',
+          rate: 1.5,
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      final restoredRatesBlocked = <double>[];
+      await playerBlocked.debugTriggerReconnect(
+        'socket drop',
+        onOpen: () async {
+          // open() 期间切回直连，触发 post-open DNS 安全拦截
+          NetworkProxyRuntime.apply(
+            const NetworkProxySettings(mode: NetworkProxyMode.off),
+          );
+        },
+        onPostReconnectRestore: (rate, _) => restoredRatesBlocked.add(rate),
+      );
+
+      expect(restoredRatesBlocked, isEmpty);
+      expect(playerBlocked.isPlaying, isFalse);
+      expect(playerBlocked.hasActiveMedia, isFalse);
+      expect(playerBlocked.hasPlaybackError, isTrue);
+      expect(playerBlocked.statusText, contains('代理切换已拦截'));
+    });
+
+    test('R6-ARCH 总控红队补强: 空闲态 system 代理排队期间起播 NO_PROXY 直连流 Y，空闲代理出队零覆写 Y', () async {
+      NetworkProxyRuntime.environmentOverrideForTest = {
+        'HTTP_PROXY': 'http://127.0.0.1:7890',
+        'HTTPS_PROXY': 'http://127.0.0.1:7890',
+        'NO_PROXY': 'direct-y.example.com',
+      };
+      addTearDown(() => NetworkProxyRuntime.environmentOverrideForTest = null);
+
+      final holdHead = Completer<bool>();
+      final writes = <({bool isProxied, Uri? targetUri})>[];
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => [InternetAddress('93.184.216.34')],
+        nativeProxyWriteHookForTest: (liveRes, targetUri) {
+          writes.add((isProxied: liveRes.isProxied, targetUri: targetUri));
+          if (writes.length == 1) {
+            return holdHead.future;
+          }
+          return Future<bool>.value(true);
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      // 1) 初始占住队头（关闭代理）
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.off),
+      );
+      final head = player.applyNetworkProxy();
+      await Future<void>.delayed(Duration.zero);
+      expect(writes.length, 1);
+
+      // 2) 空闲态切到 system（targetUri==null -> 解析为代理），排在队头后面等待
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.system),
+      );
+      final idleSystemApply = player.applyNetworkProxy();
+
+      // 3) 排队期间起播命中 NO_PROXY 的直连流 Y（openGeneration 递增且 _activeCleanUrl 非空）
+      final openYFuture = player.openRemoteStream(
+        'https://direct-y.example.com/1.m3u8',
+        title: '直连流Y',
+        allowLan: false,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      // 4) 放行队头：空闲态 system 代理出队前因 openGeneration 变更直接跳过（零写入），流 Y 写入直连
+      holdHead.complete(true);
+      await head;
+      expect(await idleSystemApply, isFalse);
+      expect(await openYFuture, isTrue);
+
+      // 确认流 Y 最终落盘为直连，且空闲态的代理写入从未落盘覆盖 Y
+      final proxyWrites = writes.where((w) => w.isProxied).toList();
+      expect(proxyWrites, isEmpty);
+      expect(writes.last.isProxied, isFalse);
+      expect(writes.last.targetUri?.host, 'direct-y.example.com');
+      expect(player.appliedProxyUrl, isEmpty);
+    });
   });
 }
 
