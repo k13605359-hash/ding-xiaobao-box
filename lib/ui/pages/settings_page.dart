@@ -834,7 +834,7 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
     });
     await widget.settings.setProxy(next);
     final applied = await widget.playerController.applyNetworkProxy();
-    if (!mounted) return;
+    if (!mounted || widget.settings.proxy != next) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(

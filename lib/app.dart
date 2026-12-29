@@ -73,8 +73,7 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
   late final AppPlayerController _playerController = AppPlayerController(
     enableNativePlayer: widget.enableNativePlayer,
   );
-  NetworkProxySettings? _lastAppliedProxy;
-  int _proxyApplySeq = 0;
+  NetworkProxySettings? _lastObservedProxy;
 
   late final BackupService _backupService = BackupService(
     sourceRepository: _sourceRepository,
@@ -113,24 +112,17 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       );
     }
     await _playerController.setRate(_settingsController.playbackSpeed);
-    final initProxy = _settingsController.proxy;
-    if (await _playerController.applyNetworkProxy()) {
-      _lastAppliedProxy = initProxy;
-    }
+    _lastObservedProxy = _settingsController.proxy;
+    await _playerController.applyNetworkProxy();
     _settingsController.addListener(_onSettingsChanged);
   }
 
   void _onSettingsChanged() {
     final nextProxy = _settingsController.proxy;
-    if (nextProxy != _lastAppliedProxy) {
-      final seq = ++_proxyApplySeq;
-      unawaited(
-        _playerController.applyNetworkProxy().then((ok) {
-          if (mounted && ok && seq == _proxyApplySeq) {
-            _lastAppliedProxy = nextProxy;
-          }
-        }),
-      );
+    if (nextProxy != _lastObservedProxy) {
+      // 立即记录已派发的最新目标配置，确保 A→B→A 快速切回时必触发新一轮 applyNetworkProxy（P1-A）。
+      _lastObservedProxy = nextProxy;
+      unawaited(_playerController.applyNetworkProxy());
     }
   }
 

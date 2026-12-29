@@ -1206,15 +1206,18 @@ void main() {
       expect(await loadAFuture, isFalse);
       expect(player.selectedSubtitle.id, '1');
 
-      // 2) 外挂A真正回报同名新增轨 -> 确认成功；随后加载外挂B挂起时用户手动切到 builtin2 -> B 超时绝不覆盖回外挂A
+      // 2) 外挂A重试时自动分配唯一标题，旧迟到同名轨不误认，匹配唯一标题后确认成功；
+      //    随后加载外挂B挂起时用户手动切到 builtin2 -> B 超时绝不覆盖回外挂A
       final loadAOkFuture = player.loadExternalSubtitleData(
         'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂A\n',
         title: '外挂A',
       );
+      final assignedTitleA = player.externalSubtitleTitle;
+      expect(assignedTitleA, '外挂A (2)');
       player.debugHandleNativeTracks([
         builtin1,
         builtin2,
-        SubtitleTrack('4', '外挂A', 'und'),
+        SubtitleTrack('4', assignedTitleA, 'und'),
       ]);
       expect(await loadAOkFuture, isTrue);
       expect(player.selectedSubtitle.id, '4');
@@ -1227,6 +1230,114 @@ void main() {
       await player.selectSubtitleTrack(builtin2);
       expect(await loadBFuture, isFalse);
       expect(player.selectedSubtitle.id, '2');
+    });
+
+    test('P1-B/P1-C 连续导入竞态：双失败绝不恢复未确认外挂，同名远程字幕不串轨', () async {
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 80),
+      );
+      addTearDown(player.disposeOnce);
+      await player.openRemoteStream(
+        'https://example.com/ep1.m3u8',
+        title: '第1集',
+        allowLan: false,
+      );
+      final builtin1 = SubtitleTrack('1', '中文字幕', 'zh');
+      player.debugSetSubtitleTracks([builtin1]);
+      await player.selectSubtitleTrack(builtin1);
+
+      // 路径 A：连续导入外挂A → 外挂B，均无轨道回报超时 -> 必须回滚到最初已确认的 builtin1，绝不恢复未确认的 A！
+      final failA = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n未确认A\n',
+        title: '远程字幕',
+      );
+      final failB = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:03.000 --> 00:00:04.000\n未确认B\n',
+        title: '远程字幕',
+      );
+      expect(await failA, isFalse);
+      expect(await failB, isFalse);
+      expect(player.selectedSubtitle.id, '1');
+      expect(player.externalSubtitleTitle, isEmpty);
+
+      // 路径 B：同名连续加载「远程字幕」C → D，C 的迟到轨道绝不被 D 误认，只有 D 自己的唯一标题轨才能确认！
+      final loadC = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:05.000 --> 00:00:06.000\n远程C\n',
+        title: '远程字幕',
+      );
+      final titleC = player.externalSubtitleTitle;
+      final loadD = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:07.000 --> 00:00:08.000\n远程D\n',
+        title: '远程字幕',
+      );
+      final titleD = player.externalSubtitleTitle;
+      expect(titleD, isNot(titleC));
+
+      // C 的迟到轨道到达：不能触发 D 确认
+      player.debugHandleNativeTracks([
+        builtin1,
+        SubtitleTrack('10', titleC, 'und'),
+      ]);
+      // 随后 D 的真实轨道到达：精准锁定 id=11
+      player.debugHandleNativeTracks([
+        builtin1,
+        SubtitleTrack('10', titleC, 'und'),
+        SubtitleTrack('11', titleD, 'und'),
+      ]);
+      expect(await loadC, isFalse);
+      expect(await loadD, isTrue);
+      expect(player.selectedSubtitle.id, '11');
+      expect(player.selectedSubtitle.title, titleD);
+    });
+
+    test('P1-A: 快速切换代理 A→B→A 序号保护，B 的迟到成功结果绝不覆盖回 A', () async {
+      final completerB = Completer<bool>();
+      final completerA2 = Completer<bool>();
+      var callIdx = 0;
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        proxyApplyOverrideForTest: (_) {
+          callIdx += 1;
+          if (callIdx == 1) return Future<bool>.value(true); // 初始 A
+          if (callIdx == 2) return completerB.future; // 切 B（慢）
+          return completerA2.future; // 快速切回 A（快）
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      const proxyA = NetworkProxySettings(mode: NetworkProxyMode.off);
+      const proxyB = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+
+      NetworkProxyRuntime.apply(proxyA);
+      expect(await player.applyNetworkProxy(), isTrue);
+      expect(player.lastAppliedProxySettings, proxyA);
+      expect(player.appliedProxyUrl, isEmpty);
+
+      // 切到 B（尚未完成）
+      NetworkProxyRuntime.apply(proxyB);
+      final futureB = player.applyNetworkProxy();
+      // 立即切回 A
+      NetworkProxyRuntime.apply(proxyA);
+      final futureA2 = player.applyNetworkProxy();
+      // 同目标并发调用应复用同一个 future（零重复写入）
+      final futureA2Dup = player.applyNetworkProxy();
+      expect(identical(futureA2, futureA2Dup), isTrue);
+
+      // A2 先完成，B 稍后才迟到返回 true
+      completerA2.complete(true);
+      expect(await futureA2, isTrue);
+      completerB.complete(true);
+      expect(await futureB, isFalse);
+
+      // 最终记录必须牢牢停在 A，绝不被迟到的 B 覆盖！
+      expect(player.lastAppliedProxySettings, proxyA);
+      expect(player.appliedProxyUrl, isEmpty);
     });
 
     test('P2-A: 原生轨道回传未出现新增轨时绝不盲选已有最后一轨', () async {
@@ -1307,14 +1418,26 @@ void main() {
         throwsFormatException,
       );
       expect(
+        () => SubtitleParser.toWebVtt(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000 size:150%\n越界宽度\n',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => SubtitleParser.toWebVtt(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000 position:999%\n越界位置\n',
+        ),
+        throwsFormatException,
+      );
+      expect(
         SubtitleParser.toWebVtt(
-          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:center line:90%\n合法设置\n',
+          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:center line:90% position:50% size:80%\n合法设置\n',
         ),
         contains('合法设置'),
       );
     });
 
-    test('P1-H: 换源遇到上下篇、不同季度（含 S02E05 / 第二季）与特典 SP 时绝不误判精确匹配', () {
+    test('P1-H: 换源遇到上下篇、不同季度（含 S02E05 / S02EP05 / 第二季）与复合特典（SP01 第01集（上））时绝不误判精确匹配', () {
       const detail = VodDetail(
         id: 'v_part',
         name: '分篇剧',
@@ -1339,8 +1462,13 @@ void main() {
                 isDirectStream: true,
               ),
               PlayEpisode(
-                title: '第01集',
-                url: 'https://b.example.com/ep01.m3u8',
+                title: 'S01EP05',
+                url: 'https://b.example.com/s01ep05.m3u8',
+                isDirectStream: true,
+              ),
+              PlayEpisode(
+                title: '第01集（上）',
+                url: 'https://b.example.com/ep01a.m3u8',
                 isDirectStream: true,
               ),
             ],
@@ -1368,6 +1496,13 @@ void main() {
       );
       expect(compactSeasonMismatch.exactMatched, isFalse);
 
+      final compactEpSeasonMismatch = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: 'S02EP05',
+        currentIndex: 3,
+      );
+      expect(compactEpSeasonMismatch.exactMatched, isFalse);
+
       final cnSeasonMismatch = SourceSwitchService.resolveAlignedTarget(
         detail,
         currentTitle: '第二季 第05集',
@@ -1375,12 +1510,13 @@ void main() {
       );
       expect(cnSeasonMismatch.exactMatched, isFalse);
 
-      final spMismatch = SourceSwitchService.resolveAlignedTarget(
+      // 复合特典+上下篇：两者都能提取第 1 集且均含「（上）」，必须真实进入限定词比较并因 SP 冲突拒绝！
+      final compoundSpMismatch = SourceSwitchService.resolveAlignedTarget(
         detail,
-        currentTitle: 'SP01',
-        currentIndex: 3,
+        currentTitle: 'SP01 第01集（上）',
+        currentIndex: 4,
       );
-      expect(spMismatch.exactMatched, isFalse);
+      expect(compoundSpMismatch.exactMatched, isFalse);
     });
 
     test('P1-I: 不可播网页预告不计基线、首集带全12集备注后第2集不漏报、旧2集+全12集备注绝不覆盖或误亮红点', () async {

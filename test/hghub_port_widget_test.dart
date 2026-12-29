@@ -1143,9 +1143,13 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // 1) 并发跨源加载：源 A 先返回进入 hits，源 B 挂起期间删除 A，B 返回后汇总不得恢复 A（P1-F）
+    // 1) 真实制造并发跨源时序：开启 B 挂起开关 → 点击“跨源最新” → 确认 A 已返回进入 hits 且 B 仍在挂起 → 删除 A → 放行 B → 汇总不得恢复 A（P1-F）
+    vod.armHoldForB = true;
     await tester.tap(find.text('跨源最新'));
     await tester.pump();
+    await tester.pump();
+    expect(vod.aReturned, isTrue);
+    expect(vod.bWaiting, isTrue);
     await sources.deleteSource('a');
     holdB.complete();
     await tester.pumpAndSettle();
@@ -1407,6 +1411,9 @@ class _ConcurrentCrossSourceVodService extends VodService {
   _ConcurrentCrossSourceVodService(this.holdB);
 
   final Completer<void> holdB;
+  bool armHoldForB = false;
+  bool aReturned = false;
+  bool bWaiting = false;
   int crossFetchCountForB = 0;
 
   @override
@@ -1419,8 +1426,13 @@ class _ConcurrentCrossSourceVodService extends VodService {
     bool forceRefresh = false,
     Duration? timeout,
   }) async {
-    if (source.id == 'b' && forceRefresh && !holdB.isCompleted) {
+    if (source.id == 'b' && armHoldForB && !holdB.isCompleted) {
+      bWaiting = true;
       await holdB.future;
+      bWaiting = false;
+    }
+    if (source.id == 'a') {
+      aReturned = true;
     }
     if (source.id == 'b' && forceRefresh) {
       crossFetchCountForB += 1;

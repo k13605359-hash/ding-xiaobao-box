@@ -204,9 +204,57 @@ abstract final class SubtitleParser {
     return '${kept.join('\n\n')}\n';
   }
 
-  static final RegExp _vttCueSettingRe = RegExp(
-    r'^(?:vertical:(?:rl|lr)|line:(?:-?\d+(?:\.\d+)?%?(?:,(?:start|center|end))?)|position:\d+(?:\.\d+)?%(?:,(?:line-left|center|line-right))?|size:\d+(?:\.\d+)?%|align:(?:start|center|end|left|right))$',
-  );
+  static bool _isValidPercentage(String raw) {
+    if (!raw.endsWith('%')) return false;
+    final numStr = raw.substring(0, raw.length - 1);
+    if (!RegExp(r'^\d+(?:\.\d+)?$').hasMatch(numStr)) return false;
+    final val = double.tryParse(numStr);
+    return val != null && val >= 0 && val <= 100;
+  }
+
+  static bool _isValidVttCueSetting(String token) {
+    final idx = token.indexOf(':');
+    if (idx <= 0 || idx >= token.length - 1) return false;
+    final key = token.substring(0, idx);
+    final value = token.substring(idx + 1);
+    switch (key) {
+      case 'vertical':
+        return value == 'rl' || value == 'lr';
+      case 'align':
+        return value == 'start' ||
+            value == 'center' ||
+            value == 'end' ||
+            value == 'left' ||
+            value == 'right';
+      case 'size':
+        return _isValidPercentage(value);
+      case 'position':
+        final parts = value.split(',');
+        if (parts.length > 2) return false;
+        if (!_isValidPercentage(parts[0])) return false;
+        if (parts.length == 2) {
+          return parts[1] == 'line-left' ||
+              parts[1] == 'center' ||
+              parts[1] == 'line-right';
+        }
+        return true;
+      case 'line':
+        final parts = value.split(',');
+        if (parts.length > 2) return false;
+        final posOk = parts[0].endsWith('%')
+            ? _isValidPercentage(parts[0])
+            : RegExp(r'^-?\d+$').hasMatch(parts[0]);
+        if (!posOk) return false;
+        if (parts.length == 2) {
+          return parts[1] == 'start' ||
+              parts[1] == 'center' ||
+              parts[1] == 'end';
+        }
+        return true;
+      default:
+        return false;
+    }
+  }
 
   static bool _isValidVttTimingLine(String line) {
     final parts = line.split('-->');
@@ -218,7 +266,7 @@ abstract final class SubtitleParser {
     final end = _parseTimestamp(rightTokens.first);
     if (end == null || end.ms <= start.ms) return false;
     for (final setting in rightTokens.skip(1)) {
-      if (!_vttCueSettingRe.hasMatch(setting)) {
+      if (!_isValidVttCueSetting(setting)) {
         return false;
       }
     }

@@ -32,6 +32,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     HostLookup? hostLookup,
     this.externalSyncTimeout = const Duration(seconds: 3),
     this.requireExternalTrackSyncForTest = false,
+    this.proxyApplyOverrideForTest,
   })  : _hostLookup = hostLookup ?? InternetAddress.lookup,
         _customHostLookup = hostLookup != null {
     WidgetsBinding.instance.addObserver(this);
@@ -46,6 +47,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   /// 测试模式下强制开启原生轨道同步确认流程，用于单测直接验证 P1-B / P1-C / P2-A。
   @visibleForTesting
   final bool requireExternalTrackSyncForTest;
+
+  /// 测试辅助：可控异步代理应用回调，用于直接验证 A→B→A 快速切换的序号保护（P1-A）。
+  @visibleForTesting
+  final Future<bool> Function(ProxyResolution resolution)?
+      proxyApplyOverrideForTest;
 
   /// libmpv 常见可恢复解码/音频回退日志特征（不应触发断流重连或中断播放）。
   static const List<String> _recoverableLogHints = [
@@ -103,8 +109,27 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   final List<SubtitleTrack> _subtitleTracks = [];
   SubtitleTrack _selectedSubtitle = SubtitleTrack.no();
   SubtitleTrack? _rememberedSubtitle;
-  ({String vtt, String title, String? syncedTrackId})? _activeExternalSubtitle;
-  final Map<String, ({String vtt, String title})> _externalByTrackId = {};
+  ({
+    String vtt,
+    String title,
+    String baseTitle,
+    String? syncedTrackId,
+  })? _activeExternalSubtitle;
+  final Map<String, ({String vtt, String baseTitle, String nativeTitle})>
+      _externalByTrackId = {};
+  final Set<String> _usedExternalTitles = {};
+  ({
+    String externalTitle,
+    ({
+      String vtt,
+      String title,
+      String baseTitle,
+      String? syncedTrackId,
+    })? activeExternal,
+    SubtitleTrack selected,
+    SubtitleTrack? remembered,
+    bool enabled,
+  })? _pendingRollbackSnapshot;
   Set<String> _preExternalTrackIds = const {};
   bool _awaitingExternalTrackSync = false;
   Completer<bool>? _externalSyncCompleter;
@@ -112,6 +137,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool _subtitlesEnabled = true;
   String _externalSubtitleTitle = '';
   String _appliedProxyUrl = '';
+  int _proxyApplySeq = 0;
+  NetworkProxySettings? _lastAppliedProxySettings;
+  ({
+    NetworkProxySettings settings,
+    Uri? targetUri,
+    Future<bool> future,
+  })? _inflightProxyApply;
 
   PlaybackProgressCallback? _onProgress;
   VoidCallback? _onCompleted;
@@ -145,6 +177,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool get subtitlesEnabled => _subtitlesEnabled;
   String get externalSubtitleTitle => _externalSubtitleTitle;
   String get appliedProxyUrl => _appliedProxyUrl;
+  @visibleForTesting
+  NetworkProxySettings? get lastAppliedProxySettings =>
+      _lastAppliedProxySettings;
 
   /// 判断 libmpv 报错日志是否为可恢复软解回退告警。
   @visibleForTesting
@@ -564,6 +599,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           notifyListeners();
           return false;
         }
+        _appliedProxyUrl = proxyResolution.mediaKitProxyUrl;
       }
       if (_disposed || generation != _openGeneration) return false;
 
@@ -987,6 +1023,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           await _stopNativeSerialized(player);
           return;
         }
+        _appliedProxyUrl = reconnectProxy.mediaKitProxyUrl;
       }
       if (_disposed ||
           _manualStop ||
@@ -1020,8 +1057,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       _pendingPlayingError = null;
       _hasNativeStream = true;
       // 重连会清空原生轨道列表，同步清空旧轨道 ID 映射防重连后与内置轨 ID 冲突（P2-B）。
+      final confirmedExt =
+          _awaitingExternalTrackSync ? null : _activeExternalSubtitle;
+      _completeExternalSync(false);
+      _pendingRollbackSnapshot = null;
+      _awaitingExternalTrackSync = false;
       _externalByTrackId.clear();
       _subtitleTracks.clear();
+      _usedExternalTitles.clear();
       _rememberedSubtitle = null;
       await player.open(Media(activeUrl, httpHeaders: _activeHeaders));
       if (_disposed ||
@@ -1034,12 +1077,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (lastPosition > Duration.zero && knownDuration > Duration.zero) {
         await player.seek(lastPosition);
       }
-      final ext = _activeExternalSubtitle;
-      if (_subtitlesEnabled && ext != null) {
+      if (_subtitlesEnabled && confirmedExt != null) {
         _preExternalTrackIds = _subtitleTracks.map((t) => t.id).toSet();
+        _usedExternalTitles.add(confirmedExt.title);
         final track = SubtitleTrack.data(
-          ext.vtt,
-          title: ext.title,
+          confirmedExt.vtt,
+          title: confirmedExt.title,
           language: 'und',
         );
         _selectedSubtitle = track;
@@ -1253,10 +1296,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _activeExternalSubtitle = (
             vtt: ext.vtt,
             title: ext.title,
+            baseTitle: ext.baseTitle,
             syncedTrackId: matched.id,
           );
-          _externalByTrackId[matched.id] = (vtt: ext.vtt, title: ext.title);
+          _externalByTrackId[matched.id] = (
+            vtt: ext.vtt,
+            baseTitle: ext.baseTitle,
+            nativeTitle: ext.title,
+          );
         }
+        _pendingRollbackSnapshot = null;
         _awaitingExternalTrackSync = false;
         _completeExternalSync(true);
       }
@@ -1267,12 +1316,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   void _resetSubtitleState() {
     _completeExternalSync(false);
     _externalLoadSeq += 1;
+    _pendingRollbackSnapshot = null;
     _subtitleTracks.clear();
     _selectedSubtitle = SubtitleTrack.no();
     _rememberedSubtitle = null;
     _externalSubtitleTitle = '';
     _activeExternalSubtitle = null;
     _externalByTrackId.clear();
+    _usedExternalTitles.clear();
     _preExternalTrackIds = const {};
     _awaitingExternalTrackSync = false;
   }
@@ -1354,34 +1405,79 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// 代理变更后写入播放内核（按当前目标流动态切换 stream-lavf-o 与 demuxer-lavf-o），
-  /// 新请求与下次起播即生效；写入/回读失败返回 false 并更新状态提示。
-  Future<bool> applyNetworkProxy() async {
+  /// 内部统一串行代次保护与同目标并发合并，彻底杜绝 A→B→A 快速切换时旧结果回写污染（P1-A）。
+  Future<bool> applyNetworkProxy() {
     final targetUri =
         _activeCleanUrl != null ? Uri.tryParse(_activeCleanUrl!) : null;
+    final expectedSettings = NetworkProxyRuntime.current;
+    final inflight = _inflightProxyApply;
+    if (inflight != null &&
+        inflight.settings == expectedSettings &&
+        inflight.targetUri == targetUri) {
+      return inflight.future;
+    }
+    final seq = ++_proxyApplySeq;
     final res = NetworkProxyRuntime.resolveFor(targetUri);
-    final player = _player;
-    if (player == null) {
-      _appliedProxyUrl = res.mediaKitProxyUrl;
-      notifyListeners();
-      return true;
-    }
-    final platform = player.platform;
-    if (platform is NativePlayer) {
-      final ok = await _applyNativeProxy(
-        platform,
-        targetUri: targetUri,
-        resolution: res,
-      );
-      if (!ok) {
-        _statusText = '代理或安全白名单写入播放内核失败，下次起播前将强制校验并拦截。';
+    final future = _runNetworkProxyApply(
+      seq: seq,
+      expectedSettings: expectedSettings,
+      targetUri: targetUri,
+      resolution: res,
+    );
+    final entry = (
+      settings: expectedSettings,
+      targetUri: targetUri,
+      future: future,
+    );
+    _inflightProxyApply = entry;
+    future.whenComplete(() {
+      if (identical(_inflightProxyApply, entry)) {
+        _inflightProxyApply = null;
       }
-      notifyListeners();
-      return ok;
+    });
+    return future;
+  }
+
+  Future<bool> _runNetworkProxyApply({
+    required int seq,
+    required NetworkProxySettings expectedSettings,
+    required Uri? targetUri,
+    required ProxyResolution resolution,
+  }) async {
+    bool ok;
+    if (proxyApplyOverrideForTest != null) {
+      try {
+        ok = await proxyApplyOverrideForTest!(resolution);
+      } catch (_) {
+        ok = false;
+      }
     } else {
-      _appliedProxyUrl = res.mediaKitProxyUrl;
-      notifyListeners();
-      return true;
+      final player = _player;
+      final platform = player?.platform;
+      if (player == null || platform is! NativePlayer) {
+        ok = true;
+      } else {
+        ok = await _applyNativeProxy(
+          platform,
+          targetUri: targetUri,
+          resolution: resolution,
+        );
+      }
     }
+    // 严格核对代次与最新配置：已被更新切换（如 A→B→A）取代的迟到结果绝不写回状态。
+    if (_disposed ||
+        seq != _proxyApplySeq ||
+        NetworkProxyRuntime.current != expectedSettings) {
+      return false;
+    }
+    if (ok) {
+      _appliedProxyUrl = resolution.mediaKitProxyUrl;
+      _lastAppliedProxySettings = expectedSettings;
+    } else {
+      _statusText = '代理或安全白名单写入播放内核失败，下次起播前将强制校验并拦截。';
+    }
+    notifyListeners();
+    return ok;
   }
 
   Future<bool> _applyNativeProxy(
@@ -1435,15 +1531,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         ok = false;
       }
     }
-    if (ok) {
-      _appliedProxyUrl = proxy;
-    }
     return ok;
   }
 
   Future<void> setSubtitlesEnabled(bool enabled) async {
     _externalLoadSeq += 1;
     _completeExternalSync(false);
+    _pendingRollbackSnapshot = null;
     _awaitingExternalTrackSync = false;
     _subtitlesEnabled = enabled;
     if (!enabled) {
@@ -1488,6 +1582,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     // 主动切换轨道立即作废在途的外挂字幕等待，防止旧等待超时后回滚覆盖用户最新选择（P1-C）。
     _externalLoadSeq += 1;
     _completeExternalSync(false);
+    _pendingRollbackSnapshot = null;
     _selectedSubtitle = track;
     _subtitlesEnabled = track.id != 'no';
     _awaitingExternalTrackSync = false;
@@ -1503,10 +1598,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (knownExt != null) {
         _activeExternalSubtitle = (
           vtt: knownExt.vtt,
-          title: knownExt.title,
+          title: knownExt.nativeTitle,
+          baseTitle: knownExt.baseTitle,
           syncedTrackId: track.id,
         );
-        _externalSubtitleTitle = knownExt.title;
+        _externalSubtitleTitle = knownExt.nativeTitle;
       } else {
         // 切回内置字幕轨时清空 _activeExternalSubtitle，防断流重连误重挂旧外挂（P1-C）。
         _activeExternalSubtitle = null;
@@ -1516,8 +1612,22 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     await _player?.setSubtitleTrack(track);
   }
 
+  String _allocateExternalTrackTitle(String baseTitle) {
+    if (!_usedExternalTitles.contains(baseTitle)) {
+      _usedExternalTitles.add(baseTitle);
+      return baseTitle;
+    }
+    var seq = 2;
+    while (_usedExternalTitles.contains('$baseTitle ($seq)')) {
+      seq += 1;
+    }
+    final unique = '$baseTitle ($seq)';
+    _usedExternalTitles.add(unique);
+    return unique;
+  }
+
   /// 加载已规范为 WebVTT / SRT 的字幕文本（不把远程 URL 直接交给播放内核）。
-  /// 返回 true 表示已成功写入播放器（或测试模式已受理）；无活动可播媒体或写入失败时回滚并返回 false。
+  /// 返回 true 表示已成功写入播放器（或测试模式已受理）；无活动可播媒体或写入失败时回滚至最后已确认状态并返回 false。
   Future<bool> loadExternalSubtitleData(
     String raw, {
     String title = '外部字幕',
@@ -1525,15 +1635,17 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (enableNativePlayer && (_player == null || !hasActiveMedia)) {
       return false;
     }
-    final safeTitle = title.trim().isEmpty ? '外部字幕' : title.trim();
+    final baseTitle = title.trim().isEmpty ? '外部字幕' : title.trim();
     final vtt = SubtitleParser.toWebVtt(raw);
 
     // 若已存在同内容、同 ID 且同标题的当前会话原生轨道，直接复用，避免重复创建临时文件（P2-B）。
     for (final entry in _externalByTrackId.entries) {
-      if (entry.value.vtt == vtt && entry.value.title == safeTitle) {
+      if (entry.value.vtt == vtt && entry.value.baseTitle == baseTitle) {
         final existingTrack = _subtitleTracks
             .where(
-              (t) => t.id == entry.key && (t.title ?? '').trim() == safeTitle,
+              (t) =>
+                  t.id == entry.key &&
+                  (t.title ?? '').trim() == entry.value.nativeTitle,
             )
             .firstOrNull;
         if (existingTrack != null) {
@@ -1543,13 +1655,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
-    final prevTitle = _externalSubtitleTitle;
-    final prevExt = _activeExternalSubtitle;
-    final prevSelected = _selectedSubtitle;
-    final prevRemembered = _rememberedSubtitle;
-    final prevEnabled = _subtitlesEnabled;
-    final prevAwaiting = _awaitingExternalTrackSync;
-    final prevPreIds = _preExternalTrackIds;
+    // 仅在当前不存在挂起的未确认加载时记录“已确认基线快照”，
+    // 防止连续导入 A→B 均失败时 B 错误回滚到未确认的 A（P1-C）。
+    _pendingRollbackSnapshot ??= (
+      externalTitle: _externalSubtitleTitle,
+      activeExternal: _activeExternalSubtitle,
+      selected: _selectedSubtitle,
+      remembered: _rememberedSubtitle,
+      enabled: _subtitlesEnabled,
+    );
 
     _completeExternalSync(false);
     final loadSeq = ++_externalLoadSeq;
@@ -1558,16 +1672,25 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final syncCompleter = needConfirmation ? Completer<bool>() : null;
     _externalSyncCompleter = syncCompleter;
 
-    final track = SubtitleTrack.data(vtt, title: safeTitle, language: 'und');
+    // 同一播放会话中同名连续导入（如多次导入「远程字幕」）自动分配唯一轨道标题，
+    // 彻底避免前一次迟到轨道误确认当前导入（P1-B）。
+    final nativeTitle = _allocateExternalTrackTitle(baseTitle);
+    final track = SubtitleTrack.data(vtt, title: nativeTitle, language: 'und');
     _preExternalTrackIds = _subtitleTracks.map((t) => t.id).toSet();
-    _externalSubtitleTitle = safeTitle;
-    _activeExternalSubtitle = (vtt: vtt, title: safeTitle, syncedTrackId: null);
+    _externalSubtitleTitle = nativeTitle;
+    _activeExternalSubtitle = (
+      vtt: vtt,
+      title: nativeTitle,
+      baseTitle: baseTitle,
+      syncedTrackId: null,
+    );
     _selectedSubtitle = track;
     _rememberedSubtitle = track;
     _subtitlesEnabled = true;
     _awaitingExternalTrackSync = true;
     final appended = !needConfirmation &&
-        !_subtitleTracks.any((t) => t.title == safeTitle && t.id == track.id);
+        !_subtitleTracks
+            .any((t) => t.title == nativeTitle && t.id == track.id);
     if (appended) {
       _subtitleTracks.add(track);
     }
@@ -1575,13 +1698,23 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
     void rollbackIfCurrent() {
       if (_disposed || loadSeq != _externalLoadSeq) return;
-      _externalSubtitleTitle = prevTitle;
-      _activeExternalSubtitle = prevExt;
-      _selectedSubtitle = prevSelected;
-      _rememberedSubtitle = prevRemembered;
-      _subtitlesEnabled = prevEnabled;
-      _awaitingExternalTrackSync = prevAwaiting;
-      _preExternalTrackIds = prevPreIds;
+      final snap = _pendingRollbackSnapshot;
+      _pendingRollbackSnapshot = null;
+      _awaitingExternalTrackSync = false;
+      _preExternalTrackIds = const {};
+      if (snap != null) {
+        _externalSubtitleTitle = snap.externalTitle;
+        _activeExternalSubtitle = snap.activeExternal;
+        _selectedSubtitle = snap.selected;
+        _rememberedSubtitle = snap.remembered;
+        _subtitlesEnabled = snap.enabled;
+      } else {
+        _externalSubtitleTitle = '';
+        _activeExternalSubtitle = null;
+        _selectedSubtitle = SubtitleTrack.no();
+        _rememberedSubtitle = null;
+        _subtitlesEnabled = false;
+      }
       if (appended) {
         _subtitleTracks.remove(track);
       }
@@ -1591,7 +1724,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     try {
       await _player?.setSubtitleTrack(track);
       if (syncCompleter != null) {
-        // 原生模式必须等待 libmpv tracks 流实际回报匹配标题的新轨道才认定挂载成功（P1-B）。
+        // 原生模式必须等待 libmpv tracks 流实际回报匹配唯一标题的新轨道才认定挂载成功（P1-B）。
         final confirmed = await syncCompleter.future.timeout(
           externalSyncTimeout,
           onTimeout: () => false,
@@ -1600,6 +1733,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           rollbackIfCurrent();
           return false;
         }
+      } else {
+        _pendingRollbackSnapshot = null;
       }
       return true;
     } catch (_) {
