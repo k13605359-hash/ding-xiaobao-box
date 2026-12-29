@@ -64,6 +64,8 @@ class _SearchPageState extends State<SearchPage> {
   List<AggregatedSearchHit> _rawHits = const [];
   List<AggregatedSearchHit> _hits = const [];
   List<SourceSearchFailure> _failures = const [];
+  final Map<String, ({int page, SourceSearchFailure failure})> _failedPages =
+      {};
   String _submittedKeyword = '';
   SearchScopeKind _submittedScope = SearchScopeKind.currentSource;
   List<VideoSource> _submittedTargets = const [];
@@ -128,6 +130,7 @@ class _SearchPageState extends State<SearchPage> {
         _rawHits = const [];
         _hits = const [];
         _failures = const [];
+        _failedPages.clear();
         _submittedTargets = const [];
         _sourcePageCounts.clear();
       }
@@ -143,30 +146,49 @@ class _SearchPageState extends State<SearchPage> {
           .where((s) => validSources[s.id]?.url == s.url)
           .toList();
       _sourcePageCounts.removeWhere((id, _) => !validSources.containsKey(id));
+      _failedPages.removeWhere(
+        (_, entry) => !validSources.containsKey(entry.failure.sourceId),
+      );
+      _failures = _failedPages.values.map((e) => e.failure).toList();
       if (_rawHits.isNotEmpty) {
-        final cleaned = <AggregatedSearchHit>[];
-        for (final group in _rawHits) {
-          final kept = group.hits
-              .where((h) => validSources[h.source.id]?.url == h.source.url)
-              .toList();
-          if (kept.isNotEmpty) {
-            cleaned.add(
-              AggregatedSearchHit(
-                titleKey: group.titleKey,
-                displayName: group.displayName,
-                pic: group.pic,
-                remarks: group.remarks,
-                typeName: group.typeName,
-                hits: List<SearchSourceHit>.unmodifiable(kept),
-                score: group.score,
-              ),
-            );
-          }
-        }
+        final cleaned = _filterValidHits(_rawHits, validSources);
         _rawHits = cleaned;
         _hits = _computeVisibleHits(_rawHits);
       }
     });
+  }
+
+  List<AggregatedSearchHit> _filterValidHits(
+    List<AggregatedSearchHit> groups,
+    Map<String, VideoSource> validSources,
+  ) {
+    final cleaned = <AggregatedSearchHit>[];
+    for (final group in groups) {
+      final kept = group.hits
+          .where((h) => validSources[h.source.id]?.url == h.source.url)
+          .toList();
+      if (kept.isNotEmpty) {
+        final primary = kept.first;
+        final pic = kept
+            .map((h) => h.summary.pic)
+            .firstWhere((p) => p.trim().isNotEmpty, orElse: () => '');
+        final remarks = kept
+            .map((h) => h.summary.remarks)
+            .firstWhere((r) => r.trim().isNotEmpty, orElse: () => '');
+        cleaned.add(
+          AggregatedSearchHit(
+            titleKey: group.titleKey,
+            displayName: primary.summary.name,
+            pic: pic,
+            remarks: remarks,
+            typeName: primary.summary.typeName,
+            hits: List<SearchSourceHit>.unmodifiable(kept),
+            score: group.score,
+          ),
+        );
+      }
+    }
+    return cleaned;
   }
 
   void _invalidateSearch() {
@@ -260,13 +282,7 @@ class _SearchPageState extends State<SearchPage> {
       return;
     }
 
-    if (!append && !isRetry) {
-      _submittedKeyword = keyword;
-      _submittedScope = scope;
-      _submittedTargets = List<VideoSource>.unmodifiable(targets);
-      _sourcePageCounts.clear();
-    }
-
+    // 新搜索在请求成功后才提交 _submittedKeyword / _submittedTargets，避免中途取消后翻页串片（P1-D）。
     final requestSeq = ++_requestSeq;
     setState(() {
       _searched = true;
@@ -275,7 +291,6 @@ class _SearchPageState extends State<SearchPage> {
       } else {
         _loading = true;
         _errorMessage = null;
-        _failures = const [];
       }
     });
 
@@ -287,6 +302,7 @@ class _SearchPageState extends State<SearchPage> {
           keyword,
           page: page,
           allowLan: widget.settingsController.allowLanSources,
+          allowLanProvider: () => widget.settingsController.allowLanSources,
         );
         result = AggregateSearchService.fromSingleSource(
           source: targets.first,
@@ -312,22 +328,55 @@ class _SearchPageState extends State<SearchPage> {
         await widget.searchHistoryRepository?.add(keyword);
         if (!mounted || requestSeq != _requestSeq) return;
       }
+
+      // 写入结果前再次核验来源 ID 与 URL，防止搜索在途删源后旧结果重新出现（P1-F）。
+      final validSources = <String, VideoSource>{
+        for (final s in widget.sourceRepository.sources) s.id: s,
+      };
+      final validTargets = targets
+          .where((s) => validSources[s.id]?.url == s.url)
+          .toList(growable: false);
+      final validHits = _filterValidHits(result.hits, validSources);
+      final validFailures = result.failures
+          .where((f) => validSources.containsKey(f.sourceId))
+          .toList();
+
       setState(() {
-        _sourcePageCounts.addAll(result.sourcePageCounts);
+        if (!append && !isRetry) {
+          _submittedKeyword = keyword;
+          _submittedScope = scope;
+          _submittedTargets = List<VideoSource>.unmodifiable(validTargets);
+          _sourcePageCounts.clear();
+          _failedPages.clear();
+        }
+        result.sourcePageCounts.forEach((id, count) {
+          if (validSources.containsKey(id)) {
+            _sourcePageCounts[id] = count;
+          }
+        });
         _rawHits = (append || isRetry)
-            ? _mergeHits(_rawHits, result.hits)
-            : result.hits;
+            ? _mergeHits(_rawHits, validHits)
+            : validHits;
         _hits = _computeVisibleHits(_rawHits);
+
         if (isRetry) {
           final retriedIds = {for (final s in targets) s.id};
-          _failures = [
-            ..._failures.where((f) => !retriedIds.contains(f.sourceId)),
-            ...result.failures,
-          ];
-        } else {
-          _failures = result.failures;
+          _failedPages.removeWhere(
+            (_, entry) =>
+                entry.page == page &&
+                retriedIds.contains(entry.failure.sourceId),
+          );
         }
-        _page = result.page;
+        for (final f in validFailures) {
+          _failedPages['${f.sourceId}|$page'] = (page: page, failure: f);
+        }
+        _failures = _failedPages.values.map((e) => e.failure).toList();
+
+        if (!append && !isRetry) {
+          _page = result.page;
+        } else if (result.page > _page) {
+          _page = result.page;
+        }
         var nextPageCount = (append || isRetry) ? _pageCount : 1;
         if (result.pageCount > nextPageCount) {
           nextPageCount = result.pageCount;
@@ -354,8 +403,16 @@ class _SearchPageState extends State<SearchPage> {
       }
       setState(() {
         if (!append && !isRetry) {
+          _submittedKeyword = keyword;
+          _submittedScope = scope;
+          _submittedTargets = List<VideoSource>.unmodifiable(targets);
+          _sourcePageCounts.clear();
+          _failedPages.clear();
+          _failures = const [];
           _rawHits = const [];
           _hits = const [];
+          _page = 1;
+          _pageCount = 1;
         }
         _loading = false;
         _loadingMore = false;
@@ -365,13 +422,28 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   void _retryFailedSources() {
-    if (_failures.isEmpty || _loading || _loadingMore) return;
-    final failedIds = {for (final f in _failures) f.sourceId};
+    if (_failedPages.isEmpty || _loading || _loadingMore) return;
+    // 优先补回最早失败页（P1-E），翻到第 3 页后仍可补回第 2 页失败源。
+    final earliestPage = _failedPages.values
+        .map((e) => e.page)
+        .reduce((a, b) => a < b ? a : b);
+    final failedIds = {
+      for (final entry in _failedPages.values)
+        if (entry.page == earliestPage) entry.failure.sourceId,
+    };
     final retryTargets = widget.sourceRepository.sources
         .where((s) => failedIds.contains(s.id))
         .toList();
-    if (retryTargets.isEmpty) return;
-    unawaited(_runSearch(page: _page, append: false, retryTargets: retryTargets));
+    if (retryTargets.isEmpty) {
+      setState(() {
+        _failedPages.removeWhere((_, entry) => entry.page == earliestPage);
+        _failures = _failedPages.values.map((e) => e.failure).toList();
+      });
+      return;
+    }
+    unawaited(
+      _runSearch(page: earliestPage, append: false, retryTargets: retryTargets),
+    );
   }
 
   void _openDetail(VideoSource source, VodSummary summary) {
@@ -501,6 +573,7 @@ class _SearchPageState extends State<SearchPage> {
                                         _submittedKeyword = '';
                                         _submittedTargets = const [];
                                         _sourcePageCounts.clear();
+                                        _failedPages.clear();
                                         _searched = false;
                                         _errorMessage = null;
                                         _failures = const [];
@@ -711,27 +784,46 @@ class _SearchPageState extends State<SearchPage> {
                                     if (_scope !=
                                             SearchScopeKind.currentSource &&
                                         sources.length > 1)
-                                      DropdownButton<String?>(
-                                        value: safeResultSourceFilter,
-                                        hint: const Text('筛选来源'),
-                                        items: [
-                                          const DropdownMenuItem<String?>(
-                                            value: null,
-                                            child: Text('全部来源'),
+                                      ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          maxWidth: 200,
+                                        ),
+                                        child: DropdownButton<String?>(
+                                          isExpanded: true,
+                                          value: safeResultSourceFilter,
+                                          hint: const Text(
+                                            '筛选来源',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
                                           ),
-                                          for (final source in sources)
-                                            DropdownMenuItem<String?>(
-                                              value: source.id,
-                                              child: Text(source.name),
+                                          items: [
+                                            const DropdownMenuItem<String?>(
+                                              value: null,
+                                              child: Text(
+                                                '全部来源',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
                                             ),
-                                        ],
-                                        onChanged: (v) {
-                                          setState(() {
-                                            _resultSourceFilter = v;
-                                            _hits =
-                                                _computeVisibleHits(_rawHits);
-                                          });
-                                        },
+                                            for (final source in sources)
+                                              DropdownMenuItem<String?>(
+                                                value: source.id,
+                                                child: Text(
+                                                  source.name,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                ),
+                                              ),
+                                          ],
+                                          onChanged: (v) {
+                                            setState(() {
+                                              _resultSourceFilter = v;
+                                              _hits =
+                                                  _computeVisibleHits(_rawHits);
+                                            });
+                                          },
+                                        ),
                                       ),
                                   ],
                                 ),
@@ -818,12 +910,36 @@ class _SearchPageState extends State<SearchPage> {
                               ),
                             ),
                           )
-                        else if (_hits.isEmpty)
-                          const SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: Center(child: Text('未找到匹配结果')),
-                          )
-                        else ...[
+                        else if (_hits.isEmpty) ...[
+                          const SliverToBoxAdapter(
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(vertical: 48),
+                              child: Center(child: Text('未找到匹配结果')),
+                            ),
+                          ),
+                          if (_page < _pageCount)
+                            SliverToBoxAdapter(
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 12),
+                                child: Center(
+                                  child: OutlinedButton(
+                                    onPressed: _loadingMore
+                                        ? null
+                                        : () => _runSearch(
+                                              page: _page + 1,
+                                              append: true,
+                                            ),
+                                    child: Text(
+                                      _loadingMore
+                                          ? '加载中…'
+                                          : '加载更多（$_page / $_pageCount）',
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ] else ...[
                           SliverGrid(
                             gridDelegate:
                                 const SliverGridDelegateWithMaxCrossAxisExtent(

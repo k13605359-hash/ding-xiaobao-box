@@ -109,12 +109,14 @@ class SafeHttpClient {
   Future<SafeHttpResponse> getText(
     String rawUrl, {
     bool allowLan = false,
+    bool Function()? allowLanProvider,
     Map<String, String> headers = const {},
     Duration timeout = defaultTimeout,
   }) async {
     final raw = await getBytes(
       rawUrl,
       allowLan: allowLan,
+      allowLanProvider: allowLanProvider,
       headers: headers,
       timeout: timeout,
       maxBytes: maxResponseBytes,
@@ -135,6 +137,7 @@ class SafeHttpClient {
   Future<SafeHttpBytesResponse> getBytes(
     String rawUrl, {
     bool allowLan = false,
+    bool Function()? allowLanProvider,
     Map<String, String> headers = const {},
     Duration timeout = defaultTimeout,
     int maxBytes = maxResponseBytes,
@@ -145,7 +148,12 @@ class SafeHttpClient {
     var currentUrl = rawUrl.trim();
 
     for (var hop = 0; hop <= maxRedirects; hop++) {
-      final urlCheck = SecurityGuard.checkUrl(currentUrl, allowLan: allowLan);
+      // 每一跳建连前实时重读局域网开关，防止请求中途撤销权限后 3xx 重定向继续打内网。
+      final hopAllowLan = allowLanProvider?.call() ?? allowLan;
+      final urlCheck = SecurityGuard.checkUrl(
+        currentUrl,
+        allowLan: hopAllowLan,
+      );
       if (!urlCheck.allowed || urlCheck.normalizedUri == null) {
         throw SafeHttpException(
           urlCheck.message,
@@ -154,10 +162,9 @@ class SafeHttpClient {
       }
       final uri = urlCheck.normalizedUri!;
 
-      // 直连跳对非 IP 字面量的域名先做本机 DNS 解析校验（Fail-Closed），防域名解析到内网/回环地址（SSRF）；
-      // 实际走代理的跳由代理端解析目标域名，跳过本机 DNS 预检但始终保留上方 SecurityGuard.checkUrl 校验。
-      final proxied = NetworkProxyRuntime.isProxied(uri);
-      if (!proxied && !SecurityGuard.isIpLiteral(uri.host)) {
+      // 每一跳只生成一份唯一代理裁决，同时供 DNS 预检与本跳 HttpClient 使用。
+      final proxyResolution = NetworkProxyRuntime.resolveFor(uri);
+      if (!proxyResolution.isProxied && !SecurityGuard.isIpLiteral(uri.host)) {
         final remainingForDns = _remainingTime(deadline);
         List<InternetAddress> addresses;
         try {
@@ -169,7 +176,12 @@ class SafeHttpClient {
             '域名解析失败：${LogSanitizer.sanitize(uri.host)}（${e.toString()}）',
           );
         }
-        final ipCheck = checkResolvedAddresses(addresses, allowLan: allowLan);
+        // DNS 返回后再次确认实时局域网开关，避免等待 DNS 期间已撤销权限。
+        final liveAllowLan = allowLanProvider?.call() ?? allowLan;
+        final ipCheck = checkResolvedAddresses(
+          addresses,
+          allowLan: liveAllowLan,
+        );
         if (!ipCheck.allowed) {
           throw SafeHttpException(
             ipCheck.message,
@@ -178,9 +190,24 @@ class SafeHttpClient {
         }
       }
 
+      // 真正建连前再次核验实时局域网权限。
+      final preConnAllowLan = allowLanProvider?.call() ?? allowLan;
+      if (preConnAllowLan != hopAllowLan) {
+        final recheck = SecurityGuard.checkUrl(
+          currentUrl,
+          allowLan: preConnAllowLan,
+        );
+        if (!recheck.allowed) {
+          throw SafeHttpException(
+            recheck.message,
+            blockReason: recheck.reason,
+          );
+        }
+      }
+
       final client = _httpClientFactory();
       try {
-        _applyProxy(client);
+        _applyProxy(client, proxyResolution);
         final remainingForConn = _remainingTime(deadline);
         client.connectionTimeout = remainingForConn;
 
@@ -274,10 +301,10 @@ class SafeHttpClient {
     throw SafeHttpException('重定向次数超过上限（最多 $maxRedirects 次）。');
   }
 
-  /// 将当前代理配置写入 HttpClient；测试 Fake 客户端忽略不支持的 setter。
-  static void _applyProxy(HttpClient client) {
+  /// 将本跳已裁决的代理指令写入 HttpClient；测试 Fake 客户端忽略不支持的 setter。
+  static void _applyProxy(HttpClient client, ProxyResolution resolution) {
     try {
-      client.findProxy = NetworkProxyRuntime.findProxy;
+      client.findProxy = (_) => resolution.findProxyDirective;
     } catch (_) {
       // 单测 FakeHttpClient 未实现 findProxy 时保持直连，不影响安全校验路径。
     }

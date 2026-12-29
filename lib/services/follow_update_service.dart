@@ -80,23 +80,28 @@ class FollowUpdateService {
   static ({int episodeCount, String latestTitle, String latestId}) inspectDetail(
     VodDetail detail,
   ) {
-    var count = 0;
+    var playableCount = 0;
     var latestTitle = '';
     var latestId = '';
     for (final line in detail.playSources) {
-      if (line.episodes.length > count) {
-        count = line.episodes.length;
+      if (line.episodes.length > playableCount) {
+        playableCount = line.episodes.length;
         final last = line.episodes.isEmpty ? null : line.episodes.last;
         latestTitle = last?.title ?? '';
         latestId = last?.resumeId ?? '';
       }
     }
-    final fromRemarks = TitleNormalizer.extractKnownEpisodeCount(
-      detail.remarks,
-      fallback: count,
-    );
-    if (fromRemarks > count) {
-      count = fromRemarks;
+    // 只有真正存在可播剧集时才参考备注集数；无任何剧集（0 集预告）时严格保持 0，
+    // 防止备注写「全12集」导致首集上线 0→1 时漏报更新（P1-I）。
+    var count = playableCount;
+    if (playableCount > 0) {
+      final fromRemarks = TitleNormalizer.extractKnownEpisodeCount(
+        detail.remarks,
+        fallback: playableCount,
+      );
+      if (fromRemarks > count) {
+        count = fromRemarks;
+      }
     }
     return (
       episodeCount: count,
@@ -151,6 +156,22 @@ class FollowUpdateService {
       return const FollowCheckReport(checked: 0, updated: 0, failed: 0);
     }
 
+    final startSnapshots = <String,
+        ({
+          int count,
+          String latestId,
+          String latestTitle,
+          bool hasUpdate,
+        })>{
+      for (final e in items)
+        e.key: (
+          count: e.knownEpisodeCount,
+          latestId: e.latestEpisodeId,
+          latestTitle: e.latestEpisodeTitle,
+          hasUpdate: e.hasUpdate,
+        ),
+    };
+
     var checked = 0;
     var failed = 0;
     var cursor = 0;
@@ -176,6 +197,7 @@ class FollowUpdateService {
             source,
             entry.toSummary(),
             allowLan: effectiveAllowLan,
+            allowLanProvider: allowLanProvider,
           );
           fetched[entry.key] = (detail: detail, checkedAt: DateTime.now());
         } catch (_) {
@@ -196,23 +218,33 @@ class FollowUpdateService {
         if (hit == null) return null;
         final detail = hit.detail;
         final stats = inspectDetail(detail);
-        // 写回前基于内存最新 FollowEntry 重跑 detectUpdate，避免并发已读后旧快照覆盖红点。
+        final start = startSnapshots[current.key];
+        // 检查期间若详情页已经把当前条目的已读基线推进（或已读清空红点），绝不允许较旧检查倒退覆盖（P1-I）。
+        final advancedDuringCheck = start != null &&
+            (current.knownEpisodeCount > start.count ||
+                current.latestEpisodeId != start.latestId ||
+                current.latestEpisodeTitle != start.latestTitle ||
+                (start.hasUpdate && !current.hasUpdate));
         final hasNewUpdate = detectUpdate(current, detail);
+        if (advancedDuringCheck && !hasNewUpdate) {
+          return current.copyWith(lastCheckedAt: hit.checkedAt);
+        }
         if (hasNewUpdate) {
           updated += 1;
         }
+        // 已读基线绝不倒退（防止旧缓存结果把 3 集盖回 2 集导致下次误亮红点）。
+        final keepBaseline = hasNewUpdate ||
+            stats.episodeCount < current.knownEpisodeCount;
         return current.copyWith(
           vodName: detail.name,
           pic: detail.pic.isNotEmpty ? detail.pic : current.pic,
-          remarks: detail.remarks,
-          knownEpisodeCount: hasNewUpdate
-              ? current.knownEpisodeCount
-              : stats.episodeCount,
-          latestEpisodeTitle: hasNewUpdate
-              ? current.latestEpisodeTitle
-              : stats.latestTitle,
+          remarks: keepBaseline ? current.remarks : detail.remarks,
+          knownEpisodeCount:
+              keepBaseline ? current.knownEpisodeCount : stats.episodeCount,
+          latestEpisodeTitle:
+              keepBaseline ? current.latestEpisodeTitle : stats.latestTitle,
           latestEpisodeId:
-              hasNewUpdate ? current.latestEpisodeId : stats.latestId,
+              keepBaseline ? current.latestEpisodeId : stats.latestId,
           hasUpdate: hasNewUpdate || current.hasUpdate,
           lastCheckedAt: hit.checkedAt,
         );

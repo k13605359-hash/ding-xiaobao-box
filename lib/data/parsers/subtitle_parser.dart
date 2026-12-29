@@ -161,9 +161,9 @@ abstract final class SubtitleParser {
   }
 
   /// 规范化 WebVTT：
-  /// - 按空行分块，剥离不含 `-->` 的 STYLE / REGION / NOTE 元数据块（防 media-kit#1082 / mpv#13120 静默不显示）；
-  /// - 含 `-->` 的 cue 块一律完整保留（不误删多行 cue 或 cue ID 为 NOTE 的字幕）；
-  /// - 校验至少存在一条有效时间轴 `-->`，拒绝纯 WEBVTT 空头。
+  /// - 按空行分块，剥离不含合法时间轴的 STYLE / REGION / NOTE 元数据块（防 media-kit#1082 / mpv#13120 静默不显示）；
+  /// - 含合法起止时间（`end > start`）的 cue 块一律完整保留；
+  /// - 校验至少存在一条真实有效的时间轴，拒绝纯 WEBVTT 空头或 `bad --> time` 伪时间轴。
   static String _normalizeWebVtt(String text) {
     final blocks = text.split(RegExp(r'\n[ \t]*\n+'));
     final kept = <String>[];
@@ -175,7 +175,7 @@ abstract final class SubtitleParser {
         kept.add(block);
         continue;
       }
-      if (block.contains('-->')) {
+      if (_hasValidTimingLine(block)) {
         hasValidCue = true;
         kept.add(block);
         continue;
@@ -197,16 +197,25 @@ abstract final class SubtitleParser {
     return '${kept.join('\n\n')}\n';
   }
 
+  static bool _hasValidTimingLine(String block) {
+    for (final line in block.split('\n')) {
+      if (line.contains('-->') && _normalizeSrtTiming(line) != null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static String? _normalizeSrtTiming(String line) {
     final parts = line.split('-->');
     if (parts.length != 2) return null;
-    final start = _normalizeTimestamp(parts[0]);
-    final end = _normalizeTimestamp(parts[1]);
-    if (start == null || end == null) return null;
-    return '$start --> $end';
+    final start = _parseTimestamp(parts[0]);
+    final end = _parseTimestamp(parts[1]);
+    if (start == null || end == null || end.ms <= start.ms) return null;
+    return '${start.formatted} --> ${end.formatted}';
   }
 
-  static String? _normalizeTimestamp(String raw) {
+  static ({String formatted, int ms})? _parseTimestamp(String raw) {
     final cleaned = raw.trim().split(RegExp(r'\s+')).first.replaceAll(',', '.');
     final match = RegExp(
       r'^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$',
@@ -215,9 +224,12 @@ abstract final class SubtitleParser {
     final hoursInt = int.tryParse(match.group(1) ?? '0');
     final minutesInt = int.tryParse(match.group(2)!);
     final secondsInt = int.tryParse(match.group(3)!);
+    final millisStr = (match.group(4) ?? '0').padRight(3, '0').substring(0, 3);
+    final millisInt = int.tryParse(millisStr);
     if (hoursInt == null ||
         minutesInt == null ||
         secondsInt == null ||
+        millisInt == null ||
         minutesInt < 0 ||
         minutesInt >= 60 ||
         secondsInt < 0 ||
@@ -227,8 +239,9 @@ abstract final class SubtitleParser {
     final hours = hoursInt.toString().padLeft(2, '0');
     final minutes = minutesInt.toString().padLeft(2, '0');
     final seconds = secondsInt.toString().padLeft(2, '0');
-    final millis = (match.group(4) ?? '0').padRight(3, '0').substring(0, 3);
-    return '$hours:$minutes:$seconds.$millis';
+    final totalMs =
+        ((hoursInt * 3600 + minutesInt * 60 + secondsInt) * 1000) + millisInt;
+    return (formatted: '$hours:$minutes:$seconds.$millisStr', ms: totalMs);
   }
 
   static String _stripSrtMarkup(String line) {

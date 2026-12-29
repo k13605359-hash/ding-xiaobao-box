@@ -160,6 +160,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
         widget.source,
         widget.summary,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
       );
       if (!mounted || loadSeq != _detailLoadSeq) return;
       final saved = widget.historyRepository.findFor(
@@ -417,6 +418,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       title: '${detail.name} · ${episode.title}',
       httpHeaders: episode.httpHeaders,
       allowLan: widget.settingsController.allowLanSources,
+      allowLanProvider: () => widget.settingsController.allowLanSources,
       startPosition: effectiveStart,
       rate: widget.settingsController.playbackSpeed,
       callbackOwner: _callbackOwner,
@@ -569,6 +571,22 @@ class _VodDetailPageState extends State<VodDetailPage> {
     }
     setState(() => _searchingSwitch = false);
 
+    // 换源等待期间若用户已进入全屏或顶层覆盖了其他路由，绝不直接替换顶层全屏路由（P1-G）。
+    bool isDetailTopRoute() {
+      if (!mounted) return false;
+      if (_videoKey.currentState?.isFullscreen() ?? false) return false;
+      final route = ModalRoute.of(context);
+      return route == null || route.isCurrent;
+    }
+
+    if (!isDetailTopRoute()) {
+      setState(() => _switchingSource = false);
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('已检测到全屏或页面切换，请返回详情页后重新点击换源。')),
+      );
+      return;
+    }
+
     final chosen = await showModalBottomSheet<SourceSwitchCandidate>(
       context: context,
       isScrollControlled: true,
@@ -653,8 +671,12 @@ class _VodDetailPageState extends State<VodDetailPage> {
         ? widget.playerController.position
         : _savedHistory?.position;
 
-    if (!mounted) {
-      _switchingSource = false;
+    if (!mounted || !isDetailTopRoute()) {
+      if (mounted) {
+        setState(() => _switchingSource = false);
+      } else {
+        _switchingSource = false;
+      }
       return;
     }
     try {

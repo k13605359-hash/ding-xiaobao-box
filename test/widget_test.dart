@@ -435,6 +435,7 @@ class _StubVodService extends VodService {
     String? typeId,
     int page = 1,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     bool forceRefresh = false,
     Duration? timeout,
   }) async {
@@ -455,6 +456,7 @@ class _StubVodService extends VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     Duration? timeout,
   }) async {
     return const VodPageResult(
@@ -473,6 +475,7 @@ class _StubVodService extends VodService {
     VideoSource source,
     VodSummary summary, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async =>
       _detail;
 }

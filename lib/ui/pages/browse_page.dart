@@ -133,6 +133,7 @@ class _BrowsePageState extends State<BrowsePage> {
     };
 
     var crossDirty = false;
+    var reloadCrossAfterLanRevoked = false;
     if (_homeTagFilter != null && !validTags.contains(_homeTagFilter)) {
       _homeTagFilter = null;
       crossDirty = true;
@@ -143,27 +144,41 @@ class _BrowsePageState extends State<BrowsePage> {
       _crossSourceLoading = false;
       _crossSourceError = null;
       crossDirty = true;
+      if (_crossSourceMode && active != null) {
+        reloadCrossAfterLanRevoked = true;
+      }
     } else if (_crossSourceItems.isNotEmpty) {
       final cleaned = <AggregatedSearchHit>[];
+      var hitListChanged = false;
       for (final group in _crossSourceItems) {
         final kept = group.hits
             .where((h) => validSources[h.source.id]?.url == h.source.url)
             .toList();
+        if (kept.length != group.hits.length) {
+          hitListChanged = true;
+        }
         if (kept.isNotEmpty) {
+          final primary = kept.first;
+          final pic = kept
+              .map((h) => h.summary.pic)
+              .firstWhere((p) => p.trim().isNotEmpty, orElse: () => '');
+          final remarks = kept
+              .map((h) => h.summary.remarks)
+              .firstWhere((r) => r.trim().isNotEmpty, orElse: () => '');
           cleaned.add(
             AggregatedSearchHit(
               titleKey: group.titleKey,
-              displayName: group.displayName,
-              pic: group.pic,
-              remarks: group.remarks,
-              typeName: group.typeName,
+              displayName: primary.summary.name,
+              pic: pic,
+              remarks: remarks,
+              typeName: primary.summary.typeName,
               hits: List<SearchSourceHit>.unmodifiable(kept),
               score: group.score,
             ),
           );
         }
       }
-      if (cleaned.length != _crossSourceItems.length) {
+      if (hitListChanged || cleaned.length != _crossSourceItems.length) {
         _crossSourceItems = cleaned;
         crossDirty = true;
       }
@@ -206,6 +221,11 @@ class _BrowsePageState extends State<BrowsePage> {
       _categories = const [];
       _items = const [];
       _loadPage(source: active, page: 1, append: false, forceRefresh: false);
+      if (reloadCrossAfterLanRevoked) {
+        unawaited(_loadCrossSourceLatest(forceRefresh: true));
+      }
+    } else if (reloadCrossAfterLanRevoked) {
+      unawaited(_loadCrossSourceLatest(forceRefresh: true));
     } else if (crossDirty && mounted) {
       setState(() {});
     }
@@ -235,6 +255,7 @@ class _BrowsePageState extends State<BrowsePage> {
         typeId: requestTypeId,
         page: page,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
         forceRefresh: forceRefresh,
       );
       if (!mounted ||
@@ -376,15 +397,21 @@ class _BrowsePageState extends State<BrowsePage> {
                 source,
                 page: 1,
                 allowLan: widget.settingsController.allowLanSources,
+                allowLanProvider: () =>
+                    widget.settingsController.allowLanSources,
                 forceRefresh: forceRefresh,
                 timeout: timeout,
               )
               .timeout(timeout);
           if (requestSeq != _crossSourceSeq) return;
+          final liveSource = widget.sourceRepository.findById(source.id);
+          if (liveSource == null || liveSource.url != source.url) {
+            continue;
+          }
           for (final item in page.items.take(8)) {
             hits.add(
               SearchSourceHit(
-                source: source,
+                source: liveSource,
                 summary: item,
                 lineCount: AggregateSearchService.countPlayLines(item.playFrom),
               ),

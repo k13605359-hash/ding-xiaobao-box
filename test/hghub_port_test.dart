@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
+import 'package:media_kit/media_kit.dart' show SubtitleTrack;
 import 'package:ding_xiaobao_box/data/models/library_models.dart';
 import 'package:ding_xiaobao_box/data/models/search_models.dart';
 import 'package:ding_xiaobao_box/data/models/video_source.dart';
@@ -989,6 +990,298 @@ void main() {
       expect(sources.sources.single.tags, containsAll(['国漫', '高清']));
     });
   });
+
+  group('二审 P0/P1/P2 终极回归测试', () {
+    test('P0-A: socks5/NO_PROXY/缺省端口下 isProxied、findProxy、mediaKit 三者 100% 一致', () {
+      NetworkProxyRuntime.apply(
+        const NetworkProxySettings(mode: NetworkProxyMode.system),
+      );
+      final targetHttps = Uri.parse('https://video.example.com/a.m3u8');
+      final targetHttp = Uri.parse('http://video.example.com/a.m3u8');
+
+      // 1) SOCKS5：三者均回退直连，绝不出现“跳过 DNS 预检但播放器直连”
+      const socksEnv = {
+        'http_proxy': 'socks5://127.0.0.1:7890',
+        'https_proxy': 'socks5://127.0.0.1:7890',
+      };
+      expect(NetworkProxyRuntime.isProxied(targetHttps, environment: socksEnv), isFalse);
+      expect(NetworkProxyRuntime.findProxy(targetHttps, environment: socksEnv), 'DIRECT');
+      expect(NetworkProxyRuntime.mediaKitProxyUrlFor(targetHttps, environment: socksEnv), isEmpty);
+      expect(
+        NetworkProxyRuntime.mediaKitDemuxerLavfOptionsFor(targetHttps, environment: socksEnv),
+        allOf(
+          contains('protocol_whitelist=[tcp,tls,http,https,crypto]'),
+          isNot(contains('httpproxy')),
+          contains('http_proxy=none'),
+        ),
+      );
+
+      // 2) NO_PROXY=*：三者均回退直连
+      const noProxyStar = {
+        'https_proxy': 'http://127.0.0.1:7890',
+        'NO_PROXY': '*',
+      };
+      expect(NetworkProxyRuntime.isProxied(targetHttps, environment: noProxyStar), isFalse);
+      expect(NetworkProxyRuntime.findProxy(targetHttps, environment: noProxyStar), 'DIRECT');
+      expect(NetworkProxyRuntime.mediaKitProxyUrlFor(targetHttps, environment: noProxyStar), isEmpty);
+
+      // 3) 仅设 HTTP_PROXY 访问 HTTPS：三者一致走该代理
+      const onlyHttpEnv = {'HTTP_PROXY': 'http://proxy.local:8080'};
+      expect(NetworkProxyRuntime.isProxied(targetHttps, environment: onlyHttpEnv), isTrue);
+      expect(NetworkProxyRuntime.findProxy(targetHttps, environment: onlyHttpEnv), 'PROXY proxy.local:8080');
+      expect(NetworkProxyRuntime.mediaKitProxyUrlFor(targetHttps, environment: onlyHttpEnv), 'http://proxy.local:8080');
+
+      // 4) 缺省端口：接口与播放器使用同一端口（80）
+      const noPortEnv = {'http_proxy': 'http://proxy.local'};
+      expect(NetworkProxyRuntime.findProxy(targetHttp, environment: noPortEnv), 'PROXY proxy.local:80');
+      expect(NetworkProxyRuntime.mediaKitProxyUrlFor(targetHttp, environment: noPortEnv), 'http://proxy.local:80');
+    });
+
+    test('P1-A: 原生代理与协议白名单回读校验（Fail-Closed，空值/残留 httpproxy/file 均拒绝，域名含 data 不误判）', () {
+      const direct = ProxyResolution.direct();
+      const proxied = ProxyResolution.proxy(
+        findProxyDirective: 'PROXY data.proxy.local:8080',
+        mediaKitProxyUrl: 'http://data.proxy.local:8080',
+      );
+
+      // 合法直连（不带括号或带括号均接受）
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: direct,
+          actualHttpProxy: '',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf:
+              'seg_max_retry=5,protocol_whitelist=[tcp,tls,http,https,crypto],http_proxy=none',
+        ),
+        isTrue,
+      );
+      // 合法代理（即使代理域名含 data 也不误判）
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: proxied,
+          actualHttpProxy: 'http://data.proxy.local:8080',
+          actualStreamLavf: 'reconnect=1,http_proxy=http://data.proxy.local:8080',
+          actualDemuxerLavf:
+              'seg_max_retry=5,protocol_whitelist="tcp,tls,http,https,crypto,httpproxy",http_proxy=http://data.proxy.local:8080',
+        ),
+        isTrue,
+      );
+      // 直连残留 httpproxy -> 拒绝
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: direct,
+          actualHttpProxy: '',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf:
+              'protocol_whitelist=tcp,tls,http,https,crypto,httpproxy,http_proxy=none',
+        ),
+        isFalse,
+      );
+      // 白名单含 file/data -> 拒绝
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: direct,
+          actualHttpProxy: '',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf:
+              'protocol_whitelist=tcp,tls,http,https,crypto,file,http_proxy=none',
+        ),
+        isFalse,
+      );
+      // 空回读 / 代理未写入 -> 拒绝
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: direct,
+          actualHttpProxy: '',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf: '',
+        ),
+        isFalse,
+      );
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: direct,
+          actualHttpProxy: 'http://stale.proxy:7890',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf:
+              'protocol_whitelist=tcp,tls,http,https,crypto,http_proxy=none',
+        ),
+        isFalse,
+      );
+    });
+
+    test('P2-A: 原生轨道回传未出现新增轨时绝不盲选已有最后一轨', () async {
+      final player = AppPlayerController(enableNativePlayer: false);
+      addTearDown(player.disposeOnce);
+      await player.openRemoteStream(
+        'https://example.com/ep1.m3u8',
+        title: '第1集',
+        allowLan: false,
+      );
+      final builtin1 = SubtitleTrack('1', '中文字幕', 'zh');
+      final builtin2 = SubtitleTrack('2', '英文字幕', 'en');
+      player.debugSetSubtitleTracks([builtin1, builtin2]);
+      await player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂内容\n',
+        title: '英文字幕',
+      );
+      // 模拟原生上报相同旧轨（并无新增轨）：绝不把原有 builtin2 当成新外挂
+      player.debugHandleNativeTracks([builtin1, builtin2]);
+      expect(player.selectedSubtitle.id, isNot('2'));
+      // 真正出现新增轨 id=3 后，精准锁定轨道 3
+      final addedExt = SubtitleTrack('3', '英文字幕', 'und');
+      player.debugHandleNativeTracks([builtin1, builtin2, addedExt]);
+      expect(player.selectedSubtitle.id, '3');
+    });
+
+    test('P1-C & P2-C: 切回内置字幕与离页彻底清空外挂，VTT 拒绝假时间轴与倒置时间', () async {
+      final player = AppPlayerController(enableNativePlayer: false);
+      addTearDown(player.disposeOnce);
+      final owner = Object();
+      await player.openRemoteStream(
+        'https://example.com/ep1.m3u8',
+        title: '第1集',
+        allowLan: false,
+        callbackOwner: owner,
+      );
+      expect(player.hasActiveMedia, isTrue);
+
+      final loaded = await player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n外挂字幕\n',
+        title: '外挂A',
+      );
+      expect(loaded, isTrue);
+
+      // 切回内置字幕轨后，停用再启用应恢复内置轨而非复活外挂A
+      final builtin = SubtitleTrack('1', '中文字幕', 'zh');
+      player.debugSetSubtitleTracks([builtin]);
+      await player.selectSubtitleTrack(builtin);
+      await player.setSubtitlesEnabled(false);
+      await player.setSubtitlesEnabled(true);
+      expect(player.selectedSubtitle.id, '1');
+
+      // 离开页面后完整清空所有字幕状态与外挂记忆
+      await player.leavePage(owner);
+      expect(player.hasActiveMedia, isFalse);
+      expect(player.subtitleTracks, isEmpty);
+      expect(player.externalSubtitleTitle, isEmpty);
+
+      // P2-C: 拒绝伪时间轴 bad --> time 与结束早于开始的 SRT
+      expect(
+        () => SubtitleParser.toWebVtt('WEBVTT\n\nbad --> time\nfoo\n'),
+        throwsFormatException,
+      );
+      expect(
+        () => SubtitleParser.toWebVtt('1\n00:00:05,000 --> 00:00:02,000\n倒置\n'),
+        throwsFormatException,
+      );
+    });
+
+    test('P1-H: 换源遇到上下篇或不同季度同集号时绝不误判精确匹配', () {
+      const detail = VodDetail(
+        id: 'v_part',
+        name: '分篇剧',
+        typeId: '1',
+        playSources: [
+          PlaySource(
+            name: '主线',
+            episodes: [
+              PlayEpisode(
+                title: '第08集（上）',
+                url: 'https://b.example.com/8a.m3u8',
+                isDirectStream: true,
+              ),
+              PlayEpisode(
+                title: '第1季 第05集',
+                url: 'https://b.example.com/s1e5.m3u8',
+                isDirectStream: true,
+              ),
+            ],
+          ),
+        ],
+      );
+      final partMismatch = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: '第08集（下）',
+        currentIndex: 0,
+      );
+      expect(partMismatch.exactMatched, isFalse);
+
+      final seasonMismatch = SourceSwitchService.resolveAlignedTarget(
+        detail,
+        currentTitle: '第2季 第05集',
+        currentIndex: 1,
+      );
+      expect(seasonMismatch.exactMatched, isFalse);
+    });
+
+    test('P1-I: 并发检查中途详情已读到 3 集，旧检查返回 2 集绝不倒退覆盖；0 集预告带全12集备注首集上线准确触发', () async {
+      final sources = SourceRepository();
+      final follows = FollowRepository();
+      await Future.wait([sources.load(), follows.load()]);
+      await sources.addSource(_source('s1', '源1'));
+
+      // 1) 预告片（备注全12集，但 playSources 为空）→ 已知集数应为 0 → 上线第 1 集触发更新
+      const teaserDetail = VodDetail(
+        id: 'v_teaser',
+        name: '预告剧',
+        typeId: '1',
+        remarks: '全12集',
+        playSources: [],
+      );
+      final teaserEntry = FollowUpdateService.snapshotFromDetail(
+        sourceId: 's1',
+        sourceName: '源1',
+        detail: teaserDetail,
+      );
+      expect(teaserEntry.knownEpisodeCount, 0);
+
+      const ep1Detail = VodDetail(
+        id: 'v_teaser',
+        name: '预告剧',
+        typeId: '1',
+        remarks: '全12集',
+        playSources: [
+          PlaySource(
+            name: '主线',
+            episodes: [
+              PlayEpisode(
+                title: '第01集',
+                url: 'https://example.com/1.m3u8',
+                isDirectStream: true,
+                resumeId: 'ep1',
+              ),
+            ],
+          ),
+        ],
+      );
+      expect(FollowUpdateService.detectUpdate(teaserEntry, ep1Detail), isTrue);
+
+      // 2) 并发旧检查（2 集）绝不倒退覆盖检查中途详情已读的 3 集基线
+      await follows.upsert(
+        FollowEntry(
+          sourceId: 's1',
+          sourceName: '源1',
+          vodId: 'v_race',
+          vodName: '竞态剧',
+          knownEpisodeCount: 2,
+          latestEpisodeTitle: '第02集',
+          latestEpisodeId: 'ep2',
+          addedAt: DateTime.utc(2026, 12, 28),
+        ),
+      );
+      final raceVod = _RaceReadDuringCheckVodService(follows);
+      final service = FollowUpdateService(
+        vodService: raceVod,
+        follows: follows,
+        sources: sources,
+      );
+      await service.checkAll(allowLan: false);
+      final after = follows.findFor('s1', 'v_race')!;
+      expect(after.knownEpisodeCount, 3);
+      expect(after.hasUpdate, isFalse);
+    });
+  });
 }
 
 
@@ -1018,6 +1311,7 @@ class _CancelDuringCheckVodService extends VodService {
     VideoSource source,
     VodSummary summary, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async {
     await follows.remove(LibraryKeys.of(source.id, summary.id));
     return const VodDetail(
@@ -1048,6 +1342,7 @@ class _SelectiveVodService extends VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     Duration? timeout,
   }) async {
     if (source.id == 'bad') {
@@ -1082,6 +1377,7 @@ class _AllowLanSpyVodService extends VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     Duration? timeout,
   }) async {
     onCall(source, allowLan);
@@ -1106,6 +1402,7 @@ class _PagedTimeoutVodService extends VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     Duration? timeout,
   }) async {
     calledPages.add('${source.id}:$page');
@@ -1138,6 +1435,61 @@ class _FixedDetailVodService extends VodService {
     VideoSource source,
     VodSummary summary, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async =>
       detail;
+}
+
+class _RaceReadDuringCheckVodService extends VodService {
+  _RaceReadDuringCheckVodService(this.follows);
+  final FollowRepository follows;
+
+  @override
+  Future<VodDetail> fetchDetail(
+    VideoSource source,
+    VodSummary summary, {
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+  }) async {
+    // 模拟检查请求在途期间，用户打开详情页并同步了最新的 3 集已读基线。
+    await follows.syncSeenSnapshot(
+      FollowEntry(
+        sourceId: source.id,
+        sourceName: source.name,
+        vodId: summary.id,
+        vodName: '竞态剧',
+        knownEpisodeCount: 3,
+        latestEpisodeTitle: '第03集',
+        latestEpisodeId: 'ep3',
+        hasUpdate: false,
+        addedAt: DateTime.utc(2026, 12, 28),
+      ),
+    );
+    // 而后台旧检查返回了落后的 2 集数据。
+    return const VodDetail(
+      id: 'v_race',
+      name: '竞态剧',
+      typeId: '1',
+      remarks: '更新至2集',
+      playSources: [
+        PlaySource(
+          name: '主线',
+          episodes: [
+            PlayEpisode(
+              title: '第01集',
+              url: 'https://example.com/1.m3u8',
+              isDirectStream: true,
+              resumeId: 'ep1',
+            ),
+            PlayEpisode(
+              title: '第02集',
+              url: 'https://example.com/2.m3u8',
+              isDirectStream: true,
+              resumeId: 'ep2',
+            ),
+          ],
+        ),
+      ],
+    );
+  }
 }

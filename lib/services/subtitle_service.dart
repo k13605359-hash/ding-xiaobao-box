@@ -15,10 +15,12 @@ class SubtitleService {
   Future<String> loadRemote(
     String rawUrl, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async {
     final response = await _httpClient.getBytes(
       rawUrl.trim(),
-      allowLan: allowLan,
+      allowLan: allowLanProvider?.call() ?? allowLan,
+      allowLanProvider: allowLanProvider,
       maxBytes: SubtitleParser.maxSubtitleBytes,
       accept: 'text/vtt, application/x-subrip, text/plain, */*',
     );

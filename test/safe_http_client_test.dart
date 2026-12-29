@@ -6,6 +6,7 @@ import 'package:ding_xiaobao_box/core/constants/app_meta.dart';
 import 'package:ding_xiaobao_box/core/network/cover_image_loader.dart';
 import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
 import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
+import 'package:ding_xiaobao_box/core/security/security_guard.dart';
 import 'package:ding_xiaobao_box/data/models/video_source.dart';
 import 'package:ding_xiaobao_box/data/models/vod_models.dart';
 import 'package:ding_xiaobao_box/services/vod_service.dart';
@@ -566,6 +567,89 @@ void main() {
       );
       expect(newDetail.playSources.single.episodes.single.url,
           'https://new.example.com/1.m3u8');
+    });
+
+    test('P0-B: 302 重定向中途撤销局域网权限，下一跳内网立即拦截', () async {
+      var liveAllowLan = true;
+      var lanReached = false;
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          if (uri.host == 'pub.example.com') {
+            liveAllowLan = false; // 模拟用户在首跳返回期间去设置页关了局域网开关
+            return _FakeHttpResponse(
+              statusCode: 302,
+              headers: {
+                HttpHeaders.locationHeader: ['http://192.168.1.10/secret.json'],
+              },
+            );
+          }
+          lanReached = true;
+          return _FakeHttpResponse(statusCode: 200, bodyBytes: utf8.encode('{}'));
+        }),
+      );
+
+      await expectLater(
+        client.getText(
+          'https://pub.example.com/start',
+          allowLan: true,
+          allowLanProvider: () => liveAllowLan,
+        ),
+        throwsA(
+          isA<SafeHttpException>().having(
+            (e) => e.blockReason,
+            'blockReason',
+            SecurityBlockReason.lanAddressBlocked,
+          ),
+        ),
+      );
+      expect(lanReached, isFalse);
+    });
+
+    test('P0-B: VodService.search 降级备用请求前撤销局域网权限立即拦截', () async {
+      var liveAllowLan = true;
+      var fallbackCalled = false;
+      final client = SafeHttpClient(
+        dnsLookup: (_) async => [InternetAddress('192.168.1.20')],
+        httpClientFactory: () => _FakeHttpClient((uri) {
+          if (uri.queryParameters['ac'] == 'videolist') {
+            liveAllowLan = false;
+            return _FakeHttpResponse(
+              statusCode: 200,
+              bodyBytes: utf8.encode('not-valid-json'),
+            );
+          }
+          fallbackCalled = true;
+          return _FakeHttpResponse(
+            statusCode: 200,
+            bodyBytes: utf8.encode('{"code":1,"list":[]}'),
+          );
+        }),
+      );
+      final service = VodService(httpClient: client);
+      final lanSource = VideoSource(
+        id: 'lan1',
+        name: '内网源',
+        url: 'http://192.168.1.20/api.php/provide/vod',
+        createdAt: DateTime.utc(2026, 12, 29),
+      );
+
+      await expectLater(
+        service.search(
+          lanSource,
+          '三体',
+          allowLan: true,
+          allowLanProvider: () => liveAllowLan,
+        ),
+        throwsA(
+          isA<SafeHttpException>().having(
+            (e) => e.blockReason,
+            'blockReason',
+            SecurityBlockReason.lanAddressBlocked,
+          ),
+        ),
+      );
+      expect(fallbackCalled, isFalse);
     });
   });
 }

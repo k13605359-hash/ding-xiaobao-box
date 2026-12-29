@@ -95,6 +95,7 @@ class AggregateSearchService {
                 trimmed,
                 page: page,
                 allowLan: effectiveAllowLan,
+                allowLanProvider: allowLanProvider,
                 timeout: perSourceTimeout,
               )
               .timeout(perSourceTimeout);

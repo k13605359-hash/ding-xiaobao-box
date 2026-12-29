@@ -135,6 +135,24 @@ class NetworkProxySettings {
   }
 }
 
+/// 单次请求的唯一代理裁决结果：
+/// 供 DNS 预检、Dart HttpClient 与 libmpv/media_kit 共同使用，确保三者 100% 同频一致。
+class ProxyResolution {
+  const ProxyResolution.direct()
+      : isProxied = false,
+        findProxyDirective = 'DIRECT',
+        mediaKitProxyUrl = '';
+
+  const ProxyResolution.proxy({
+    required this.findProxyDirective,
+    required this.mediaKitProxyUrl,
+  }) : isProxied = true;
+
+  final bool isProxied;
+  final String findProxyDirective;
+  final String mediaKitProxyUrl;
+}
+
 /// 进程内当前代理快照。SafeHttpClient 每次建连时读取，变更即时生效。
 abstract final class NetworkProxyRuntime {
   static NetworkProxySettings _current = NetworkProxySettings.defaults;
@@ -158,74 +176,34 @@ abstract final class NetworkProxyRuntime {
     _generation += 1;
   }
 
-  /// 供 `HttpClient.findProxy` 使用的 PAC 风格指令。
-  static String findProxy(
-    Uri uri, {
-    Map<String, String>? environment,
-  }) {
-    switch (_current.mode) {
-      case NetworkProxyMode.off:
-        return 'DIRECT';
-      case NetworkProxyMode.custom:
-        if (!_current.isCustomReady) return 'DIRECT';
-        return 'PROXY ${NetworkProxySettings.formatHostForUrl(_current.host)}:${_current.port}';
-      case NetworkProxyMode.system:
-        return HttpClient.findProxyFromEnvironment(
-          uri,
-          environment: environment,
-        );
-    }
-  }
-
-  /// 判断目标 URI 在当前配置下是否实际经由 HTTP 代理转发。
-  static bool isProxied(
-    Uri uri, {
-    Map<String, String>? environment,
-  }) {
-    return findProxy(uri, environment: environment)
-        .trimLeft()
-        .toUpperCase()
-        .startsWith('PROXY ');
-  }
-
-  /// 判断主机名是否命中环境变量中的 no_proxy / NO_PROXY。
-  static bool _matchesNoProxy(String host, Map<String, String> env) {
-    final normalizedHost = host.trim().toLowerCase().replaceFirst(RegExp(r'\.$'), '');
-    if (normalizedHost.isEmpty) return false;
-    final raw = (env['no_proxy'] ?? env['NO_PROXY'] ?? '').trim();
-    if (raw.isEmpty) return false;
-    for (final part in raw.split(',')) {
-      final token = part.trim().toLowerCase();
-      if (token.isEmpty) continue;
-      if (token == '*') return true;
-      final suffix = token.startsWith('.') ? token.substring(1) : token;
-      if (suffix.isEmpty) continue;
-      if (normalizedHost == suffix || normalizedHost.endsWith('.$suffix')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /// 供 media_kit / libmpv `http-proxy` 使用（按目标 URI 协议与 NO_PROXY 精细解析）。
-  /// 仅接受 http / https 代理（遇到 socks5:// 等不支持协议时返回空串，绝不误改写为 http://）。
-  static String mediaKitProxyUrlFor(
+  /// 全应用唯一代理裁决源：
+  /// - 仅接受 http / https 代理（遇到 socks5:// 等不支持协议统一回退 DIRECT，绝不出现“跳过 DNS 但实际直连”）；
+  /// - 统一尊重 NO_PROXY / no_proxy（含 `*`、后缀与带端口写法）；
+  /// - 统一端口语义（显式 :80 / :443 保留原端口，无端口按代理协议默认 80 / 443）；
+  /// - 严格过滤 host 杜绝逗号/空白/换行注入 stream-lavf-o / demuxer-lavf-o。
+  static ProxyResolution resolveFor(
     Uri? targetUri, {
     Map<String, String>? environment,
   }) {
     switch (_current.mode) {
       case NetworkProxyMode.off:
-        return '';
+        return const ProxyResolution.direct();
       case NetworkProxyMode.custom:
-        if (!_current.isCustomReady) return '';
+        if (!_current.isCustomReady) return const ProxyResolution.direct();
         final safeHost = NetworkProxySettings.sanitizeHost(_current.host);
         final safePort = NetworkProxySettings.sanitizePort(_current.port);
-        if (safeHost.isEmpty || safePort == 0) return '';
-        return 'http://${NetworkProxySettings.formatHostForUrl(safeHost)}:$safePort';
+        if (safeHost.isEmpty || safePort == 0) {
+          return const ProxyResolution.direct();
+        }
+        final formattedHost = NetworkProxySettings.formatHostForUrl(safeHost);
+        return ProxyResolution.proxy(
+          findProxyDirective: 'PROXY $formattedHost:$safePort',
+          mediaKitProxyUrl: 'http://$formattedHost:$safePort',
+        );
       case NetworkProxyMode.system:
         final env = environment ?? Platform.environment;
         if (targetUri != null && _matchesNoProxy(targetUri.host, env)) {
-          return '';
+          return const ProxyResolution.direct();
         }
         final scheme = targetUri?.scheme.toLowerCase();
         final raw = (scheme == 'http'
@@ -236,28 +214,84 @@ abstract final class NetworkProxyRuntime {
                     env['HTTP_PROXY'] ??
                     ''))
             .trim();
-        if (raw.isEmpty) return '';
+        if (raw.isEmpty) return const ProxyResolution.direct();
         final hasScheme = raw.contains('://');
         final proxyScheme = hasScheme
             ? raw.substring(0, raw.indexOf('://')).toLowerCase()
             : 'http';
-        // libmpv / FFmpeg http_proxy 仅支持 HTTP(S) 代理；遇到 socks5:// 等不强行改写。
+        // 仅支持 HTTP(S) 代理；遇到 socks5:// 等统一直连，保证 DNS 预检、Dart 请求与 libmpv 行为一致。
         if (proxyScheme != 'http' && proxyScheme != 'https') {
-          return '';
+          return const ProxyResolution.direct();
         }
         final uri = Uri.tryParse(hasScheme ? raw : 'http://$raw');
-        if (uri == null || uri.host.isEmpty) return '';
-        // 严格过滤 host，杜绝逗号/换行注入 stream-lavf-o / demuxer-lavf-o。
-        if (uri.host.contains(',') || RegExp(r'[\r\n\0\s]').hasMatch(uri.host)) {
-          return '';
+        if (uri == null || uri.host.isEmpty) {
+          return const ProxyResolution.direct();
+        }
+        if (uri.host.contains(',') ||
+            RegExp(r'[\r\n\0\s]').hasMatch(uri.host)) {
+          return const ProxyResolution.direct();
         }
         final safeHost = NetworkProxySettings.sanitizeHost(uri.host);
-        if (safeHost.isEmpty) return '';
-        // uri.port 对显式 :80 / :443 与缺省端口均给出正确协议默认端口（80 / 443），避免被误改为 8080。
+        if (safeHost.isEmpty) return const ProxyResolution.direct();
         final safePort = NetworkProxySettings.sanitizePort(uri.port);
-        if (safePort == 0) return '';
-        return 'http://${NetworkProxySettings.formatHostForUrl(safeHost)}:$safePort';
+        if (safePort == 0) return const ProxyResolution.direct();
+        final formattedHost = NetworkProxySettings.formatHostForUrl(safeHost);
+        return ProxyResolution.proxy(
+          findProxyDirective: 'PROXY $formattedHost:$safePort',
+          mediaKitProxyUrl: 'http://$formattedHost:$safePort',
+        );
     }
+  }
+
+  /// 供 `HttpClient.findProxy` 使用的 PAC 风格指令（复用唯一裁决源）。
+  static String findProxy(
+    Uri uri, {
+    Map<String, String>? environment,
+  }) {
+    return resolveFor(uri, environment: environment).findProxyDirective;
+  }
+
+  /// 判断目标 URI 在当前配置下是否实际经由 HTTP 代理转发（复用唯一裁决源）。
+  static bool isProxied(
+    Uri uri, {
+    Map<String, String>? environment,
+  }) {
+    return resolveFor(uri, environment: environment).isProxied;
+  }
+
+  /// 判断主机名是否命中环境变量中的 no_proxy / NO_PROXY。
+  static bool _matchesNoProxy(String host, Map<String, String> env) {
+    final normalizedHost =
+        host.trim().toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+    if (normalizedHost.isEmpty) return false;
+    final raw = (env['no_proxy'] ?? env['NO_PROXY'] ?? '').trim();
+    if (raw.isEmpty) return false;
+    for (final part in raw.split(',')) {
+      var token = part.trim().toLowerCase();
+      if (token.isEmpty) continue;
+      if (token == '*') return true;
+      // 去掉非 IPv6 项末尾可能携带的 :port（如 example.com:8080）。
+      if (!token.startsWith('[')) {
+        final colon = token.lastIndexOf(':');
+        if (colon > 0 && token.indexOf(':') == colon) {
+          token = token.substring(0, colon);
+        }
+      }
+      final suffix = token.startsWith('.') ? token.substring(1) : token;
+      if (suffix.isEmpty) continue;
+      if (normalizedHost == suffix || normalizedHost.endsWith('.$suffix')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 供 media_kit / libmpv `http-proxy` 使用（复用唯一裁决源）。
+  static String mediaKitProxyUrlFor(
+    Uri? targetUri, {
+    Map<String, String>? environment,
+  }) {
+    return resolveFor(targetUri, environment: environment).mediaKitProxyUrl;
   }
 
   /// 兼容无参调用。
@@ -265,18 +299,17 @@ abstract final class NetworkProxyRuntime {
       mediaKitProxyUrlFor(null, environment: environment);
 
   /// 供 libmpv `stream-lavf-o` 使用。
-  /// 当不走代理（关闭代理、未就绪自定义、无系统代理或命中 NO_PROXY）时显式写入
-  /// `http_proxy=none`：该非空值会被 FFmpeg `ffio_copy_url_options` 复制到全部 HLS 分片，
-  /// 且不以 `http://` 开头，从而在顶层与 HLS 分片同时压制进程环境变量代理。
   static String mediaKitLavfOptionsFor(
     Uri? targetUri, {
     Map<String, String>? environment,
+    ProxyResolution? resolution,
   }) {
-    final url = mediaKitProxyUrlFor(targetUri, environment: environment);
-    if (url.isEmpty) {
+    final res =
+        resolution ?? resolveFor(targetUri, environment: environment);
+    if (!res.isProxied || res.mediaKitProxyUrl.isEmpty) {
       return '$reconnectLavfOptions,http_proxy=none';
     }
-    return '$reconnectLavfOptions,http_proxy=$url';
+    return '$reconnectLavfOptions,http_proxy=${res.mediaKitProxyUrl}';
   }
 
   /// 兼容无参调用。
@@ -291,11 +324,15 @@ abstract final class NetworkProxyRuntime {
   static String mediaKitDemuxerLavfOptionsFor(
     Uri? targetUri, {
     Map<String, String>? environment,
+    ProxyResolution? resolution,
   }) {
-    final url = mediaKitProxyUrlFor(targetUri, environment: environment);
+    final res =
+        resolution ?? resolveFor(targetUri, environment: environment);
     final whitelist =
-        url.isNotEmpty ? proxyProtocolWhitelist : strictProtocolWhitelist;
-    final proxyOpt = url.isNotEmpty ? 'http_proxy=$url' : 'http_proxy=none';
+        res.isProxied ? proxyProtocolWhitelist : strictProtocolWhitelist;
+    final proxyOpt = res.isProxied && res.mediaKitProxyUrl.isNotEmpty
+        ? 'http_proxy=${res.mediaKitProxyUrl}'
+        : 'http_proxy=none';
     return 'seg_max_retry=5,strict=experimental,allowed_extensions=ALL,'
         'protocol_whitelist=[$whitelist],$proxyOpt';
   }

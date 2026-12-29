@@ -43,10 +43,12 @@ class VodService {
   Future<String> fetchSubscriptionText(
     String rawUrl, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async {
     final response = await _httpClient.getText(
       rawUrl.trim(),
-      allowLan: allowLan,
+      allowLan: allowLanProvider?.call() ?? allowLan,
+      allowLanProvider: allowLanProvider,
     );
     return response.body;
   }
@@ -57,6 +59,7 @@ class VodService {
     String? typeId,
     int page = 1,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     bool forceRefresh = false,
     Duration? timeout,
   }) async {
@@ -76,6 +79,7 @@ class VodService {
         source.url,
         params,
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
         timeout: timeout,
       );
     } on SafeHttpException {
@@ -90,6 +94,7 @@ class VodService {
         source.url,
         fallbackParams,
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
         timeout: timeout,
       );
     }
@@ -103,12 +108,14 @@ class VodService {
     } else if (_categoryCache.containsKey(key)) {
       categories = _categoryCache[key]!;
     } else {
-      // videolist 未返回分类时，补调一次 ac=list&pg=1 缓存分类表。
+      // videolist 未返回分类时，补调一次 ac=list&pg=1 缓存分类表（实时核验权限）。
       try {
         final listRes = await _requestJson(
           source.url,
           const {'ac': 'list', 'pg': '1'},
           allowLan: allowLan,
+          allowLanProvider: allowLanProvider,
+          timeout: timeout,
         );
         if (listRes.categories.isNotEmpty) {
           categories = listRes.categories;
@@ -136,6 +143,7 @@ class VodService {
     String keyword, {
     int page = 1,
     required bool allowLan,
+    bool Function()? allowLanProvider,
     Duration? timeout,
   }) async {
     final trimmed = keyword.trim();
@@ -156,6 +164,7 @@ class VodService {
         source.url,
         {'ac': 'videolist', 'wd': trimmed, 'pg': page.toString()},
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
         timeout: timeout,
       );
     } on SafeHttpException {
@@ -165,6 +174,7 @@ class VodService {
         source.url,
         {'ac': 'list', 'wd': trimmed, 'pg': page.toString()},
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
         timeout: timeout,
       );
     }
@@ -180,6 +190,7 @@ class VodService {
     VideoSource source,
     VodSummary summary, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async {
     final key = (id: source.id, url: source.url);
     VodPageResult? detailResult;
@@ -191,6 +202,7 @@ class VodService {
         source.url,
         {'ac': 'detail', 'ids': summary.id},
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
       );
       matchedDetail = detailResult.detailsById[summary.id];
       if (matchedDetail != null && matchedDetail.hasAnyPlayableSource) {
@@ -203,12 +215,18 @@ class VodService {
       lastError = e;
     }
 
+    // 若首次请求已因安全策略被拦截（例如局域网权限撤销），不再发降级重试请求。
+    if (lastError is SafeHttpException && lastError.blockReason != null) {
+      throw lastError;
+    }
+
     // 降级尝试 ac=videolist&ids=...（部分资源站仅支持 videolist 返回可播地址）。
     try {
       final fallbackResult = await _requestJson(
         source.url,
         {'ac': 'videolist', 'ids': summary.id},
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
       );
       final exact = fallbackResult.detailsById[summary.id];
       if (exact != null && exact.hasAnyPlayableSource) {
@@ -218,6 +236,9 @@ class VodService {
       matchedDetail ??= exact;
       detailResult ??= fallbackResult;
     } on SafeHttpException catch (e) {
+      if (e.blockReason != null) {
+        rethrow;
+      }
       lastError ??= e;
     } catch (e) {
       lastError ??= e;
@@ -322,12 +343,15 @@ class VodService {
     String baseUrl,
     Map<String, String> params, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
     Duration? timeout,
   }) async {
     final uri = StandardVodParser.buildRequestUri(baseUrl, params);
+    final effectiveAllowLan = allowLanProvider?.call() ?? allowLan;
     final response = await _httpClient.getText(
       uri.toString(),
-      allowLan: allowLan,
+      allowLan: effectiveAllowLan,
+      allowLanProvider: allowLanProvider,
       timeout: timeout ?? SafeHttpClient.defaultTimeout,
     );
     return StandardVodParser.parseResponse(

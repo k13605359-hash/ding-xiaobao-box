@@ -120,6 +120,27 @@ class _PlayerViewportState extends State<PlayerViewport> {
     _showOsd('音量 ${next.round()}%');
   }
 
+  void _showFeedback(
+    String text, {
+    ScaffoldMessengerState? messenger,
+    bool inFullscreen = false,
+    bool isError = false,
+  }) {
+    final fullscreenNow =
+        inFullscreen || (widget.videoKey.currentState?.isFullscreen() ?? false);
+    if (!fullscreenNow && !isError) {
+      _showOsd(text);
+      return;
+    }
+    final activeMessenger =
+        messenger ?? (mounted ? ScaffoldMessenger.maybeOf(context) : null);
+    if (activeMessenger != null) {
+      activeMessenger.showSnackBar(SnackBar(content: Text(text)));
+    } else if (!fullscreenNow) {
+      _showOsd(text);
+    }
+  }
+
   Future<void> _openSubtitleSheet([BuildContext? anchorContext]) async {
     final player = widget.playerController;
     await showModalBottomSheet<void>(
@@ -196,7 +217,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     onTap: hasMedia
                         ? () {
                             Navigator.of(sheetContext).pop();
-                            unawaited(_loadRemoteSubtitle());
+                            unawaited(_loadRemoteSubtitle(anchorContext));
                           }
                         : null,
                   ),
@@ -210,7 +231,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     onTap: hasMedia
                         ? () {
                             Navigator.of(sheetContext).pop();
-                            unawaited(_loadLocalSubtitle());
+                            unawaited(_loadLocalSubtitle(anchorContext));
                           }
                         : null,
                   ),
@@ -262,11 +283,21 @@ class _PlayerViewportState extends State<PlayerViewport> {
         player.currentUrlSanitized != playingUrl;
   }
 
-  Future<void> _loadRemoteSubtitle() async {
+  Future<void> _loadRemoteSubtitle([BuildContext? anchorContext]) async {
+    final fromFullscreen =
+        (widget.videoKey.currentState?.isFullscreen() ?? false) ||
+            (anchorContext != null && !identical(anchorContext, context));
+    final dialogCtx =
+        (anchorContext != null && anchorContext.mounted) ? anchorContext : context;
+    final messenger = ScaffoldMessenger.maybeOf(dialogCtx);
+
     final player = widget.playerController;
     if (!player.hasActiveMedia) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先开始播放剧集后再加载外挂字幕。')),
+      _showFeedback(
+        '请先开始播放剧集后再加载外挂字幕。',
+        messenger: messenger,
+        inFullscreen: fromFullscreen,
+        isError: true,
       );
       return;
     }
@@ -276,7 +307,8 @@ class _PlayerViewportState extends State<PlayerViewport> {
 
     final controller = TextEditingController();
     final url = await showDialog<String>(
-      context: context,
+      context: dialogCtx,
+      useRootNavigator: true,
       builder: (context) => AlertDialog(
         title: const Text('加载远程字幕'),
         content: TextField(
@@ -299,14 +331,19 @@ class _PlayerViewportState extends State<PlayerViewport> {
     );
     controller.dispose();
     if (url == null || url.isEmpty) return;
-    if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
+    if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+      return;
+    }
     try {
       final service = widget.subtitleService ?? SubtitleService();
       final vtt = await service.loadRemote(
         url,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
       );
-      if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
+      if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+        return;
+      }
       final loaded = await player.loadExternalSubtitleData(
         vtt,
         title: '远程字幕',
@@ -315,27 +352,47 @@ class _PlayerViewportState extends State<PlayerViewport> {
         return;
       }
       if (!loaded) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('播放器未就绪，无法加载字幕。')),
+        _showFeedback(
+          '播放器未就绪，无法加载字幕。',
+          messenger: messenger,
+          inFullscreen: fromFullscreen,
+          isError: true,
         );
         return;
       }
-      _showOsd('已加载远程字幕');
+      _showFeedback(
+        '已加载远程字幕',
+        messenger: messenger,
+        inFullscreen: fromFullscreen,
+      );
     } catch (e) {
       if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('字幕加载失败：$e')),
+      _showFeedback(
+        '字幕加载失败：$e',
+        messenger: messenger,
+        inFullscreen: fromFullscreen,
+        isError: true,
       );
     }
   }
 
-  Future<void> _loadLocalSubtitle() async {
+  Future<void> _loadLocalSubtitle([BuildContext? anchorContext]) async {
+    final fromFullscreen =
+        (widget.videoKey.currentState?.isFullscreen() ?? false) ||
+            (anchorContext != null && !identical(anchorContext, context));
+    final activeCtx =
+        (anchorContext != null && anchorContext.mounted) ? anchorContext : context;
+    final messenger = ScaffoldMessenger.maybeOf(activeCtx);
+
     final player = widget.playerController;
     if (!player.hasActiveMedia) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先开始播放剧集后再加载外挂字幕。')),
+      _showFeedback(
+        '请先开始播放剧集后再加载外挂字幕。',
+        messenger: messenger,
+        inFullscreen: fromFullscreen,
+        isError: true,
       );
       return;
     }
@@ -350,19 +407,26 @@ class _PlayerViewportState extends State<PlayerViewport> {
       );
       final file = await openFile(acceptedTypeGroups: const [group]);
       if (file == null) return;
-      if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
+      if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+        return;
+      }
       final localPath = file.path.trim();
       if (localPath.isNotEmpty && SecurityGuard.isUncOrDevicePath(localPath)) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('字幕仅支持本机文件，不支持网络共享路径。')),
+        _showFeedback(
+          '字幕仅支持本机文件，不支持网络共享路径。',
+          messenger: messenger,
+          inFullscreen: fromFullscreen,
+          isError: true,
         );
         return;
       }
       if (localPath.isNotEmpty) {
         final service = widget.subtitleService ?? SubtitleService();
         final vtt = await service.loadLocalFile(localPath);
-        if (_isSubtitleRequestStale(reqSeq, generation, playingUrl)) return;
+        if (!mounted ||
+            _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
+          return;
+        }
         final loaded = await player.loadExternalSubtitleData(
           vtt,
           title: file.name,
@@ -372,12 +436,19 @@ class _PlayerViewportState extends State<PlayerViewport> {
           return;
         }
         if (!loaded) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('播放器未就绪，无法加载字幕。')),
+          _showFeedback(
+            '播放器未就绪，无法加载字幕。',
+            messenger: messenger,
+            inFullscreen: fromFullscreen,
+            isError: true,
           );
           return;
         }
-        _showOsd('已加载本地字幕');
+        _showFeedback(
+          '已加载本地字幕',
+          messenger: messenger,
+          inFullscreen: fromFullscreen,
+        );
         return;
       }
       final bytes = await readPickedFile(file, maxBytes: 2 * 1024 * 1024);
@@ -385,8 +456,11 @@ class _PlayerViewportState extends State<PlayerViewport> {
         return;
       }
       if (bytes == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('字幕文件超过 2 MB 安全上限。')),
+        _showFeedback(
+          '字幕文件超过 2 MB 安全上限。',
+          messenger: messenger,
+          inFullscreen: fromFullscreen,
+          isError: true,
         );
         return;
       }
@@ -400,18 +474,28 @@ class _PlayerViewportState extends State<PlayerViewport> {
         return;
       }
       if (!loaded) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('播放器未就绪，无法加载字幕。')),
+        _showFeedback(
+          '播放器未就绪，无法加载字幕。',
+          messenger: messenger,
+          inFullscreen: fromFullscreen,
+          isError: true,
         );
         return;
       }
-      _showOsd('已加载本地字幕');
+      _showFeedback(
+        '已加载本地字幕',
+        messenger: messenger,
+        inFullscreen: fromFullscreen,
+      );
     } catch (e) {
       if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('字幕导入失败：$e')),
+      _showFeedback(
+        '字幕导入失败：$e',
+        messenger: messenger,
+        inFullscreen: fromFullscreen,
+        isError: true,
       );
     }
   }
