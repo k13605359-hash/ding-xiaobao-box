@@ -2524,6 +2524,348 @@ void main() {
       expect(player.appliedProxyUrl, isEmpty);
     });
   });
+
+  group('PR1-R7 最小化收口回归 · DNS 代理代次绑定、90秒进度恢复与拦截封顶', () {
+    test('R7-01: 重连首次直连DNS通过后队列挂起，期间直连→代理→直连，最新DNS返回内网IP必拦截且禁止open()', () async {
+      const direct = NetworkProxySettings(mode: NetworkProxyMode.off);
+      const proxy = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+
+      final queueEntered = Completer<void>();
+      final holdQueue = Completer<bool>();
+      final latestDnsEntered = Completer<void>();
+      final holdLatestDns = Completer<List<InternetAddress>>();
+      var dnsCalls = 0;
+      var writeCalls = 0;
+      var reconnectOpenCount = 0;
+      var inReconnect = false;
+
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) {
+          dnsCalls += 1;
+          // 1) 起播初检公网 IP；2) 重连第 1 轮直连公网 IP；3) 快速双切换后重连第 2 轮直连挂起等待内网 IP
+          if (!inReconnect || dnsCalls == 2) {
+            return Future<List<InternetAddress>>.value(
+              [InternetAddress('93.184.216.34')],
+            );
+          }
+          if (!latestDnsEntered.isCompleted) {
+            latestDnsEntered.complete();
+          }
+          return holdLatestDns.future;
+        },
+        nativeProxyWriteHookForTest: (_, _) {
+          writeCalls += 1;
+          // 重连第 1 轮进入真实 _nativeProxyQueue 后挂起（起播占第 1 次写，重连第 1 轮占第 2 次写）
+          if (inReconnect && writeCalls == 2) {
+            if (!queueEntered.isCompleted) {
+              queueEntered.complete();
+            }
+            return holdQueue.future;
+          }
+          return Future<bool>.value(true);
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      NetworkProxyRuntime.apply(direct);
+      expect(
+        await player.openRemoteStream(
+          'https://r7-double-switch.example.com/live.m3u8',
+          title: '双切换拦截测试',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      expect(dnsCalls, 1);
+      expect(writeCalls, 1);
+
+      inReconnect = true;
+      final reconnectFuture = player.debugTriggerReconnect(
+        'drop',
+        onOpen: () async {
+          reconnectOpenCount += 1;
+        },
+      );
+      // 通过 Completer 精确等待重连完成第 1 次 DNS 并进入真实队列挂起
+      await queueEntered.future;
+      expect(dnsCalls, 2);
+      expect(writeCalls, 2);
+      expect(reconnectOpenCount, 0);
+
+      // 队列挂起期间快速双切换：直连 → 代理 → 直连（代理代次连续递增两次，但落回直连）
+      NetworkProxyRuntime.apply(proxy);
+      NetworkProxyRuntime.apply(direct);
+
+      // 放行旧队列：必须判定旧 DNS 代次失效并发起最新 DNS 查询，精确等到进入最新 DNS 时断言尚未调用 open()
+      holdQueue.complete(true);
+      await latestDnsEntered.future;
+      expect(dnsCalls, 3);
+      expect(reconnectOpenCount, 0);
+
+      // 最新 DNS 返回内网 IP：Fail-Closed 拦截，禁止播放且重试封顶
+      holdLatestDns.complete([InternetAddress('10.0.0.8')]);
+      await reconnectFuture;
+
+      expect(reconnectOpenCount, 0);
+      expect(player.hasPlaybackError, isTrue);
+      expect(player.statusText, contains('重连已拦截'));
+      expect(player.retryCountForTest, 3);
+    });
+
+    test('R7-02: 同样队列挂起期间直连→代理→直连，最新DNS返回合法公网IP必重查DNS并正常恢复播放', () async {
+      const direct = NetworkProxySettings(mode: NetworkProxyMode.off);
+      const proxy = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+
+      final queueEntered = Completer<void>();
+      final holdQueue = Completer<bool>();
+      final latestDnsEntered = Completer<void>();
+      final holdLatestDns = Completer<List<InternetAddress>>();
+      var dnsCalls = 0;
+      var writeCalls = 0;
+      var reconnectOpenCount = 0;
+      var inReconnect = false;
+
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) {
+          dnsCalls += 1;
+          if (!inReconnect || dnsCalls == 2) {
+            return Future<List<InternetAddress>>.value(
+              [InternetAddress('93.184.216.34')],
+            );
+          }
+          if (!latestDnsEntered.isCompleted) {
+            latestDnsEntered.complete();
+          }
+          return holdLatestDns.future;
+        },
+        nativeProxyWriteHookForTest: (_, _) {
+          writeCalls += 1;
+          if (inReconnect && writeCalls == 2) {
+            if (!queueEntered.isCompleted) {
+              queueEntered.complete();
+            }
+            return holdQueue.future;
+          }
+          return Future<bool>.value(true);
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      NetworkProxyRuntime.apply(direct);
+      expect(
+        await player.openRemoteStream(
+          'https://r7-double-ok.example.com/live.m3u8',
+          title: '双切换放行测试',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+
+      inReconnect = true;
+      final reconnectFuture = player.debugTriggerReconnect(
+        'drop',
+        onOpen: () async {
+          reconnectOpenCount += 1;
+        },
+      );
+      await queueEntered.future;
+      expect(dnsCalls, 2);
+      expect(writeCalls, 2);
+
+      // 快速双切换：直连 → 代理 → 直连
+      NetworkProxyRuntime.apply(proxy);
+      NetworkProxyRuntime.apply(direct);
+
+      holdQueue.complete(true);
+      await latestDnsEntered.future;
+      expect(dnsCalls, 3);
+      expect(reconnectOpenCount, 0);
+
+      // 最新 DNS 返回合法公网 IP：通过安全校验并正常恢复 open()
+      holdLatestDns.complete([InternetAddress('93.184.216.35')]);
+      await reconnectFuture;
+
+      expect(reconnectOpenCount, 1);
+      expect(player.isRetryingForTest, isFalse);
+    });
+
+    test('R7-03: 重连期间切换合法代理，完整恢复90秒非零进度、1.5倍速与外挂字幕X', () async {
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      const proxyB = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7891,
+      );
+
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 250),
+        nativeProxyWriteHookForTest: (_, _) async => true,
+      );
+      addTearDown(player.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/r7-restore-90s.m3u8',
+          title: '进度恢复测试',
+          rate: 1.5,
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      // 设定真实非零播放进度 90 秒 / 总时长 10 分钟，并确认外挂字幕 X
+      player.debugEmitProgress(
+        const Duration(seconds: 90),
+        const Duration(minutes: 10),
+      );
+      final loadX = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂X\n',
+        title: '外挂X',
+      );
+      player.debugHandleNativeTracks([SubtitleTrack('10', '外挂X', 'und')]);
+      expect(await loadX, isTrue);
+
+      final restored = <({double rate, Duration? seek})>[];
+      await player.debugTriggerReconnect(
+        'socket drop',
+        onOpen: () async {
+          NetworkProxyRuntime.apply(proxyB);
+        },
+        onPostReconnectRestore: (rate, seek) {
+          restored.add((rate: rate, seek: seek));
+        },
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      player.debugHandleNativeTracks([SubtitleTrack('44', '外挂X', 'und')]);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(player.appliedProxyUrl, 'http://127.0.0.1:7891');
+      expect(restored.length, 1);
+      expect(restored.single.rate, 1.5);
+      expect(restored.single.seek, const Duration(seconds: 90));
+      expect(player.externalSubtitleTitle, '外挂X');
+      expect(player.selectedSubtitle.id, '44');
+    });
+
+    test('R7-04: 重连期间DNS拦截与代理写入失败均停播、零恢复且retryCount封顶为3，新剧集正常重置为0', () async {
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      const proxyB = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7891,
+      );
+      const direct = NetworkProxySettings(mode: NetworkProxyMode.off);
+
+      // 场景 A：重连 open() 期间切回直连触发 DNS 拦截 -> 停播、零恢复、retryCount==3 -> 起播新剧集重置为 0
+      final playerDns = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async => [InternetAddress('10.0.0.9')],
+        nativeProxyWriteHookForTest: (_, _) async => true,
+      );
+      addTearDown(playerDns.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await playerDns.openRemoteStream(
+          'https://lan-r7.example.com/ep1.m3u8',
+          title: 'DNS拦截封顶测试',
+          rate: 1.5,
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      playerDns.debugEmitProgress(
+        const Duration(seconds: 90),
+        const Duration(minutes: 10),
+      );
+      var dnsRestoreCalled = false;
+      await playerDns.debugTriggerReconnect(
+        'drop',
+        onOpen: () async {
+          NetworkProxyRuntime.apply(direct);
+        },
+        onPostReconnectRestore: (_, _) => dnsRestoreCalled = true,
+      );
+      expect(dnsRestoreCalled, isFalse);
+      expect(playerDns.isPlaying, isFalse);
+      expect(playerDns.hasActiveMedia, isFalse);
+      expect(playerDns.retryCountForTest, 3);
+
+      // 起播新剧集（合法代理）后 _retryCount 必须正常重置为 0
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await playerDns.openRemoteStream(
+          'https://pub-r7.example.com/ep2.m3u8',
+          title: '新剧集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      expect(playerDns.retryCountForTest, 0);
+
+      // 场景 B：重连 open() 期间切代理写入失败 -> 停播、零恢复、retryCount==3 -> 新剧集重置为 0
+      var failProxyWrite = false;
+      final playerFail = AppPlayerController(
+        enableNativePlayer: false,
+        nativeProxyWriteHookForTest: (_, _) async => !failProxyWrite,
+      );
+      addTearDown(playerFail.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await playerFail.openRemoteStream(
+          'https://pub-r7-fail.example.com/ep1.m3u8',
+          title: '代理写失败封顶测试',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      var failRestoreCalled = false;
+      await playerFail.debugTriggerReconnect(
+        'drop',
+        onOpen: () async {
+          failProxyWrite = true;
+          NetworkProxyRuntime.apply(proxyB);
+        },
+        onPostReconnectRestore: (_, _) => failRestoreCalled = true,
+      );
+      expect(failRestoreCalled, isFalse);
+      expect(playerFail.isPlaying, isFalse);
+      expect(playerFail.hasPlaybackError, isTrue);
+      expect(playerFail.retryCountForTest, 3);
+
+      failProxyWrite = false;
+      expect(
+        await playerFail.openRemoteStream(
+          'https://pub-r7-fail.example.com/ep2.m3u8',
+          title: '恢复新剧集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      expect(playerFail.retryCountForTest, 0);
+    });
+  });
 }
 
 

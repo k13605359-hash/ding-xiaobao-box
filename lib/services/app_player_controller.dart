@@ -477,7 +477,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final initialProxyGen = NetworkProxyRuntime.generation;
     final proxyResolution = NetworkProxyRuntime.resolveFor(targetUri);
     var resolvedAddresses = const <InternetAddress>[];
-    var initialDirectDnsVerified = SecurityGuard.isIpLiteral(host);
+    int? initialVerifiedDnsGen;
     if ((enableNativePlayer || _customHostLookup) &&
         !proxyResolution.isProxied &&
         !SecurityGuard.isIpLiteral(host)) {
@@ -490,11 +490,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (_disposed || _pendingOpen != request) {
         return false;
       }
-      // DNS 等待期间若代理已被切换：仍走直连时交给后续统一重裁决补检；切为代理时不再以过期直连 DNS 误拦。
-      final proxyChangedDuringDns =
-          NetworkProxyRuntime.generation != initialProxyGen;
-      if (!proxyChangedDuringDns ||
-          !NetworkProxyRuntime.resolveFor(targetUri).isProxied) {
+      // DNS 校验结果严格绑定签发时的代理代次：等待期间只要代次发生任何变化，
+      // 旧 DNS 结果立即作废，交由后续 _reconcileProxyAndSafetyForPlayback 按最新代次重验。
+      if (NetworkProxyRuntime.generation == initialProxyGen) {
         if (!dnsLookupRes.result.allowed) {
           _pendingOpen = null;
           _hasPlaybackError = true;
@@ -503,7 +501,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           return false;
         }
         resolvedAddresses = dnsLookupRes.addresses;
-        initialDirectDnsVerified = true;
+        initialVerifiedDnsGen = initialProxyGen;
         // DNS 返回后再核对一次实时局域网开关与解析到的 IP（P0-B）。
         final postDnsAllowLan = allowLanProvider?.call() ?? liveAllowLan;
         if (!postDnsAllowLan) {
@@ -616,7 +614,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
               _disposed || _manualStop || generation != _openGeneration,
           announceChecking: false,
           initialResolvedAddresses: resolvedAddresses,
-          initialDirectDnsVerified: initialDirectDnsVerified,
+          initialVerifiedDnsGeneration: initialVerifiedDnsGen,
         );
         if (reconcile.cancelled || _disposed || generation != _openGeneration) {
           return false;
@@ -680,7 +678,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             _disposed || _manualStop || generation != _openGeneration,
         announceChecking: false,
         initialResolvedAddresses: resolvedAddresses,
-        initialDirectDnsVerified: initialDirectDnsVerified,
+        initialVerifiedDnsGeneration: initialVerifiedDnsGen,
         platform: nativePlatform,
       );
       if (reconcile.cancelled || _disposed || generation != _openGeneration) {
@@ -970,6 +968,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool get isRetryingForTest => _retrying;
 
   @visibleForTesting
+  int get retryCountForTest => _retryCount;
+
+  @visibleForTesting
   set debugRetrying(bool value) => _retrying = value;
 
   /// 测试辅助：在无原生播放器时直接驱动真实 _maybeRetryAfterError 状态机，
@@ -1112,7 +1113,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             generation != _openGeneration ||
             _activeCleanUrl != activeUrl,
         announceChecking: false,
-        initialDirectDnsVerified: false,
         platform: nativePlatform,
       );
       if (reconcile.cancelled ||
@@ -1754,8 +1754,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 起播与重连共用的有限重裁决闭环（最多 3 轮：1 次初判 + 2 次重裁决）：
   /// - 实时锁定 NetworkProxyRuntime.generation 与 resolveFor(targetUri)；
-  /// - 只要任一轮切向代理即清空直连 DNS 局部缓存，确保 Direct → Proxy → Direct 必重跑新鲜 DNS；
-  /// - 经统一守卫写入内核前在队内同步复核实时 allowLan 与已解析 IP，超 3 轮仍变动则 Fail-Closed 安全中止。
+  /// - 局部 DNS 校验结果严格绑定签发代次 verifiedDnsGeneration，任何代次变化均使旧 DNS 立即失效
+  ///   （即使同一异步等待期间发生 Direct → Proxy → Direct 双切换，也必重跑新鲜 DNS）；
+  /// - 经统一守卫写入内核前在队内同步复核代次、实时 allowLan 与已解析 IP，超 3 轮仍变动则 Fail-Closed 中止。
   Future<({
     bool ok,
     bool cancelled,
@@ -1771,13 +1772,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     required bool Function() isCancelled,
     required bool announceChecking,
     List<InternetAddress> initialResolvedAddresses = const [],
-    bool initialDirectDnsVerified = false,
+    int? initialVerifiedDnsGeneration,
     NativePlayer? platform,
   }) async {
     final host = targetUri.host;
-    var resolvedAddresses = initialResolvedAddresses;
-    var directDnsVerified =
-        initialDirectDnsVerified || SecurityGuard.isIpLiteral(host);
+    final isIpLiteral = SecurityGuard.isIpLiteral(host);
+    var resolvedAddresses =
+        isIpLiteral ? const <InternetAddress>[] : initialResolvedAddresses;
+    var verifiedDnsGeneration =
+        isIpLiteral ? null : initialVerifiedDnsGeneration;
 
     for (var attempt = 0; attempt < _maxProxyReconcileAttempts; attempt++) {
       if (isCancelled()) {
@@ -1792,13 +1795,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       final proxyGen = NetworkProxyRuntime.generation;
       final proxyRes = NetworkProxyRuntime.resolveFor(targetUri);
-      if (proxyRes.isProxied) {
-        directDnsVerified = false;
+      if (proxyRes.isProxied ||
+          (!isIpLiteral && verifiedDnsGeneration != proxyGen)) {
+        verifiedDnsGeneration = null;
         resolvedAddresses = const <InternetAddress>[];
       }
 
       if (!proxyRes.isProxied &&
-          !directDnsVerified &&
+          !isIpLiteral &&
+          verifiedDnsGeneration != proxyGen &&
           (enableNativePlayer || _customHostLookup)) {
         final liveAllowLan = allowLanProvider?.call() ?? allowLan;
         final dnsLookupRes = await _checkHostResolution(
@@ -1818,6 +1823,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           );
         }
         if (NetworkProxyRuntime.generation != proxyGen) {
+          verifiedDnsGeneration = null;
+          resolvedAddresses = const <InternetAddress>[];
           continue;
         }
         if (!dnsLookupRes.result.allowed) {
@@ -1830,8 +1837,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             resolvedAddresses: const <InternetAddress>[],
           );
         }
+        verifiedDnsGeneration = proxyGen;
         resolvedAddresses = dnsLookupRes.addresses;
-        directDnsVerified = true;
       }
 
       final liveAllowLan = allowLanProvider?.call() ?? allowLan;
@@ -1880,11 +1887,21 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           if (!urlCheck.allowed) {
             return urlCheck;
           }
-          if (!liveRes.isProxied && resolvedAddresses.isNotEmpty) {
-            return SafeHttpClient.checkResolvedAddresses(
-              resolvedAddresses,
-              allowLan: currentAllowLan,
-            );
+          if (!liveRes.isProxied && !isIpLiteral) {
+            if ((enableNativePlayer || _customHostLookup) &&
+                (verifiedDnsGeneration != proxyGen ||
+                    resolvedAddresses.isEmpty)) {
+              return SecurityCheckResult.block(
+                SecurityBlockReason.invalidUrl,
+                '直连域名安全校验已过期，已中止播放。',
+              );
+            }
+            if (resolvedAddresses.isNotEmpty) {
+              return SafeHttpClient.checkResolvedAddresses(
+                resolvedAddresses,
+                allowLan: currentAllowLan,
+              );
+            }
           }
           return urlCheck;
         },
@@ -2053,10 +2070,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     required int expectedGen,
     required NetworkProxySettings expectedSettings,
   }) async {
-    // ① 先停播拦截（彻底清理 _activeCleanUrl 与字幕状态，防止后台恢复误重开）
+    // ① 先停播拦截（彻底清理 _activeCleanUrl 与字幕状态，并封顶 _retryCount 防止后台恢复或误重连）
     _manualStop = true;
     _wasPlayingBeforePause = false;
     _retrying = false;
+    _retryCount = 3;
     _retryToken += 1;
     _opening = false;
     _activeGeneration = 0;
