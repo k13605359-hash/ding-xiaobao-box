@@ -789,6 +789,7 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
         ? widget.settings.proxy.port.toString()
         : '',
   );
+  int _applyOpSeq = 0;
 
   @override
   void didUpdateWidget(covariant _ProxySettingsCard oldWidget) {
@@ -816,25 +817,34 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
   }
 
   Future<void> _apply(NetworkProxyMode mode) async {
-    final next = NetworkProxySettings(
-      mode: mode,
-      host: _hostController.text,
-      port: int.tryParse(_portController.text.trim()) ?? 0,
+    final safeHost = NetworkProxySettings.sanitizeHost(_hostController.text);
+    final safePort = NetworkProxySettings.sanitizePort(
+      int.tryParse(_portController.text.trim()) ?? 0,
     );
     if (mode == NetworkProxyMode.custom &&
-        (NetworkProxySettings.sanitizeHost(next.host).isEmpty ||
-            NetworkProxySettings.sanitizePort(next.port) == 0)) {
+        (safeHost.isEmpty || safePort == 0)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('请填写有效的代理主机与端口（1–65535）。')),
       );
       return;
     }
+    final normalizedNext = NetworkProxySettings(
+      mode: mode,
+      host: safeHost,
+      port: safePort,
+    );
+    final opSeq = ++_applyOpSeq;
     setState(() {
       _draftMode = mode;
     });
-    await widget.settings.setProxy(next);
+    await widget.settings.setProxy(normalizedNext);
+    if (!mounted || opSeq != _applyOpSeq) return;
     final applied = await widget.playerController.applyNetworkProxy();
-    if (!mounted || widget.settings.proxy != next) return;
+    if (!mounted ||
+        opSeq != _applyOpSeq ||
+        widget.settings.proxy != normalizedNext) {
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(

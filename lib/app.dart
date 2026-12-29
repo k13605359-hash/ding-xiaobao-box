@@ -101,6 +101,7 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       _searchHistoryRepository.load(),
       _associationRepository.load(),
     ]);
+    if (!mounted) return;
     final activeId = _settingsController.activeSourceId;
     if (_sourceRepository.sources.isEmpty) {
       if (activeId != null) {
@@ -111,10 +112,17 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
         _sourceRepository.sources.first.id,
       );
     }
+    if (!mounted) return;
     await _playerController.setRate(_settingsController.playbackSpeed);
-    _lastObservedProxy = _settingsController.proxy;
+    if (!mounted) return;
+    final initProxy = _settingsController.proxy;
+    _lastObservedProxy = initProxy;
     await _playerController.applyNetworkProxy();
+    if (!mounted) return;
     _settingsController.addListener(_onSettingsChanged);
+    if (_settingsController.proxy != initProxy) {
+      _onSettingsChanged();
+    }
   }
 
   void _onSettingsChanged() {

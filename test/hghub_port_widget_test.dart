@@ -1163,6 +1163,169 @@ void main() {
     expect(vod.crossFetchCountForB, greaterThan(0));
     expect(find.text('公网源B影片'), findsOneWidget);
   });
+
+  testWidgets('P1-A 设置页 A(慢)→B→A(快) 序号守卫不误弹第一次 A 的失败提示', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final slowA = Completer<bool>();
+    var callIdx = 0;
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final favorites = FavoritesRepository();
+    final history = WatchHistoryRepository();
+    final player = AppPlayerController(
+      enableNativePlayer: false,
+      proxyApplyOverrideForTest: (_) {
+        callIdx += 1;
+        if (callIdx == 1) return slowA.future;
+        return Future<bool>.value(true);
+      },
+    );
+    final updateService = UpdateService();
+    addTearDown(() async {
+      if (!slowA.isCompleted) slowA.complete(false);
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      favorites.dispose();
+      history.dispose();
+      updateService.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      favorites.load(),
+      history.load(),
+    ]);
+    final backup = BackupService(
+      sourceRepository: sources,
+      favorites: favorites,
+      history: history,
+      settings: settings,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SettingsPage(
+          settingsController: settings,
+          sourceRepository: sources,
+          favoritesRepository: favorites,
+          historyRepository: history,
+          backupService: backup,
+          playerController: player,
+          updateService: updateService,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final offChip = find.widgetWithText(ChoiceChip, '关闭代理');
+    final sysChip = find.widgetWithText(ChoiceChip, '跟随系统');
+    await tester.ensureVisible(offChip);
+
+    // 1) A(慢) 开始
+    await tester.tap(offChip);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(callIdx, 1);
+
+    // 2) 切 B(快)
+    await tester.tap(sysChip);
+    await tester.pumpAndSettle();
+
+    // 3) 切回 A(快)
+    ScaffoldMessenger.of(tester.element(find.byType(SettingsPage)))
+        .clearSnackBars();
+    await tester.pump();
+    await tester.tap(offChip);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('代理设置已保存，将在新请求与下次起播时生效。'),
+      findsOneWidget,
+    );
+
+    // 4) 清掉当前提示后让第一次 A(慢) 迟到返回 false，绝不能误弹失败 SnackBar
+    ScaffoldMessenger.of(tester.element(find.byType(SettingsPage)))
+        .clearSnackBars();
+    await tester.pump();
+    slowA.complete(false);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('代理设置已保存，但播放内核应用或回读失败，下次起播前将强制复核并拦截。'),
+      findsNothing,
+    );
+  });
+
+  testWidgets('P1-A 设置页自定义代理带空格/http:// 规范化保存后正常弹出成功提示', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final favorites = FavoritesRepository();
+    final history = WatchHistoryRepository();
+    final player = AppPlayerController(enableNativePlayer: false);
+    final updateService = UpdateService();
+    addTearDown(() async {
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      favorites.dispose();
+      history.dispose();
+      updateService.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      favorites.load(),
+      history.load(),
+    ]);
+    final backup = BackupService(
+      sourceRepository: sources,
+      favorites: favorites,
+      history: history,
+      settings: settings,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SettingsPage(
+          settingsController: settings,
+          sourceRepository: sources,
+          favoritesRepository: favorites,
+          historyRepository: history,
+          backupService: backup,
+          playerController: player,
+          updateService: updateService,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final customChip = find.text('自定义 HTTP(S)');
+    await tester.ensureVisible(customChip);
+    await tester.tap(customChip);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextField, '代理主机'),
+      '  http://127.0.0.1/  ',
+    );
+    await tester.enterText(find.widgetWithText(TextField, '端口'), ' 7890 ');
+    final saveBtn = find.text('保存自定义代理');
+    await tester.ensureVisible(saveBtn);
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(settings.proxy.mode, NetworkProxyMode.custom);
+    expect(settings.proxy.host, '127.0.0.1');
+    expect(settings.proxy.port, 7890);
+    expect(
+      find.text('代理设置已保存，将在新请求与下次起播时生效。'),
+      findsOneWidget,
+    );
+  });
 }
 
 

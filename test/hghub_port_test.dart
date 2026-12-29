@@ -1632,6 +1632,440 @@ void main() {
       expect(after.hasUpdate, isFalse);
     });
   });
+
+  group('PR1-R5 并发竞态回归 · 字幕闭环与代理串行/DNS 重裁决', () {
+    test('P1-C 路径1: 已确认外挂X→连续导入未确认A/B→重连打断，B失败不清空X且重连保留X', () async {
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 250),
+      );
+      addTearDown(player.disposeOnce);
+
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/ep1.m3u8',
+          title: '第1集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+
+      final loadX = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂X\n',
+        title: '外挂X',
+      );
+      player.debugHandleNativeTracks([SubtitleTrack('10', '外挂X', 'und')]);
+      expect(await loadX, isTrue);
+      expect(player.externalSubtitleTitle, '外挂X');
+
+      final loadA = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n未确认A\n',
+        title: '未确认A',
+      );
+      final loadB = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n未确认B\n',
+        title: '未确认B',
+      );
+
+      // B 尚未超时前触发断流重连
+      final reconnectFuture = player.debugTriggerReconnect('socket closed');
+      expect(await loadA, isFalse);
+      expect(await loadB, isFalse);
+
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      player.debugHandleNativeTracks([SubtitleTrack('20', '外挂X', 'und')]);
+      await reconnectFuture;
+
+      expect(player.subtitlesEnabled, isTrue);
+      expect(player.externalSubtitleTitle, '外挂X');
+      expect(player.selectedSubtitle.id, '20');
+    });
+
+    test('P1-C 路径2: 旧A迟到抛错不误杀新B的 _externalSyncCompleter', () async {
+      final holdA = Completer<void>();
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 300),
+        setSubtitleTrackOverrideForTest: (track) async {
+          if ((track.title ?? '').startsWith('旧A')) {
+            await holdA.future;
+            throw StateError('late native setSubtitleTrack error');
+          }
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/ep1.m3u8',
+          title: '第1集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+
+      final loadA = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n旧A\n',
+        title: '旧A',
+      );
+      final loadB = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n新B\n',
+        title: '新B',
+      );
+
+      // 让旧 A 迟到抛错，必须被 loadSeq 守卫忽略，不得误杀 B 的等待
+      holdA.complete();
+      expect(await loadA, isFalse);
+
+      player.debugHandleNativeTracks([SubtitleTrack('30', '新B', 'und')]);
+      expect(await loadB, isTrue);
+      expect(player.selectedSubtitle.id, '30');
+      expect(player.externalSubtitleTitle, '新B');
+    });
+
+    test('P1-C 延伸: 未确认A挂起期间 setSubtitlesEnabled(false) 再 (true) 不复活A', () async {
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 200),
+      );
+      addTearDown(player.disposeOnce);
+
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/ep1.m3u8',
+          title: '第1集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      final builtin1 = SubtitleTrack('1', '中文字幕', 'zh');
+      player.debugSetSubtitleTracks([builtin1]);
+      await player.selectSubtitleTrack(builtin1);
+
+      final loadA = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n未确认A\n',
+        title: '未确认A',
+      );
+      await player.setSubtitlesEnabled(false);
+      await player.setSubtitlesEnabled(true);
+
+      expect(await loadA, isFalse);
+      expect(player.subtitlesEnabled, isTrue);
+      expect(player.selectedSubtitle.id, '1');
+      expect(player.externalSubtitleTitle, isEmpty);
+    });
+
+    test('P1-A 路径1: 起播 DNS 等待期间代理 B→A 切回，不被旧 B 覆盖内核', () async {
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      const proxyB = NetworkProxySettings(mode: NetworkProxyMode.off);
+
+      final dnsGate = Completer<List<InternetAddress>>();
+      final appliedUrls = <String>[];
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) => dnsGate.future,
+        proxyApplyOverrideForTest: (res) async {
+          appliedUrls.add(res.mediaKitProxyUrl);
+          return true;
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyB);
+      final openFuture = player.openRemoteStream(
+        'https://stream.example.com/ep1.m3u8',
+        title: '第1集',
+        allowLan: false,
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      // DNS 等待期间切回 A 并先落盘内核
+      NetworkProxyRuntime.apply(proxyA);
+      expect(await player.applyNetworkProxy(), isTrue);
+
+      // 放行旧直连 DNS
+      dnsGate.complete([InternetAddress('93.184.216.34')]);
+      expect(await openFuture, isTrue);
+
+      expect(player.lastAppliedProxySettings, proxyA);
+      expect(player.appliedProxyUrl, 'http://127.0.0.1:7890');
+      expect(appliedUrls, isNotEmpty);
+      expect(appliedUrls.last, 'http://127.0.0.1:7890');
+    });
+
+    test('P1-A 起播与重连 Proxy→Direct 中途切回强制补做本机 DNS 预检（私网 IP 与超时均 Fail-Closed）', () async {
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      const direct = NetworkProxySettings(mode: NetworkProxyMode.off);
+
+      // 子场景 1：起播起步代理跳过 DNS，写入前切直连，补做 DNS 命中私网 IP 必须拦播
+      var openDnsCalls = 0;
+      var switchedOnce = false;
+      final openPlayer = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async {
+          openDnsCalls += 1;
+          return [InternetAddress('192.168.1.10')];
+        },
+        proxyApplyOverrideForTest: (_) async {
+          if (!switchedOnce) {
+            switchedOnce = true;
+            NetworkProxyRuntime.apply(direct);
+          }
+          return true;
+        },
+      );
+      addTearDown(openPlayer.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      final openOk = await openPlayer.openRemoteStream(
+        'https://private-hop.example.com/live.m3u8',
+        allowLan: false,
+      );
+      expect(openOk, isFalse);
+      expect(openDnsCalls, 1);
+      expect(openPlayer.hasPlaybackError, isTrue);
+
+      // 子场景 2：重连中途 Proxy→Direct，补做 DNS 超时必须 Fail-Closed 拦播
+      var retryDnsCalls = 0;
+      var retrySwitched = false;
+      final retryPlayer = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async {
+          retryDnsCalls += 1;
+          throw TimeoutException('dns timeout');
+        },
+        proxyApplyOverrideForTest: (_) async {
+          if (retrySwitched) {
+            NetworkProxyRuntime.apply(direct);
+            retrySwitched = false;
+          }
+          return true;
+        },
+      );
+      addTearDown(retryPlayer.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await retryPlayer.openRemoteStream(
+          'https://timeout-hop.example.com/live.m3u8',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      expect(retryDnsCalls, 0);
+
+      retrySwitched = true;
+      await retryPlayer.debugTriggerReconnect('eof');
+      expect(retryDnsCalls, 1);
+      expect(retryPlayer.hasPlaybackError, isTrue);
+      expect(retryPlayer.statusText, contains('重连已拦截'));
+    });
+
+    test('P1-A 播放中活动流 Proxy→Direct 强制补做本机 DNS 预检（私网 IP 停播拦截并写空闲内核为直连）', () async {
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      const direct = NetworkProxySettings(mode: NetworkProxyMode.off);
+
+      var dnsCalls = 0;
+      final appliedUrls = <String>[];
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        hostLookup: (_) async {
+          dnsCalls += 1;
+          return [InternetAddress('10.0.0.8')];
+        },
+        proxyApplyOverrideForTest: (res) async {
+          appliedUrls.add(res.mediaKitProxyUrl);
+          return true;
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      expect(
+        await player.openRemoteStream(
+          'https://active-lan.example.com/live.m3u8',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      expect(dnsCalls, 0);
+      expect(player.isPlaying, isTrue);
+
+      // 播放中切回直连：必须补检 DNS → 命中私网 IP → 停播拦截并把空闲内核写为直连
+      NetworkProxyRuntime.apply(direct);
+      final applied = await player.applyNetworkProxy();
+      expect(applied, isFalse);
+      expect(dnsCalls, 1);
+      expect(player.isPlaying, isFalse);
+      expect(player.hasPlaybackError, isTrue);
+      expect(player.statusText, contains('代理切换已拦截'));
+      expect(player.appliedProxyUrl, isEmpty);
+      expect(player.lastAppliedProxySettings, direct);
+      expect(appliedUrls.last, isEmpty);
+    });
+
+    test('P1-A 有限重裁决超过 3 轮仍持续变动时 Fail-Closed 安全中止', () async {
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      const proxyB = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7891,
+      );
+
+      var applyCalls = 0;
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        proxyApplyOverrideForTest: (_) async {
+          applyCalls += 1;
+          NetworkProxyRuntime.apply(applyCalls.isOdd ? proxyB : proxyA);
+          return true;
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      final ok = await player.openRemoteStream(
+        'https://example.com/flapping.m3u8',
+        allowLan: false,
+      );
+      expect(ok, isFalse);
+      expect(applyCalls, 3);
+      expect(player.hasPlaybackError, isTrue);
+      expect(player.statusText, contains('代理配置持续变更'));
+    });
+
+    test('P1 延伸: 旧剧集重连延迟退出时不误清当前新剧集活跃的 _retrying 状态', () async {
+      final player = AppPlayerController(enableNativePlayer: false);
+      addTearDown(player.disposeOnce);
+
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/ep1.m3u8',
+          title: '第1集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      final retryEp1 = player.debugTriggerReconnect(
+        'ep1 drop',
+        delay: const Duration(milliseconds: 60),
+      );
+      expect(player.isRetryingForTest, isTrue);
+
+      // 立即切换第2集并立刻进入重连
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/ep2.m3u8',
+          title: '第2集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      final retryEp2 = player.debugTriggerReconnect(
+        'ep2 drop',
+        delay: const Duration(milliseconds: 180),
+      );
+      expect(player.isRetryingForTest, isTrue);
+
+      // 第1集旧重连先醒来退出，绝不能把第2集的 _retrying 清成 false
+      await retryEp1;
+      expect(player.isRetryingForTest, isTrue);
+
+      await retryEp2;
+      expect(player.isRetryingForTest, isFalse);
+    });
+
+    test('总控挑刺补强1: 同代理代次下 applyNetworkProxy 与 openRemoteStream 并发绝不互相误杀', () async {
+      const proxyA = NetworkProxySettings(
+        mode: NetworkProxyMode.custom,
+        host: '127.0.0.1',
+        port: 7890,
+      );
+      final holdFirstApply = Completer<bool>();
+      var calls = 0;
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        proxyApplyOverrideForTest: (_) {
+          calls += 1;
+          if (calls == 1) return holdFirstApply.future;
+          return Future<bool>.value(true);
+        },
+      );
+      addTearDown(player.disposeOnce);
+
+      NetworkProxyRuntime.apply(proxyA);
+      // 1) 设置页 applyNetworkProxy(A) 挂起中
+      final settingsApplyFuture = player.applyNetworkProxy();
+      // 2) 同代次下起播 openRemoteStream() 并发执行并完成
+      final openOk = await player.openRemoteStream(
+        'https://example.com/same-gen.m3u8',
+        allowLan: false,
+      );
+      expect(openOk, isTrue);
+      // 3) 放行设置页 applyNetworkProxy(A)，因代次未变绝不应被起播误杀返回 false
+      holdFirstApply.complete(true);
+      expect(await settingsApplyFuture, isTrue);
+      expect(player.appliedProxyUrl, 'http://127.0.0.1:7890');
+    });
+
+    test('总控挑刺补强2: 连续二次重连打断第一次重挂外挂X的等待期，已确认外挂X仍不丢失', () async {
+      final player = AppPlayerController(
+        enableNativePlayer: false,
+        requireExternalTrackSyncForTest: true,
+        externalSyncTimeout: const Duration(milliseconds: 250),
+      );
+      addTearDown(player.disposeOnce);
+
+      expect(
+        await player.openRemoteStream(
+          'https://example.com/ep1.m3u8',
+          title: '第1集',
+          allowLan: false,
+        ),
+        isTrue,
+      );
+      final loadX = player.loadExternalSubtitleData(
+        'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n外挂X\n',
+        title: '外挂X',
+      );
+      player.debugHandleNativeTracks([SubtitleTrack('10', '外挂X', 'und')]);
+      expect(await loadX, isTrue);
+
+      // 第一次重连开始重挂外挂 X（尚未回报确认）
+      final reconnect1 = player.debugTriggerReconnect('drop1');
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      // 模拟在 X 重挂等待期间关闭再开启字幕，必须仍保留已确认外挂 X 并可再次挂回
+      await player.setSubtitlesEnabled(false);
+      final reenableFuture = player.setSubtitlesEnabled(true);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      player.debugHandleNativeTracks([SubtitleTrack('22', '外挂X', 'und')]);
+      await reenableFuture;
+      await reconnect1;
+
+      expect(player.subtitlesEnabled, isTrue);
+      expect(player.externalSubtitleTitle, '外挂X');
+      expect(player.selectedSubtitle.id, '22');
+    });
+  });
 }
 
 
