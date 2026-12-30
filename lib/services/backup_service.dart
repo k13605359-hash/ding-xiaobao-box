@@ -534,7 +534,8 @@ class BackupService {
     if (sid == 'local' ||
         sid == 'local_media' ||
         sid.startsWith('local:') ||
-        !_portableText(sid)) {
+        !_portableText(sid) ||
+        _looksLikeLocalPathId(sourceId)) {
       return true;
     }
     return _looksLikeLocalPathId(vodId);
@@ -544,24 +545,56 @@ class BackupService {
     r'^(?:[a-z]:|[\\/]|file:|content:|smb:|%5c|%2f)',
     caseSensitive: false,
   );
+  static final _relativeTraversalPattern = RegExp(r'(?:^|/)\.\.(?:/|$)');
 
-  /// 仅拦截本机文件路径/UNC/设备路径/本地 URI 与控制字符；
-  /// 不以普通冒号、保留设备名或 http(s):// 网址误伤合法远程 vodId。
+  /// 仅拦截本机文件路径/UNC/设备路径/本地 URI、相对路径穿越与控制字符（含百分号变形）；
+  /// 不以普通冒号、保留设备名或合法 http(s):// 网址误伤远程 vodId。
   static bool _looksLikeLocalPathId(String raw) {
+    if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(raw)) return true;
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return false;
-    if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(trimmed)) return true;
+
+    bool matchesLocal(String candidate) {
+      final lower = candidate.toLowerCase();
+      return _localIdPattern.hasMatch(candidate) ||
+          lower.contains('file:%2f%2f') ||
+          candidate.contains(r'\') ||
+          candidate == '.' ||
+          candidate.startsWith('./') ||
+          _relativeTraversalPattern.hasMatch(candidate) ||
+          SecurityGuard.isSafeLocalMediaPath(candidate);
+    }
+
     final lower = trimmed.toLowerCase();
     if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      if (trimmed.contains(r'\')) return true;
+      final uri = Uri.tryParse(trimmed);
+      if (uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https') ||
+          uri.host.isEmpty) {
+        return true;
+      }
       return false;
     }
-    if (_localIdPattern.hasMatch(trimmed) ||
-        lower.contains('file:%2f%2f') ||
-        trimmed.contains(r'\') ||
-        trimmed == '..' ||
-        trimmed.startsWith('../') ||
-        SecurityGuard.isSafeLocalMediaPath(trimmed)) {
-      return true;
+
+    if (matchesLocal(trimmed)) return true;
+    // 最多解码两轮百分号编码，拦住 file%3a///、c%3a/、%2e%2e/ 与二次编码绕过。
+    var decoded = trimmed;
+    for (var i = 0; i < 2; i++) {
+      String next;
+      try {
+        next = Uri.decodeComponent(decoded);
+      } catch (_) {
+        try {
+          next = Uri.decodeFull(decoded);
+        } catch (_) {
+          break;
+        }
+      }
+      if (next == decoded) break;
+      decoded = next;
+      if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(decoded)) return true;
+      if (matchesLocal(decoded.trim())) return true;
     }
     return false;
   }

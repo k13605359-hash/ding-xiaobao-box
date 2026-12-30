@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ding_xiaobao_box/core/network/friendly_error.dart';
 import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
 import 'package:ding_xiaobao_box/core/security/security_guard.dart';
 import 'package:ding_xiaobao_box/data/models/webdav_models.dart';
@@ -831,5 +832,274 @@ void main() {
     final res = await req.close();
     await res.drain<void>();
     expect(res.statusCode, HttpStatus.badGateway);
+  });
+
+  testWidgets('P1-B 双栈 IPv6 黑洞在 3 秒单地址超时后立即切往 IPv4 并成功连接', (tester) async {
+    final dialed = <String>[];
+    var ipv6Cancelled = false;
+    final ipv6Pending = <Completer<Socket>>[];
+    final service = WebDavService(
+      dnsLookup: (_) async => [
+        InternetAddress('2001:db8::1'),
+        InternetAddress('2001:db8::2'),
+        InternetAddress('93.184.216.34'),
+      ],
+      httpClientFactory: () => _NativeIo().createHttpClient(null),
+      connect: (address, port) async {
+        dialed.add('${address.address}:$port');
+        if (address.type == InternetAddressType.IPv6) {
+          final c = Completer<Socket>();
+          ipv6Pending.add(c);
+          return ConnectionTask.fromSocket(c.future, () {
+            ipv6Cancelled = true;
+            if (!c.isCompleted) {
+              c.completeError(const SocketException('cancelled'));
+            }
+          });
+        }
+        throw const SocketException('ipv4 reached');
+      },
+    );
+
+    final checked = expectLater(
+      service.getText(_nas, '/file'),
+      throwsA(isA<WebDavException>()),
+    );
+    await tester.pump();
+    expect(dialed, ['2001:db8::1:80']);
+    // 推进 3 秒单地址超时后应取消首条黑洞 IPv6，并按地址族交替优先直奔 IPv4，而非先卡在第二条 IPv6。
+    await tester.pump(const Duration(seconds: 3));
+    expect(ipv6Cancelled, isTrue);
+    expect(dialed, ['2001:db8::1:80', '93.184.216.34:80', '2001:db8::2:80']);
+    // 推进剩余时间使末条 IPv6 超时收尾，确认无悬空定时器。
+    await tester.pump(const Duration(seconds: 12));
+    await checked;
+  });
+
+  test('P2-E HTTPS 证书异常返回明确中文证书提示且不被错误归类为普通断网', () async {
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (_) async =>
+          throw const HandshakeException('CERTIFICATE_VERIFY_FAILED'),
+    );
+    try {
+      await service.testConnection(_nas);
+      fail('expected WebDavException');
+    } on WebDavException catch (e) {
+      expect(e.message, contains('证书'));
+      final friendly = FriendlyErrorFormatter.format(e, isWebDav: true);
+      expect(friendly, contains('证书'));
+      expect(friendly, isNot(contains('网络连接失败')));
+    }
+  });
+
+  test('P1-C / P1-D 伪装 octet-stream 清单嗅探、无 Range 截断 206 拒收、bytes=0- 未知总长 206 自动回退无 Range', () async {
+    final calls = <WebDavTransportRequest>[];
+    var mode = 'disguised';
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (req) async {
+        calls.add(req);
+        if (req.method == 'HEAD') return _reply(200);
+        if (mode == 'disguised') {
+          if (req.uri.path == '/dav/movie.mp4') {
+            // 无 .m3u8 且 Content-Type 为 application/octet-stream，分两小块返回 #EXTM3U 检验嗅探与重写。
+            return WebDavTransportResponse(
+              statusCode: 200,
+              headers: const {'content-type': 'application/octet-stream'},
+              contentLength: -1,
+              bodyStream: Stream.fromIterable([
+                utf8.encode('#EXT'),
+                utf8.encode('M3U\nhttps://cdn.example.org/ext.ts\nrel.ts\n'),
+              ]),
+            );
+          }
+          return _reply(200, body: 'seg-ok');
+        }
+        if (mode == 'no_range_truncated_206') {
+          return _reply(
+            206,
+            body: '#EXTM3U\nseg0.ts\n',
+            headers: const {
+              'content-type': 'application/vnd.apple.mpegurl',
+              'content-range': 'bytes 0-14/100',
+            },
+          );
+        }
+        if (mode == 'star_total_206') {
+          if (req.headers.containsKey('Range')) {
+            return _reply(
+              206,
+              body: '#EXTM3U\nseg0.ts\n',
+              headers: const {
+                'content-type': 'application/vnd.apple.mpegurl',
+                'content-range': 'bytes 0-14/*',
+              },
+            );
+          }
+          return _reply(
+            200,
+            body: '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",NAME="内置"\n#EXT-X-STREAM-INF:BANDWIDTH=500000\n\n# comment\nhttps://cdn.example.org/sub?id=1\n',
+            headers: const {'content-type': 'application/vnd.apple.mpegurl'},
+          );
+        }
+        return _reply(200, body: 'sub-ok');
+      },
+    );
+
+    final target = await service.resolvePlaybackTarget(_nas, _movie);
+    final relay = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay.close);
+    final client = _NativeIo().createHttpClient(null)
+      ..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+
+    // 1) P1-C：伪装成 octet-stream 的 #EXTM3U 被自动嗅探并重写，跨源不带认证、同源带认证。
+    final r1 = await (await client.getUrl(relay.uri)).close();
+    expect(r1.statusCode, 200);
+    expect(r1.headers.value('content-type'), contains('mpegurl'));
+    final m1 = await utf8.decoder.bind(r1).join();
+    expect(m1, isNot(contains('cdn.example.org')));
+    final urls1 = RegExp(r'http://127\.0\.0\.1:\d+/[^\s]+')
+        .allMatches(m1)
+        .map((m) => Uri.parse(m[0]!))
+        .toList();
+    expect(urls1, hasLength(2));
+    for (final u in urls1) {
+      final s = await (await client.getUrl(u)).close();
+      expect(s.statusCode, 200);
+      expect(await utf8.decoder.bind(s).join(), 'seg-ok');
+    }
+    expect(
+      calls.where((c) => c.uri.host == 'cdn.example.org').single.headers,
+      isNot(contains('Authorization')),
+    );
+    expect(
+      calls.where((c) => c.uri.path == '/dav/rel.ts').single.headers,
+      contains('Authorization'),
+    );
+
+    // 2) P1-D：无 Range 请求却收到截断 206 必须拒收返回 502。
+    mode = 'no_range_truncated_206';
+    final r2 = await (await client.getUrl(relay.uri)).close();
+    await r2.drain<void>();
+    expect(r2.statusCode, HttpStatus.badGateway);
+
+    // 3) P1-D：带 Range: bytes=0- 收到 bytes 0-14/* 后自动回退无 Range 的 GET 并返回 200，且空行/注释后子清单仍带 .m3u8。
+    mode = 'star_total_206';
+    calls.clear();
+    final q3 = await client.getUrl(relay.uri);
+    q3.headers.set('Range', 'bytes=0-');
+    final r3 = await q3.close();
+    expect(r3.statusCode, 200);
+    final m3 = await utf8.decoder.bind(r3).join();
+    expect(calls, hasLength(2));
+    expect(calls[0].headers['Range'], 'bytes=0-');
+    expect(calls[1].headers, isNot(contains('Range')));
+    final subUrl = Uri.parse(
+      RegExp(r'http://127\.0\.0\.1:\d+/[^\s]+').firstMatch(m3)![0]!,
+    );
+    expect(subUrl.path, endsWith('.m3u8'));
+  });
+
+  test('P1-E 下游提前断开立即触发上游 onClose 回收，无需苦等 15 秒超时', () async {
+    final upstreamClosed = Completer<void>();
+    final streamCtrl = StreamController<List<int>>();
+    addTearDown(() => streamCtrl.close());
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (req) async {
+        if (req.method == 'HEAD') return _reply(200);
+        return WebDavTransportResponse(
+          statusCode: 200,
+          headers: const {'content-type': 'video/mp4'},
+          contentLength: 1024 * 1024,
+          bodyStream: streamCtrl.stream,
+          onClose: () {
+            if (!upstreamClosed.isCompleted) upstreamClosed.complete();
+            if (!streamCtrl.isClosed) unawaited(streamCtrl.close());
+          },
+        );
+      },
+    );
+    final target = await service.resolvePlaybackTarget(_nas, _movie);
+    final relay = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay.close);
+
+    final socket = await Socket.connect('127.0.0.1', relay.uri.port);
+    socket.write(
+      'GET ${relay.uri.path} HTTP/1.1\r\nHost: 127.0.0.1:${relay.uri.port}\r\n\r\n',
+    );
+    await socket.flush();
+    final receivedChunk = Completer<void>();
+    final sub = socket.listen((_) {
+      if (!receivedChunk.isCompleted) receivedChunk.complete();
+    });
+    streamCtrl.add(List<int>.filled(1024, 65));
+    await receivedChunk.future.timeout(const Duration(seconds: 3));
+    await sub.cancel();
+    socket.destroy();
+    // 模拟上游视频流持续输出后续数据块，在 bufferOutput=false 下应立刻感知本机断开并触发 onClose，
+    // 绝不拖满 15 秒超时。
+    final feeder = Timer.periodic(const Duration(milliseconds: 20), (_) {
+      if (!streamCtrl.isClosed) {
+        streamCtrl.add(List<int>.filled(4096, 66));
+      }
+    });
+    addTearDown(feeder.cancel);
+
+    await upstreamClosed.future.timeout(const Duration(seconds: 3));
+    feeder.cancel();
+    expect(upstreamClosed.isCompleted, isTrue);
+  });
+
+  test('P2-A 第 3 次重连 open() 等待期内核报错不被 _retrying 吞掉，收尾立即释放转发器', () async {
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (req) async => _reply(200),
+    );
+    final target = await service.resolvePlaybackTarget(_nas, _movie);
+    final relay = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay.close);
+    final player = AppPlayerController(
+      enableNativePlayer: false,
+      hostLookup: _public,
+    );
+    addTearDown(player.disposeOnce);
+    expect(
+      await player.openRemoteStream(
+        target.uri.toString(),
+        allowLan: false,
+        webDavRelay: relay,
+      ),
+      isTrue,
+    );
+    await player.debugTriggerReconnect('drop-1', onOpen: () async {});
+    await player.debugTriggerReconnect('drop-2', onOpen: () async {});
+    expect(relay.isClosed, isFalse);
+
+    // 第 3 次重连 open() 进行中收到内核致命错误：不再吞错，finally 立即关闭转发器。
+    await player.debugTriggerReconnect(
+      'drop-3',
+      onOpen: () async {
+        player.debugEmitError('tcp reset during attempt 3');
+      },
+    );
+    expect(player.retryCountForTest, 3);
+    expect(player.hasPlaybackError, isTrue);
+    expect(player.statusText, contains('tcp reset during attempt 3'));
+    expect(relay.isClosed, isTrue);
   });
 }

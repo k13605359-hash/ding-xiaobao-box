@@ -352,4 +352,54 @@ void main() {
     expect(await player.applyNetworkProxy(), isFalse);
     expect(native.writes, isEmpty);
   });
+
+  test('P1-1 / P2-F 空闲切代理在途被本地起播打断不覆写本地白名单，并验证去括号实机回读与扩展键名', () async {
+    final idleWriting = Completer<void>();
+    final releaseIdle = Completer<void>();
+    native.beforeWrite = (key, value) async {
+      if (key == _demuxer &&
+          value.contains('httpproxy') &&
+          !idleWriting.isCompleted) {
+        idleWriting.complete();
+        await releaseIdle.future;
+      }
+    };
+    // 模拟真实 libmpv print_keyvalue_list 去方括号后的回读格式。
+    native.onRead = (key, value) =>
+        key == _demuxer ? value.replaceAll('[', '').replaceAll(']', '') : value;
+
+    NetworkProxyRuntime.apply(_proxy);
+    final idleApply = player.applyNetworkProxy();
+    await idleWriting.future;
+
+    final localOpening = player.openLocalFile(path);
+    releaseIdle.complete();
+    expect(await idleApply, isFalse);
+    expect(await localOpening, isTrue);
+    expect(player.isLocalPlayback, isTrue);
+    expect(player.nativeWhitelistModeForTest, 'localOnly');
+    expect(native.properties[_demuxer], _local);
+
+    // P2-F：protocol_whitelist 后紧跟其他 lavf 选项（如 rw_timeout）时回读仍准确校验。
+    expect(
+      AppPlayerController.verifyNativeProxyReadback(
+        expected: const ProxyResolution.direct(),
+        actualHttpProxy: '',
+        actualStreamLavf: 'reconnect=1,http_proxy=none',
+        actualDemuxerLavf:
+            'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto,rw_timeout=10000,http_proxy=none',
+      ),
+      isTrue,
+    );
+    expect(
+      AppPlayerController.verifyNativeProxyReadback(
+        expected: const ProxyResolution.direct(),
+        actualHttpProxy: '',
+        actualStreamLavf: 'reconnect=1,http_proxy=none',
+        actualDemuxerLavf:
+            'allowed_extensions=ALL,protocol_whitelist=file,crypto,rw_timeout=10000,http_proxy=none',
+      ),
+      isFalse,
+    );
+  });
 }

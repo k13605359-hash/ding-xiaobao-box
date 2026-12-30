@@ -166,6 +166,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       : NetworkProxyRuntime.resolveFor(targetUri);
   String? _pendingOpenError;
   String? _pendingPlayingError;
+  String? _pendingRetryError;
   int _retryCount = 0;
   int _openGeneration = 0;
   int _activeGeneration = 0;
@@ -361,6 +362,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           _hasPlaybackError = false;
           _pendingOpenError = null;
           _pendingPlayingError = null;
+          _pendingRetryError = null;
         }
         _position = pos;
         unawaited(_reportProgress());
@@ -435,6 +437,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       _hasPlaybackError = false;
       _pendingOpenError = null;
       _pendingPlayingError = null;
+      _pendingRetryError = null;
       if (!_manualStop && _hasNativeStream && _currentUrlSanitized.isNotEmpty) {
         _statusText = '正在播放：$_currentUrlSanitized';
       }
@@ -468,6 +471,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_opening) {
       // 起播期暂存致命错误，待 finally 复位 _opening 且未起播时再上报并触发重连。
       _pendingOpenError = safeError;
+      return;
+    }
+    if (_retrying) {
+      // 重连 open() 等待期内核报错先暂存，待 finally 释放 _retrying 后统一结算，防止吞错或漏关 WebDAV 转发器。
+      _pendingRetryError = safeError;
       return;
     }
     if (_isPlaying) {
@@ -760,6 +768,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _mediaReady = false;
     _pendingOpenError = null;
     _pendingPlayingError = null;
+    _pendingRetryError = null;
     _isLocalPlayback = false;
     _resetSubtitleDelay();
     _position = startPosition ?? Duration.zero;
@@ -1000,6 +1009,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _mediaReady = false;
     _pendingOpenError = null;
     _pendingPlayingError = null;
+    _pendingRetryError = null;
     _position = Duration.zero;
     _duration = Duration.zero;
     _resetSubtitleDelay();
@@ -1314,6 +1324,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _hasPlaybackError = false;
     _pendingOpenError = null;
     _pendingPlayingError = null;
+    _pendingRetryError = null;
     await flushAndClearCallbacks(owner: owner);
     if (_disposed || _openGeneration != leaveGeneration) {
       return;
@@ -1645,6 +1656,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
       _pendingOpenError = null;
       _pendingPlayingError = null;
+      _pendingRetryError = null;
       _hasNativeStream = player != null;
       // 重连会清空原生轨道列表，同步清空旧轨道 ID 映射防重连后与内置轨 ID 冲突（P2-B）。
       // 若重连打断了未确认的外挂导入，从 _pendingRollbackSnapshot 提取最初已确认基线，
@@ -1745,18 +1757,32 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
       }
     } finally {
-      if (!openDispatched &&
-          generation == _openGeneration &&
-          _retryCount >= 3 &&
-          _hasPlaybackError &&
-          _webDavRelay != null &&
-          !_isPlaying) {
-        _releaseRelay();
-        _activeCleanUrl = null;
-        _manualStop = true;
-      }
+      final retryErr = _pendingRetryError;
+      _pendingRetryError = null;
       if (retryToken == _retryToken) {
         _retrying = false;
+      }
+      final sameStream =
+          !_disposed &&
+          !_manualStop &&
+          generation == _openGeneration &&
+          _activeCleanUrl == activeUrl;
+      if (sameStream && !_isPlaying) {
+        if (retryErr != null) {
+          _hasPlaybackError = true;
+          _statusText = '播放异常：$retryErr';
+          notifyListeners();
+        }
+        if ((!openDispatched || retryErr != null) &&
+            _retryCount >= 3 &&
+            _hasPlaybackError &&
+            _webDavRelay != null) {
+          _releaseRelay();
+          _activeCleanUrl = null;
+          _manualStop = true;
+        } else if (retryErr != null && _retryCount < 3 && openDispatched) {
+          unawaited(_maybeRetryAfterError(retryErr));
+        }
       }
     }
   }
@@ -1828,6 +1854,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _hasPlaybackError = false;
     _pendingOpenError = null;
     _pendingPlayingError = null;
+    _pendingRetryError = null;
     await flushAndClearCallbacks();
     if (_disposed || _openGeneration != stopGeneration) {
       return;
@@ -2032,7 +2059,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
     final match = RegExp(
-      r'(?:^|,)protocol_whitelist=([^=]+?)(?:,(?:seg_max_retry|strict|allowed_extensions|http_proxy)=|$)',
+      r'(?:^|,)protocol_whitelist=([^=]+?)(?:,[a-zA-Z0-9_-]+=|$)',
       caseSensitive: false,
     ).firstMatch(actualDemuxerLavf);
     if (match == null) {

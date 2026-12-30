@@ -991,6 +991,16 @@ class WebDavService {
           'WebDAV 请求超时（超过 ${timeout.inSeconds} 秒）。',
           secrets: secrets,
         );
+      } on HandshakeException {
+        throw WebDavException(
+          'WebDAV 服务端 HTTPS 证书不受信任或 TLS 校验失败，请检查服务器证书配置。',
+          secrets: secrets,
+        );
+      } on TlsException {
+        throw WebDavException(
+          'WebDAV 服务端 HTTPS 证书不受信任或 TLS 校验失败，请检查服务器证书配置。',
+          secrets: secrets,
+        );
       } on SocketException catch (e) {
         throw WebDavException(
           'WebDAV 网络连接失败：${e.message}',
@@ -1040,7 +1050,7 @@ class WebDavService {
           if (proxyHost != null || !isSameOrigin(uri, req.uri)) {
             throw WebDavException('WebDAV 直连目标已变化。');
           }
-          return _pinnedConnection(uri, addresses, verifyLiveAccess);
+          return _pinnedConnection(uri, addresses, verifyLiveAccess, remaining);
         };
       }
       if (relay != null) client.autoUncompress = false;
@@ -1146,33 +1156,102 @@ class WebDavService {
     return completer.future;
   }
 
+  static const Duration _pinnedSingleAttemptTimeout = Duration(seconds: 3);
+
+  /// 交替排列 IPv6 / IPv4 地址族（保留 OS 返回的首选地址族在前），防止多条黑洞 IPv6 挤占全部建连预算。
+  static List<InternetAddress> _interleaveAddressFamilies(
+    List<InternetAddress> addresses,
+  ) {
+    if (addresses.length <= 2) return addresses;
+    final firstType = addresses.first.type;
+    final primary = <InternetAddress>[];
+    final secondary = <InternetAddress>[];
+    for (final addr in addresses) {
+      if (addr.type == firstType) {
+        primary.add(addr);
+      } else {
+        secondary.add(addr);
+      }
+    }
+    if (secondary.isEmpty) return addresses;
+    final ordered = <InternetAddress>[];
+    final maxLen = primary.length > secondary.length
+        ? primary.length
+        : secondary.length;
+    for (var i = 0; i < maxLen; i++) {
+      if (i < primary.length) ordered.add(primary[i]);
+      if (i < secondary.length) ordered.add(secondary[i]);
+    }
+    return ordered;
+  }
+
   // TCP 只拨已通过本跳 DNS 检查的地址，TLS 仍按原域名进行 SNI 和证书校验。
   ConnectionTask<Socket> _pinnedConnection(
     Uri uri,
     List<InternetAddress> addresses,
     void Function() verifyLiveAccess,
+    Duration Function() remaining,
   ) {
+    final candidates = _interleaveAddressFamilies(addresses);
     ConnectionTask<Socket>? task;
     Socket? connected;
     var cancelled = false;
     Future<Socket> connect() async {
-      for (final address in addresses) {
+      for (var i = 0; i < candidates.length; i++) {
+        final address = candidates[i];
+        final isLast = i == candidates.length - 1;
         verifyLiveAccess();
+        final budget = remaining();
+        final attemptTimeout = isLast || budget <= _pinnedSingleAttemptTimeout
+            ? budget
+            : _pinnedSingleAttemptTimeout;
+        ConnectionTask<Socket>? attemptTask;
+        Socket? attemptSocket;
         try {
-          task = await _connect(address, effectivePort(uri));
-          if (cancelled) task!.cancel();
-          final socket = connected = await task!.socket;
+          attemptTask = await _connect(address, effectivePort(uri));
+          task = attemptTask;
+          if (cancelled) {
+            attemptTask.cancel();
+            unawaited(
+              attemptTask.socket.then((s) => s.destroy(), onError: (_) {}),
+            );
+            throw const SocketException('cancelled');
+          }
+          attemptSocket = await attemptTask.socket.timeout(
+            attemptTimeout,
+            onTimeout: () {
+              attemptTask!.cancel();
+              unawaited(
+                attemptTask.socket.then((s) => s.destroy(), onError: (_) {}),
+              );
+              throw TimeoutException('WebDAV single-address connect');
+            },
+          );
+          connected = attemptSocket;
           if (cancelled) throw const SocketException('cancelled');
           verifyLiveAccess();
           if (uri.scheme == 'https') {
-            return await SecureSocket.secure(socket, host: uri.host);
+            final secure = await SecureSocket.secure(
+              attemptSocket,
+              host: uri.host,
+            );
+            connected = secure;
+            if (cancelled) {
+              secure.destroy();
+              throw const SocketException('cancelled');
+            }
+            return secure;
           }
-          return socket;
+          return attemptSocket;
         } catch (error) {
-          connected?.destroy();
-          if (cancelled ||
-              error is! SocketException ||
-              identical(address, addresses.last)) {
+          attemptTask?.cancel();
+          attemptSocket?.destroy();
+          if (identical(connected, attemptSocket)) {
+            connected = null;
+          }
+          final retryable =
+              error is SocketException || error is TimeoutException;
+          if (cancelled || !retryable || isLast) {
             rethrow;
           }
         }

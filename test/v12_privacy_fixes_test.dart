@@ -286,6 +286,34 @@ void main() {
         addedAt: now,
       ),
     );
+    // P1-A：百分号编码、二次编码、首尾控制字符、带反斜杠伪造 http:// 与相对穿越必须全部拦截。
+    final bypassSamples = [
+      'file%3a///C:/Users/me/secret1.mp4',
+      'c%3a/Users/me/secret2.mp4',
+      'c%3a%5cUsers%5cme%5csecret3.mp4',
+      'smb%3a//192.168.1.2/secret4',
+      'content%3a//media/secret5',
+      '%2e%2e/secret6.mp4',
+      '%252e%252e%252fsecret7.mp4',
+      './secret8/a.mp4',
+      'a/../secret9.mp4',
+      '\nhttp://example.com/secret10',
+      'tmdb:secret11\r\n',
+      r'http://\server\share\secret12.mp4',
+      r'http://C:\Users\me\secret13.mp4',
+      'http://',
+    ];
+    for (var i = 0; i < bypassSamples.length; i++) {
+      await backup.favorites.upsert(
+        FavoriteEntry(
+          sourceId: 'remote',
+          sourceName: '站点',
+          vodId: bypassSamples[i],
+          vodName: '绕过样本$i',
+          addedAt: now,
+        ),
+      );
+    }
     await backup.history.upsert(
       WatchHistoryEntry(
         sourceId: 'remote',
@@ -312,15 +340,69 @@ void main() {
       b: link(colonVodId, 'remote2'),
     );
 
-    final exported = backup.exportJson(now: now);
-    expect(exported, contains(urlVodId));
-    expect(exported, contains(colonVodId));
-    expect(exported, contains(wordVodId));
-    expect(exported, isNot(contains('private.mp4')));
+    final uploads = <String>[];
+    final dav = WebDavService(
+      dnsLookup: (_) async => [InternetAddress('93.184.216.34')],
+      transport: (request) async {
+        if (request.method == 'PUT') {
+          uploads.add(utf8.decode(request.bodyBytes!));
+          return const WebDavTransportResponse(
+            statusCode: 201,
+            headers: {},
+            bodyStream: Stream<List<int>>.empty(),
+          );
+        }
+        return WebDavTransportResponse(
+          statusCode: 200,
+          headers: const {},
+          bodyStream: Stream.value(utf8.encode(uploads.single)),
+        );
+      },
+    );
+    await dav.uploadSync(connection: conn, backupService: backup);
 
+    final exported = backup.exportJson(now: now);
+    for (final text in [exported, uploads.single]) {
+      expect(text, contains(urlVodId));
+      expect(text, contains(colonVodId));
+      expect(text, contains(wordVodId));
+      expect(text, isNot(contains('private.mp4')));
+      expect(text, isNot(contains('secret')));
+      expect(text, isNot(contains('绕过样本')));
+    }
+
+    // 同步测试旧备份直接含绕过样本（含中段控制字符与首尾控制字符+本地路径）在导入阶段也会被过滤。
+    // 注：FavoriteEntry.tryFromJson 会先 trim 首尾空白，因此单测额外验证带中段控制字符与换行包裹本地路径。
+    final legacyWithBypass = jsonEncode({
+      'format': BackupService.formatId,
+      'schemaVersion': BackupService.schemaVersion,
+      'favorites': [
+        for (final fav in backup.favorites.items)
+          if (fav.vodId != '\nhttp://example.com/secret10' &&
+              fav.vodId != 'tmdb:secret11\r\n')
+            fav.toJson(),
+        FavoriteEntry(
+          sourceId: 'remote',
+          sourceName: '站点',
+          vodId: '\nC:/Users/me/secret14.mp4',
+          vodName: '换行本地路径',
+          addedAt: now,
+        ).toJson(),
+        FavoriteEntry(
+          sourceId: 'remote',
+          sourceName: '站点',
+          vodId: 'http://example.com/\x00secret15',
+          vodName: '中段控制字符',
+          addedAt: now,
+        ).toJson(),
+      ],
+      'history': backup.history.toJsonList(),
+      'follows': backup.follows!.toJsonList(),
+      'associations': backup.associations!.toJsonList(),
+    });
     SharedPreferences.setMockInitialValues({});
     final receiver = _backup();
-    final report = await receiver.importJson(exported);
+    final report = await receiver.importJson(legacyWithBypass);
     expect(report.favoritesMerged, 1);
     expect(report.historyMerged, 1);
     expect(report.followsMerged, 1);
