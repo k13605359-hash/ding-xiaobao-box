@@ -30,6 +30,19 @@ abstract final class AppMeta {
   static const String proxyHostPrefsKey = 'network_proxy_host_v1';
   static const String proxyPortPrefsKey = 'network_proxy_port_v1';
   static const String subtitleFontSizePrefsKey = 'player_subtitle_font_v1';
+  static const String subtitleColorPresetPrefsKey =
+      'player_subtitle_color_preset_v1';
+  static const String subtitleShadowEnabledPrefsKey =
+      'player_subtitle_shadow_enabled_v1';
+  static const String subtitleBgOpacityPresetPrefsKey =
+      'player_subtitle_bg_opacity_preset_v1';
+  static const String compatibleDecodeModePrefsKey =
+      'player_compatible_decode_mode_v1';
+  static const String touchGesturesEnabledPrefsKey =
+      'player_touch_gestures_enabled_v1';
+  static const String webDavConnectionsPrefsKey = 'webdav_connections_v1';
+  static const String activeWebDavConnectionPrefsKey =
+      'active_webdav_connection_v1';
 
   static const String repoOwner = 'k13605359-hash';
   static const String repoName = 'ding-xiaobao-box';

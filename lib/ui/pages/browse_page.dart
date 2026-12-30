@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../core/network/friendly_error.dart';
 import '../../data/models/library_models.dart';
 import '../../data/models/search_models.dart';
 import '../../data/models/video_source.dart';
@@ -42,6 +43,10 @@ class BrowsePage extends StatefulWidget {
     required this.onOpenSources,
     required this.onOpenBatchImport,
     required this.onOpenHistory,
+    this.onOpenSingleAdd,
+    this.onOpenRanking,
+    this.onOpenLocalMedia,
+    this.onOpenWebDav,
     this.refreshSignal,
     this.activeChannel = BrowseChannel.home,
     this.onSelectChannel,
@@ -61,6 +66,10 @@ class BrowsePage extends StatefulWidget {
   final VoidCallback onOpenSources;
   final VoidCallback onOpenBatchImport;
   final VoidCallback onOpenHistory;
+  final VoidCallback? onOpenSingleAdd;
+  final VoidCallback? onOpenRanking;
+  final VoidCallback? onOpenLocalMedia;
+  final VoidCallback? onOpenWebDav;
   final ValueNotifier<int>? refreshSignal;
   final BrowseChannel activeChannel;
   final ValueChanged<BrowseChannel>? onSelectChannel;
@@ -452,9 +461,14 @@ class _BrowsePageState extends State<BrowsePage> {
         setState(() {
           _categories = nextCategories;
           _directory = nextDirectory;
-          _items = append
-              ? _mergeUniqueItems(_items, result.items)
+          final incoming = (requestChannel == BrowseChannel.home &&
+                  requestTypeId == null &&
+                  !append)
+              ? CategoryChannelGrouper.sortWithChinesePreference(result.items)
               : result.items;
+          _items = append
+              ? _mergeUniqueItems(_items, incoming)
+              : incoming;
           _page = result.page;
           _pageCount = result.pageCount;
           _loading = false;
@@ -565,9 +579,9 @@ class _BrowsePageState extends State<BrowsePage> {
         _loading = false;
         _loadingMore = false;
         if (append) {
-          _loadMoreError = e.toString();
+          _loadMoreError = FriendlyErrorFormatter.format(e);
         } else {
-          _errorMessage = e.toString();
+          _errorMessage = FriendlyErrorFormatter.format(e);
         }
       });
     }
@@ -808,9 +822,27 @@ class _BrowsePageState extends State<BrowsePage> {
           primary: false,
           scrollDirection: Axis.horizontal,
           children: [
-            for (final ch in BrowseChannel.values) ...[
+            ChoiceChip(
+              label: const Text('推荐'),
+              selected: widget.activeChannel == BrowseChannel.home,
+              visualDensity: VisualDensity.compact,
+              onSelected: (_) =>
+                  widget.onSelectChannel?.call(BrowseChannel.home),
+            ),
+            const SizedBox(width: 8),
+            if (widget.onOpenRanking != null) ...[
               ChoiceChip(
-                label: Text(ch == BrowseChannel.home ? '推荐' : ch.label),
+                label: const Text('排行榜'),
+                selected: false,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) => widget.onOpenRanking?.call(),
+              ),
+              const SizedBox(width: 8),
+            ],
+            for (final ch in BrowseChannel.values
+                .where((c) => c != BrowseChannel.home)) ...[
+              ChoiceChip(
+                label: Text(ch.label),
                 selected: widget.activeChannel == ch,
                 visualDensity: VisualDensity.compact,
                 onSelected: (_) => widget.onSelectChannel?.call(ch),
@@ -1266,74 +1298,118 @@ class _BrowsePageState extends State<BrowsePage> {
     if (active == null) {
       return LayoutBuilder(
         builder: (context, constraints) {
+          final isWideEmpty = constraints.maxWidth >= 760;
           final minHeight =
-              (constraints.maxHeight - 48).clamp(0.0, double.infinity);
+              (constraints.maxHeight - 40).clamp(0.0, double.infinity);
+
+          void notifyPendingEntry(String label) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('$label 入口已就绪，请从对应功能模块进入。')),
+            );
+          }
+
+          final localCard = _OnboardingChoiceCard(
+            key: const ValueKey('onboarding_local_card'),
+            icon: Icons.folder_open_rounded,
+            accentColor: const Color(0xFF0EA5E9),
+            title: '打开本地视频',
+            description: '电脑或手机里已有的电影剧集，零配置选完就能直接播放。',
+            actions: [
+              FilledButton.tonalIcon(
+                onPressed: widget.onOpenLocalMedia ??
+                    () => notifyPendingEntry('本地播放'),
+                icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
+                label: const Text('打开本地播放'),
+              ),
+            ],
+          );
+
+          final sourceCard = _OnboardingChoiceCard(
+            key: const ValueKey('onboarding_source_card'),
+            icon: Icons.playlist_add_rounded,
+            accentColor: colorScheme.primary,
+            title: '导入我的视频源',
+            description: '支持粘贴或选择单个 .json 文件，或一键批量导入订阅清单。',
+            actions: [
+              FilledButton.icon(
+                onPressed: widget.onOpenBatchImport,
+                icon: const Icon(Icons.playlist_add_rounded, size: 18),
+                label: const Text('批量导入订阅清单'),
+              ),
+              OutlinedButton.icon(
+                onPressed: widget.onOpenSingleAdd ?? widget.onOpenSources,
+                icon: const Icon(Icons.add_link_rounded, size: 18),
+                label: const Text('添加单个源'),
+              ),
+            ],
+          );
+
+          final webDavCard = _OnboardingChoiceCard(
+            key: const ValueKey('onboarding_webdav_card'),
+            icon: Icons.cloud_outlined,
+            accentColor: const Color(0xFF10B981),
+            title: '连接家里的 NAS / 网盘',
+            description: '有家庭 NAS、Alist 或标准 WebDAV 网盘？连上就能看片和同步进度。',
+            actions: [
+              FilledButton.tonalIcon(
+                onPressed:
+                    widget.onOpenWebDav ?? () => notifyPendingEntry('WebDAV'),
+                icon: const Icon(Icons.dns_outlined, size: 18),
+                label: const Text('连接 WebDAV'),
+              ),
+            ],
+          );
+
           return SingleChildScrollView(
             primary: false,
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(20),
             child: ConstrainedBox(
               constraints: BoxConstraints(minHeight: minHeight),
               child: Center(
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 540),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(30),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 60,
-                            height: 60,
-                            decoration: BoxDecoration(
-                              color:
-                                  colorScheme.primary.withValues(alpha: 0.14),
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(
-                              Icons.video_library_outlined,
-                              size: 32,
-                              color: colorScheme.primary,
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          Text(
-                            '还没有配置视频源',
-                            style: theme.textTheme.titleLarge?.copyWith(
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '${widget.settingsController.displayAppName} 不内置任何视频源或媒体内容。'
-                            '你可以直接添加单个标准 JSON 接口，或一键批量导入 MoonTV / TVBox 标准订阅清单。',
-                            textAlign: TextAlign.center,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                              height: 1.6,
-                            ),
-                          ),
-                          const SizedBox(height: 22),
-                          Wrap(
-                            alignment: WrapAlignment.center,
-                            spacing: 12,
-                            runSpacing: 10,
+                  constraints: const BoxConstraints(maxWidth: 980),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        '还没有配置视频源',
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '${widget.settingsController.displayAppName} 不内置任何片源。下面 3 种方式任选一种，马上就能开始看片：',
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                          height: 1.5,
+                        ),
+                      ),
+                      const SizedBox(height: 22),
+                      if (isWideEmpty)
+                        IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              FilledButton.icon(
-                                onPressed: widget.onOpenBatchImport,
-                                icon: const Icon(Icons.playlist_add_rounded),
-                                label: const Text('批量导入订阅清单'),
-                              ),
-                              OutlinedButton.icon(
-                                onPressed: widget.onOpenSources,
-                                icon: const Icon(Icons.add_link_rounded),
-                                label: const Text('添加单个 JSON 源'),
-                              ),
+                              Expanded(child: localCard),
+                              const SizedBox(width: 14),
+                              Expanded(child: sourceCard),
+                              const SizedBox(width: 14),
+                              Expanded(child: webDavCard),
                             ],
                           ),
-                        ],
-                      ),
-                    ),
+                        )
+                      else ...[
+                        localCard,
+                        const SizedBox(height: 12),
+                        sourceCard,
+                        const SizedBox(height: 12),
+                        webDavCard,
+                      ],
+                    ],
                   ),
                 ),
               ),
@@ -1628,6 +1704,7 @@ class _BrowsePageState extends State<BrowsePage> {
                         allowLan: allowLan,
                         allowLanProvider: () =>
                             widget.settingsController.allowLanSources,
+                        showTypeBadge: _selectedTypeId == null,
                         onTap: () => _openDetail(active, item),
                       );
                     },
@@ -2183,7 +2260,9 @@ class _ContinueCard extends StatelessWidget {
     final colorScheme = theme.colorScheme;
     final sub = entry.positionMs > 0
         ? '${entry.episodeTitle} · ${formatPlaybackDuration(entry.position)}'
-        : entry.episodeTitle;
+        : (entry.completedCurrentEpisode && entry.episodeTitle.isNotEmpty
+            ? '下一集：${entry.episodeTitle}'
+            : entry.episodeTitle);
 
     return SizedBox(
       width: 248,
@@ -2248,6 +2327,72 @@ class _ContinueCard extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OnboardingChoiceCard extends StatelessWidget {
+  const _OnboardingChoiceCard({
+    super.key,
+    required this.icon,
+    required this.accentColor,
+    required this.title,
+    required this.description,
+    required this.actions,
+  });
+
+  final IconData icon;
+  final Color accentColor;
+  final String title;
+  final String description;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                color: accentColor.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(icon, color: accentColor, size: 24),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              title,
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              description,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+                height: 1.5,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: actions,
+            ),
+          ],
         ),
       ),
     );

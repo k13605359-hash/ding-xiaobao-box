@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../../core/network/friendly_error.dart';
 import '../../core/security/security_guard.dart';
 import '../../data/models/library_models.dart';
 import '../../data/models/search_models.dart';
@@ -71,7 +72,16 @@ class VodDetailPage extends StatefulWidget {
 
 class _VodDetailPageState extends State<VodDetailPage> {
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
+  final FocusNode _playerFocusNode = FocusNode(debugLabel: 'VodPlayerFocus');
   final Object _callbackOwner = Object();
+
+  // 项 8：片尾下一集可取消倒计时状态
+  bool _cancelledAutoNextForEpisode = false;
+  int? _endCountdownSeconds;
+  String? _endCountdownNextTitle;
+  int? _endCountdownNextIndex;
+  int? _endCountdownLineIndex;
+  Timer? _endCountdownTimer;
 
   VodDetail? _detail;
   bool _loading = true;
@@ -101,8 +111,125 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
   @override
   void dispose() {
+    _cancelEndCountdownTimer();
+    _playerFocusNode.dispose();
     unawaited(widget.playerController.leavePage(_callbackOwner));
     super.dispose();
+  }
+
+  void _cancelEndCountdownTimer() {
+    _endCountdownTimer?.cancel();
+    _endCountdownTimer = null;
+  }
+
+  void _resetEndCountdown({bool clearCancelledFlag = false}) {
+    _cancelEndCountdownTimer();
+    final needsState = _endCountdownSeconds != null ||
+        _endCountdownNextTitle != null ||
+        (clearCancelledFlag && _cancelledAutoNextForEpisode);
+    if (!needsState) return;
+    if (mounted) {
+      setState(() {
+        _endCountdownSeconds = null;
+        _endCountdownNextTitle = null;
+        _endCountdownNextIndex = null;
+        _endCountdownLineIndex = null;
+        if (clearCancelledFlag) {
+          _cancelledAutoNextForEpisode = false;
+        }
+      });
+    } else {
+      _endCountdownSeconds = null;
+      _endCountdownNextTitle = null;
+      _endCountdownNextIndex = null;
+      _endCountdownLineIndex = null;
+      if (clearCancelledFlag) {
+        _cancelledAutoNextForEpisode = false;
+      }
+    }
+  }
+
+  void _restorePlayerFocus() {
+    final focusCtx = FocusManager.instance.primaryFocus?.context;
+    if (focusCtx != null &&
+        (focusCtx.widget is EditableText ||
+            focusCtx.findAncestorWidgetOfExactType<EditableText>() != null)) {
+      return;
+    }
+    if (mounted) {
+      _playerFocusNode.requestFocus();
+    }
+  }
+
+  void _updateEndCountdownFromProgress({
+    required int lineIndex,
+    required int epIndex,
+    required Duration position,
+    required Duration duration,
+  }) {
+    if (!mounted) return;
+    if (_playingLineIndex != lineIndex || _playingEpisodeIndex != epIndex) {
+      return;
+    }
+    if (!widget.settingsController.autoPlayNext ||
+        _cancelledAutoNextForEpisode ||
+        duration.inSeconds < 120) {
+      if (_endCountdownSeconds != null) {
+        _resetEndCountdown();
+      }
+      return;
+    }
+    final detail = _detail;
+    if (detail == null) return;
+    final nextIdx = _findAdjacentPlayableEpisode(lineIndex, epIndex, 1);
+    if (nextIdx == null) {
+      if (_endCountdownSeconds != null) {
+        _resetEndCountdown();
+      }
+      return;
+    }
+    final remainingSec =
+        ((duration.inMilliseconds - position.inMilliseconds) / 1000).ceil();
+    if (remainingSec <= 15 && remainingSec > 0) {
+      final nextEp = detail.playSources[lineIndex].episodes[nextIdx];
+      setState(() {
+        _endCountdownSeconds = remainingSec;
+        _endCountdownNextTitle = nextEp.title;
+        _endCountdownNextIndex = nextIdx;
+        _endCountdownLineIndex = lineIndex;
+      });
+      _endCountdownTimer ??= Timer.periodic(
+        const Duration(seconds: 1),
+        (timer) {
+          if (!mounted) {
+            _cancelEndCountdownTimer();
+            return;
+          }
+          if (!widget.playerController.isPlaying) return;
+          if (
+              _cancelledAutoNextForEpisode ||
+              !widget.settingsController.autoPlayNext ||
+              _playingLineIndex != lineIndex ||
+              _playingEpisodeIndex != epIndex) {
+            _resetEndCountdown();
+            return;
+          }
+          final cur = _endCountdownSeconds;
+          if (cur == null) {
+            _cancelEndCountdownTimer();
+            return;
+          }
+          if (cur <= 1) {
+            _cancelEndCountdownTimer();
+            setState(() => _endCountdownSeconds = 0);
+            return;
+          }
+          setState(() => _endCountdownSeconds = cur - 1);
+        },
+      );
+    } else if (_endCountdownSeconds != null) {
+      _resetEndCountdown();
+    }
   }
 
   int _linePriorityScore(PlaySource line) {
@@ -373,7 +500,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       if (!mounted || loadSeq != _detailLoadSeq) return;
       setState(() {
         _loading = false;
-        _errorMessage = e.toString();
+        _errorMessage = FriendlyErrorFormatter.format(e);
       });
     }
   }
@@ -410,18 +537,76 @@ class _VodDetailPageState extends State<VodDetailPage> {
   }
 
   void _handleEpisodeCompleted(int lineIndex, int epIndex) {
-    if (!mounted || !widget.settingsController.autoPlayNext) return;
+    if (!mounted) return;
     if (_playingLineIndex != lineIndex || _playingEpisodeIndex != epIndex) {
       return;
     }
+    _resetEndCountdown();
     final detail = _detail;
-    if (detail == null) return;
+    if (detail == null || lineIndex >= detail.playSources.length) return;
+    final line = detail.playSources[lineIndex];
+    if (epIndex < 0 || epIndex >= line.episodes.length) return;
+    final currentEp = line.episodes[epIndex];
     final nextIdx = _findAdjacentPlayableEpisode(lineIndex, epIndex, 1);
+
+    // 无论是否自动连播，本集自然播完均标记已看；若有下一集则将历史推进指向下一集，保证首页「继续观看」不断档。
+    final watched = WatchHistoryEntry.normalizeWatchedEpisodeIds([
+      ...?_savedHistory?.watchedEpisodeIds,
+      currentEp.resumeId,
+    ]);
     if (nextIdx == null) {
+      unawaited(
+        _persistHistory(
+          lineIndex: lineIndex,
+          line: line,
+          epIndex: epIndex,
+          episode: currentEp,
+          position: widget.playerController.duration,
+          duration: widget.playerController.duration,
+          markCompleted: true,
+          watchedOverride: watched,
+        ),
+      );
       setState(() => _episodeHint = '已播完当前线路最后一集。');
       return;
     }
-    final nextEp = detail.playSources[lineIndex].episodes[nextIdx];
+
+    final nextEp = line.episodes[nextIdx];
+    final afterNextIdx = _findAdjacentPlayableEpisode(lineIndex, nextIdx, 1);
+    final afterNextEp =
+        afterNextIdx != null ? line.episodes[afterNextIdx] : null;
+    final rawPic =
+        detail.pic.isNotEmpty ? detail.pic : widget.summary.pic;
+    final advancedEntry = WatchHistoryEntry(
+      sourceId: widget.source.id,
+      sourceName: widget.source.name,
+      vodId: detail.id,
+      vodName: detail.name,
+      pic: SecurityGuard.sanitizeHttpImageUrl(rawPic),
+      typeId: detail.typeId,
+      typeName: detail.typeName,
+      lineIndex: lineIndex,
+      lineName: line.name,
+      episodeIndex: nextIdx,
+      episodeTitle: nextEp.title,
+      episodeId: nextEp.resumeId,
+      positionMs: 0,
+      durationMs: 0,
+      updatedAt: DateTime.now(),
+      watchedEpisodeIds: watched,
+      completedCurrentEpisode: true,
+      nextEpisodeTitle: afterNextEp?.title ?? nextEp.title,
+      nextEpisodeId: afterNextEp?.resumeId ?? nextEp.resumeId,
+      nextEpisodeIndex: afterNextIdx ?? nextIdx,
+    );
+    _savedHistory = advancedEntry;
+    unawaited(widget.historyRepository.upsert(advancedEntry));
+
+    if (!widget.settingsController.autoPlayNext ||
+        _cancelledAutoNextForEpisode) {
+      setState(() => _episodeHint = '本集已播完，下一集：${nextEp.title}');
+      return;
+    }
     unawaited(
       _selectEpisode(
         lineIndex,
@@ -440,10 +625,28 @@ class _VodDetailPageState extends State<VodDetailPage> {
     required PlayEpisode episode,
     required Duration position,
     required Duration duration,
+    bool markCompleted = false,
+    List<String>? watchedOverride,
   }) {
     final detail = _detail;
     final rawPic =
         (detail?.pic.isNotEmpty ?? false) ? detail!.pic : widget.summary.pic;
+    final reachedWatchedThreshold = markCompleted ||
+        (duration.inSeconds >= 60 &&
+            duration.inMilliseconds > 0 &&
+            position.inMilliseconds / duration.inMilliseconds >= 0.85);
+    final watchedIds = watchedOverride ??
+        WatchHistoryEntry.normalizeWatchedEpisodeIds([
+          ...?_savedHistory?.watchedEpisodeIds,
+          if (reachedWatchedThreshold) episode.resumeId,
+        ]);
+    final nextIdx = _findAdjacentPlayableEpisode(lineIndex, epIndex, 1);
+    final nextEp = (nextIdx != null &&
+            detail != null &&
+            lineIndex < detail.playSources.length &&
+            nextIdx < detail.playSources[lineIndex].episodes.length)
+        ? detail.playSources[lineIndex].episodes[nextIdx]
+        : null;
     final entry = WatchHistoryEntry(
       sourceId: widget.source.id,
       sourceName: widget.source.name,
@@ -460,8 +663,21 @@ class _VodDetailPageState extends State<VodDetailPage> {
       positionMs: position.inMilliseconds,
       durationMs: duration.inMilliseconds,
       updatedAt: DateTime.now(),
+      watchedEpisodeIds: watchedIds,
+      completedCurrentEpisode: markCompleted,
+      nextEpisodeTitle: nextEp?.title ?? '',
+      nextEpisodeId: nextEp?.resumeId ?? '',
+      nextEpisodeIndex: nextIdx,
     );
     _savedHistory = entry;
+    if (mounted) {
+      _updateEndCountdownFromProgress(
+        lineIndex: lineIndex,
+        epIndex: epIndex,
+        position: position,
+        duration: duration,
+      );
+    }
     return widget.historyRepository.upsert(entry);
   }
 
@@ -485,6 +701,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
     final safeLine = lineIndex.clamp(0, detail.playSources.length - 1);
     final activeLine = detail.playSources[safeLine];
     final selectSeq = ++_selectSeq;
+    _resetEndCountdown(clearCancelledFlag: true);
 
     var effectiveStart = startPosition;
     if (!forceFromStart &&
@@ -567,6 +784,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
       position: effectiveStart ?? Duration.zero,
       duration: prevDuration,
     );
+    _restorePlayerFocus();
   }
 
   Future<void> _toggleFavorite() async {
@@ -655,7 +873,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
           _searchingSwitch = false;
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('换源检索失败：$e')),
+          SnackBar(content: Text('换源检索失败：${FriendlyErrorFormatter.format(e)}')),
         );
       } else {
         _switchingSource = false;
@@ -828,6 +1046,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
         _findAdjacentPlayableEpisode(currentLine, currentEp, 1) != null;
 
     return PlayerKeyboardScope(
+      focusNode: _playerFocusNode,
       videoKey: _videoKey,
       playerController: widget.playerController,
       settingsController: widget.settingsController,
@@ -919,6 +1138,11 @@ class _VodDetailPageState extends State<VodDetailPage> {
                     builder: (context, constraints) {
                       final detail = _detail!;
                       final isWide = constraints.maxWidth >= 960;
+                      final showCountdown = _endCountdownSeconds != null &&
+                          _endCountdownNextTitle != null &&
+                          _endCountdownNextIndex != null &&
+                          _endCountdownLineIndex != null &&
+                          !_cancelledAutoNextForEpisode;
                       final playerPanel = PlayerViewport(
                         videoKey: _videoKey,
                         playerController: widget.playerController,
@@ -928,6 +1152,44 @@ class _VodDetailPageState extends State<VodDetailPage> {
                         onPreviousEpisode:
                             hasPrev ? () => _playAdjacent(-1) : null,
                         onNextEpisode: hasNext ? () => _playAdjacent(1) : null,
+                        onRequestFocus: _restorePlayerFocus,
+                        bottomRightOverlay: showCountdown
+                            ? NextEpisodeCountdownCard(
+                                nextEpisodeTitle: _endCountdownNextTitle!,
+                                remainingSeconds: _endCountdownSeconds!,
+                                onPlayNow: () {
+                                  final targetLine = _endCountdownLineIndex!;
+                                  final targetIdx = _endCountdownNextIndex!;
+                                  _resetEndCountdown(clearCancelledFlag: true);
+                                  if (targetLine < detail.playSources.length &&
+                                      targetIdx <
+                                          detail.playSources[targetLine]
+                                              .episodes.length) {
+                                    final ep = detail.playSources[targetLine]
+                                        .episodes[targetIdx];
+                                    unawaited(
+                                      _selectEpisode(
+                                        targetLine,
+                                        targetIdx,
+                                        ep,
+                                        forceFromStart: true,
+                                      ),
+                                    );
+                                  }
+                                },
+                                onCancel: () {
+                                  _cancelEndCountdownTimer();
+                                  setState(() {
+                                    _cancelledAutoNextForEpisode = true;
+                                    _endCountdownSeconds = null;
+                                    _endCountdownNextTitle = null;
+                                    _endCountdownNextIndex = null;
+                                    _endCountdownLineIndex = null;
+                                    _episodeHint = '已取消本集片尾自动连播下一集';
+                                  });
+                                },
+                              )
+                            : null,
                       );
                       final resumeBanner =
                           _buildResumeBanner(detail, theme, colorScheme);
@@ -1239,9 +1501,12 @@ class _VodDetailPageState extends State<VodDetailPage> {
                     final ep = activeLine.episodes[realIdx];
                     final isSelected = _playingLineIndex == safeIndex &&
                         _playingEpisodeIndex == realIdx;
+                    final isWatched =
+                        _savedHistory?.isEpisodeWatched(ep.resumeId) ?? false;
                     return _EpisodeGridTile(
                       episode: ep,
                       selected: isSelected,
+                      watched: isWatched,
                       onTap: () => _selectEpisode(safeIndex, realIdx, ep),
                     );
                   },
@@ -1266,9 +1531,12 @@ class _VodDetailPageState extends State<VodDetailPage> {
                   final ep = activeLine.episodes[realIdx];
                   final isSelected = _playingLineIndex == safeIndex &&
                       _playingEpisodeIndex == realIdx;
+                  final isWatched =
+                      _savedHistory?.isEpisodeWatched(ep.resumeId) ?? false;
                   return _EpisodeGridTile(
                     episode: ep,
                     selected: isSelected,
+                    watched: isWatched,
                     onTap: () => _selectEpisode(safeIndex, realIdx, ep),
                   );
                 },
@@ -1396,11 +1664,13 @@ class _EpisodeGridTile extends StatelessWidget {
   const _EpisodeGridTile({
     required this.episode,
     required this.selected,
+    this.watched = false,
     required this.onTap,
   });
 
   final PlayEpisode episode;
   final bool selected;
+  final bool watched;
   final VoidCallback onTap;
 
   @override
@@ -1420,6 +1690,10 @@ class _EpisodeGridTile extends StatelessWidget {
       bgColor = colorScheme.primary;
       fgColor = colorScheme.onPrimary;
       borderColor = colorScheme.primary;
+    } else if (watched) {
+      bgColor = colorScheme.surfaceContainerHigh.withValues(alpha: 0.72);
+      fgColor = colorScheme.onSurfaceVariant;
+      borderColor = colorScheme.primary.withValues(alpha: 0.32);
     } else {
       bgColor = colorScheme.surfaceContainerHigh;
       fgColor = colorScheme.onSurface;
@@ -1438,15 +1712,34 @@ class _EpisodeGridTile extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6),
           child: Center(
-            child: Text(
-              episode.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: fgColor,
-                fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-              ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Flexible(
+                  child: Text(
+                    episode.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: fgColor,
+                      fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (watched && !selected && playable) ...[
+                  const SizedBox(width: 3),
+                  Tooltip(
+                    message: '已看',
+                    child: Icon(
+                      Icons.check_circle_outline_rounded,
+                      size: 13,
+                      color: colorScheme.primary.withValues(alpha: 0.8),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ),

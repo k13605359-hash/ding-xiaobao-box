@@ -180,21 +180,85 @@ void main() {
       expect(player.position, const Duration(minutes: 1, seconds: 30));
     });
 
-    test('白天与夜晚主题 FilterChip 选中态文字与勾选色绝不与背景色撞色', () {
-      final lightChip = AppTheme.light().chipTheme;
-      final lightSelectedLabel =
-          (lightChip.labelStyle as WidgetStateTextStyle)
-              .resolve({WidgetState.selected});
-      expect(lightChip.selectedColor, AppTheme.primeBlueLight);
-      expect(lightSelectedLabel.color, Colors.white);
-      expect(lightChip.checkmarkColor, Colors.white);
-      expect(lightSelectedLabel.color, isNot(lightChip.selectedColor));
+    testWidgets('白天与夜晚主题 ChoiceChip / FilterChip 选中与未选中均满足 WCAG >= 4.5 对比度',
+        (tester) async {
+      double contrastRatio(Color fg, Color bg) {
+        final l1 = fg.computeLuminance();
+        final l2 = bg.computeLuminance();
+        final lighter = l1 > l2 ? l1 : l2;
+        final darker = l1 > l2 ? l2 : l1;
+        return (lighter + 0.05) / (darker + 0.05);
+      }
 
-      final darkChip = AppTheme.dark().chipTheme;
-      final darkSelectedLabel = (darkChip.labelStyle as WidgetStateTextStyle)
-          .resolve({WidgetState.selected});
-      expect(darkSelectedLabel.color, const Color(0xFF9BE7FF));
-      expect(darkChip.checkmarkColor, const Color(0xFF9BE7FF));
+      for (final theme in [AppTheme.light(), AppTheme.dark()]) {
+        expect(theme.chipTheme.labelStyle is WidgetStateTextStyle, isFalse);
+
+        final captured = <String, Color?>{};
+        Widget labelProbe(String key) {
+          return Builder(
+            builder: (ctx) {
+              captured[key] = DefaultTextStyle.of(ctx).style.color;
+              return Text(key);
+            },
+          );
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: Scaffold(
+              body: Wrap(
+                spacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: labelProbe('choice_unselected'),
+                    selected: false,
+                    onSelected: (_) {},
+                  ),
+                  ChoiceChip(
+                    label: labelProbe('choice_selected'),
+                    selected: true,
+                    onSelected: (_) {},
+                  ),
+                  FilterChip(
+                    label: labelProbe('filter_unselected'),
+                    selected: false,
+                    onSelected: (_) {},
+                  ),
+                  FilterChip(
+                    label: labelProbe('filter_selected'),
+                    selected: true,
+                    onSelected: (_) {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final unselectedBg = theme.chipTheme.backgroundColor!;
+        final selectedBg = theme.chipTheme.selectedColor!;
+
+        for (final key in ['choice_unselected', 'filter_unselected']) {
+          final fg = captured[key];
+          expect(fg, isNotNull, reason: '${theme.brightness} $key 缺少渲染文字色');
+          expect(
+            contrastRatio(fg!, unselectedBg),
+            greaterThanOrEqualTo(4.5),
+            reason: '${theme.brightness} $key 对比度不足',
+          );
+        }
+        for (final key in ['choice_selected', 'filter_selected']) {
+          final fg = captured[key];
+          expect(fg, isNotNull, reason: '${theme.brightness} $key 缺少渲染文字色');
+          expect(
+            contrastRatio(fg!, selectedBg),
+            greaterThanOrEqualTo(4.5),
+            reason: '${theme.brightness} $key 对比度不足',
+          );
+        }
+      }
     });
   });
 
@@ -223,8 +287,8 @@ void main() {
 
       final movies = dir.groupFor(BrowseChannel.movies)!;
       expect(movies.subCategories.map((e) => e.name), [
-        '动作片',
         '喜剧片',
+        '动作片',
         '科幻片',
         '记录片',
       ]);
@@ -232,7 +296,7 @@ void main() {
       expect(movies.subCategories.any((e) => e.id == '1' || e.id == '34'), isFalse);
 
       final series = dir.groupFor(BrowseChannel.series)!;
-      expect(series.subCategories.map((e) => e.name), ['国产剧', '欧美剧', '短剧']);
+      expect(series.subCategories.map((e) => e.name), ['国产剧', '短剧', '欧美剧']);
 
       final variety = dir.groupFor(BrowseChannel.variety)!;
       expect(variety.subCategories.map((e) => e.name), ['大陆综艺']);

@@ -1364,6 +1364,26 @@ class _DetailOnlyVodService extends VodService {
 
 class _SilentVodService extends VodService {
   @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) async {
+    return const VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 0,
+      categories: [],
+      items: [],
+    );
+  }
+
+  @override
   Future<VodPageResult> search(
     VideoSource source,
     String keyword, {
@@ -1386,6 +1406,26 @@ class _SilentVodService extends VodService {
 class _ControllableSearchVodService extends VodService {
   Completer<void>? holdNext;
   final List<String> calls = [];
+
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) async {
+    return const VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 0,
+      categories: [],
+      items: [],
+    );
+  }
 
   @override
   Future<VodPageResult> search(
@@ -1421,6 +1461,26 @@ class _AdvancedSearchVodService extends VodService {
   Completer<void>? holdNext;
   bool failPage2ForA = false;
   final List<String> calls = [];
+
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) async {
+    return const VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 0,
+      categories: [],
+      items: [],
+    );
+  }
 
   @override
   Future<VodPageResult> search(
@@ -1546,6 +1606,26 @@ class _HoldSwitchVodService extends VodService {
 
 class _AllFailThenRecoverVodService extends VodService {
   bool shouldFail = true;
+
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) async {
+    return const VodPageResult(
+      page: 1,
+      pageCount: 1,
+      limit: 20,
+      total: 0,
+      categories: [],
+      items: [],
+    );
+  }
 
   @override
   Future<VodPageResult> search(

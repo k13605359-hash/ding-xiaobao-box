@@ -8,6 +8,7 @@ import '../../data/repositories/association_repository.dart';
 import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/search_history_repository.dart';
 import '../../data/repositories/source_repository.dart';
+import '../../data/repositories/webdav_repository.dart';
 import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/backup_service.dart';
@@ -16,11 +17,15 @@ import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
 import '../../services/update_service.dart';
 import '../../services/vod_service.dart';
+import '../../services/webdav_service.dart';
 import '../pages/browse_page.dart';
 import '../pages/library_page.dart';
+import '../pages/local_media_page.dart';
+import '../pages/ranking_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
 import '../pages/sources_page.dart';
+import '../pages/webdav_page.dart';
 import '../widgets/app_brand_logo.dart';
 import '../widgets/brand_customize_dialog.dart';
 import '../widgets/update_dialog.dart';
@@ -48,6 +53,10 @@ class AdaptiveHomeShell extends StatefulWidget {
     required this.backupService,
     required this.updateService,
     this.enableAutoUpdateCheck = true,
+    this.webDavRepository,
+    this.webDavService,
+    this.onOpenLocalMedia,
+    this.onOpenWebDav,
   });
 
   final SourceRepository sourceRepository;
@@ -65,6 +74,10 @@ class AdaptiveHomeShell extends StatefulWidget {
   final BackupService backupService;
   final UpdateService updateService;
   final bool enableAutoUpdateCheck;
+  final WebDavRepository? webDavRepository;
+  final WebDavService? webDavService;
+  final VoidCallback? onOpenLocalMedia;
+  final VoidCallback? onOpenWebDav;
 
   @override
   State<AdaptiveHomeShell> createState() => _AdaptiveHomeShellState();
@@ -77,15 +90,32 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   static const int _libraryIndex = 1;
   static const int _sourcesIndex = 2;
   static const int _searchIndex = 3;
+  static const int _rankingIndex = 4;
+  static const int _localMediaIndex = 5;
+  static const int _webDavIndex = 6;
+
+  WebDavRepository? _fallbackWebDavRepo;
+  WebDavService? _fallbackWebDavService;
+
+  WebDavRepository get _effectiveWebDavRepo {
+    if (widget.webDavRepository != null) return widget.webDavRepository!;
+    return _fallbackWebDavRepo ??= WebDavRepository()..load();
+  }
+
+  WebDavService get _effectiveWebDavService =>
+      widget.webDavService ?? (_fallbackWebDavService ??= WebDavService());
 
   final GlobalKey _indexedStackKey = GlobalKey(debugLabel: 'main_indexed_stack');
   final GlobalKey _browsePageKey = GlobalKey(debugLabel: 'browse_page');
+  final GlobalKey _rankingPageKey = GlobalKey(debugLabel: 'ranking_page');
   final ValueNotifier<int> _browseRefreshSignal = ValueNotifier<int>(0);
   final ValueNotifier<int> _openBatchImportSignal = ValueNotifier<int>(0);
+  final ValueNotifier<int> _openSingleAddSignal = ValueNotifier<int>(0);
   final MenuController _sourceMenuController = MenuController();
   final MenuController _profileMenuController = MenuController();
 
   int _selectedIndex = _homeIndex;
+  final Set<int> _visitedTabs = <int>{_homeIndex};
   BrowseChannel _activeChannel = BrowseChannel.home;
   bool _autoUpdateTriggered = false;
 
@@ -110,6 +140,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
     settingsController: widget.settingsController,
     vodService: widget.vodService,
     openBatchImportSignal: _openBatchImportSignal,
+    openSingleAddSignal: _openSingleAddSignal,
   );
 
   late final Widget _searchPage = SearchPage(
@@ -188,9 +219,11 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
 
   @override
   void dispose() {
+    _fallbackWebDavRepo?.dispose();
     widget.settingsController.removeListener(_maybeTriggerAutoUpdate);
     _browseRefreshSignal.dispose();
     _openBatchImportSignal.dispose();
+    _openSingleAddSignal.dispose();
     super.dispose();
   }
 
@@ -206,7 +239,10 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
 
   void _selectTab(int index) {
     if (index == _selectedIndex) return;
-    setState(() => _selectedIndex = index);
+    setState(() {
+      _visitedTabs.add(index);
+      _selectedIndex = index;
+    });
   }
 
   void _selectChannel(BrowseChannel channel) {
@@ -258,6 +294,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           backupService: widget.backupService,
           playerController: widget.playerController,
           updateService: widget.updateService,
+          webDavRepository: _effectiveWebDavRepo,
+          webDavService: _effectiveWebDavService,
+          onOpenWebDav: () {
+            Navigator.of(context).pop();
+            _selectTab(_webDavIndex);
+          },
         ),
       ),
     );
@@ -973,12 +1015,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                     onTap: () => _selectChannel(BrowseChannel.home),
                   ),
                   _SidebarNavItem(
-                    icon: Icons.movie_outlined,
-                    selectedIcon: Icons.movie_filter_rounded,
-                    label: '电影',
-                    selected: _selectedIndex == _homeIndex &&
-                        _activeChannel == BrowseChannel.movies,
-                    onTap: () => _selectChannel(BrowseChannel.movies),
+                    key: const ValueKey('sidebar_ranking'),
+                    icon: Icons.local_fire_department_outlined,
+                    selectedIcon: Icons.local_fire_department_rounded,
+                    label: '排行榜',
+                    selected: _selectedIndex == _rankingIndex,
+                    onTap: () => _selectTab(_rankingIndex),
                   ),
                   _SidebarNavItem(
                     icon: Icons.tv_outlined,
@@ -989,12 +1031,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                     onTap: () => _selectChannel(BrowseChannel.series),
                   ),
                   _SidebarNavItem(
-                    icon: Icons.auto_awesome_outlined,
-                    selectedIcon: Icons.auto_awesome_rounded,
-                    label: '综艺',
+                    icon: Icons.movie_outlined,
+                    selectedIcon: Icons.movie_filter_rounded,
+                    label: '电影',
                     selected: _selectedIndex == _homeIndex &&
-                        _activeChannel == BrowseChannel.variety,
-                    onTap: () => _selectChannel(BrowseChannel.variety),
+                        _activeChannel == BrowseChannel.movies,
+                    onTap: () => _selectChannel(BrowseChannel.movies),
                   ),
                   _SidebarNavItem(
                     icon: Icons.animation_outlined,
@@ -1003,6 +1045,14 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                     selected: _selectedIndex == _homeIndex &&
                         _activeChannel == BrowseChannel.anime,
                     onTap: () => _selectChannel(BrowseChannel.anime),
+                  ),
+                  _SidebarNavItem(
+                    icon: Icons.auto_awesome_outlined,
+                    selectedIcon: Icons.auto_awesome_rounded,
+                    label: '综艺',
+                    selected: _selectedIndex == _homeIndex &&
+                        _activeChannel == BrowseChannel.variety,
+                    onTap: () => _selectChannel(BrowseChannel.variety),
                   ),
                   const SizedBox(height: 12),
                   _SidebarSectionLabel(label: '我的空间'),
@@ -1013,6 +1063,22 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                     badgeCount: followUpdateCount,
                     selected: _selectedIndex == _libraryIndex,
                     onTap: () => _selectTab(_libraryIndex),
+                  ),
+                  _SidebarNavItem(
+                    key: const ValueKey('sidebar_local_media'),
+                    icon: Icons.folder_outlined,
+                    selectedIcon: Icons.folder_rounded,
+                    label: '本地播放',
+                    selected: _selectedIndex == _localMediaIndex,
+                    onTap: () => _selectTab(_localMediaIndex),
+                  ),
+                  _SidebarNavItem(
+                    key: const ValueKey('sidebar_webdav'),
+                    icon: Icons.cloud_outlined,
+                    selectedIcon: Icons.cloud_rounded,
+                    label: '☁️ 网盘/NAS',
+                    selected: _selectedIndex == _webDavIndex,
+                    onTap: () => _selectTab(_webDavIndex),
                   ),
                   _SidebarNavItem(
                     icon: Icons.subscriptions_outlined,
@@ -1186,11 +1252,58 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                   _selectTab(_sourcesIndex);
                   _openBatchImportSignal.value += 1;
                 },
+                onOpenSingleAdd: () {
+                  _selectTab(_sourcesIndex);
+                  _openSingleAddSignal.value += 1;
+                },
+                onOpenRanking: () => _selectTab(_rankingIndex),
+                onOpenLocalMedia:
+                    widget.onOpenLocalMedia ?? () => _selectTab(_localMediaIndex),
+                onOpenWebDav:
+                    widget.onOpenWebDav ?? () => _selectTab(_webDavIndex),
                 onOpenHistory: () => _openLibrary(LibraryTab.history),
               ),
               _libraryEmbeddedPage,
               _sourcesPage,
               _searchPage,
+              if (_visitedTabs.contains(_rankingIndex))
+                RankingPage(
+                  key: _rankingPageKey,
+                  sourceRepository: widget.sourceRepository,
+                  settingsController: widget.settingsController,
+                  vodService: widget.vodService,
+                  playerController: widget.playerController,
+                  historyRepository: widget.historyRepository,
+                  favoritesRepository: widget.favoritesRepository,
+                  followRepository: widget.followRepository,
+                  associationRepository: widget.associationRepository,
+                  aggregateSearchService: widget.aggregateSearchService,
+                  subtitleService: widget.subtitleService,
+                  onOpenSources: () => _selectTab(_sourcesIndex),
+                  showMobileChannelStrip: !isWide,
+                  onSelectChannel: _selectChannel,
+                )
+              else
+                const SizedBox.shrink(),
+              if (_visitedTabs.contains(_localMediaIndex))
+                LocalMediaPage(
+                  playerController: widget.playerController,
+                  settingsController: widget.settingsController,
+                  subtitleService: widget.subtitleService,
+                )
+              else
+                const SizedBox.shrink(),
+              if (_visitedTabs.contains(_webDavIndex))
+                WebDavPage(
+                  webDavRepository: _effectiveWebDavRepo,
+                  webDavService: _effectiveWebDavService,
+                  backupService: widget.backupService,
+                  settingsController: widget.settingsController,
+                  playerController: widget.playerController,
+                  subtitleService: widget.subtitleService,
+                )
+              else
+                const SizedBox.shrink(),
             ];
 
             return Scaffold(
@@ -1232,7 +1345,10 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             borderRadius: BorderRadius.circular(18),
                             onTap: _showMobileSourceSheet,
                             child: Container(
-                              constraints: const BoxConstraints(maxWidth: 132),
+                              constraints: BoxConstraints(
+                                maxWidth:
+                                    constraints.maxWidth < 400 ? 104 : 132,
+                              ),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 10,
                                 vertical: 5,
@@ -1279,8 +1395,35 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                           ),
                         ),
                         IconButton(
+                          key: const ValueKey('mobile_local_media_button'),
+                          tooltip: '本地播放',
+                          visualDensity: VisualDensity.compact,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
+                          onPressed: () => _selectTab(_localMediaIndex),
+                          icon: const Icon(Icons.folder_outlined),
+                        ),
+                        IconButton(
+                          key: const ValueKey('mobile_webdav_button'),
+                          tooltip: '网盘/NAS',
+                          visualDensity: VisualDensity.compact,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
+                          onPressed: () => _selectTab(_webDavIndex),
+                          icon: const Icon(Icons.cloud_outlined),
+                        ),
+                        IconButton(
                           key: const ValueKey('mobile_profile_button'),
                           tooltip: '我',
+                          visualDensity: VisualDensity.compact,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
                           onPressed: _showMobileProfileSheet,
                           icon: Badge(
                             isLabelVisible:
@@ -1334,7 +1477,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         ),
                       ),
                       child: NavigationBar(
-                        selectedIndex: _selectedIndex,
+                        selectedIndex:
+                            _selectedIndex < 4 ? _selectedIndex : _homeIndex,
                         onDestinationSelected: _selectTab,
                         destinations: [
                           const NavigationDestination(
@@ -1406,6 +1550,7 @@ class _SidebarSectionLabel extends StatelessWidget {
 
 class _SidebarNavItem extends StatelessWidget {
   const _SidebarNavItem({
+    super.key,
     required this.icon,
     required this.selectedIcon,
     required this.label,

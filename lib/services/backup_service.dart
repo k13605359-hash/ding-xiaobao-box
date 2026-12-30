@@ -99,9 +99,19 @@ class BackupService {
         'sources': sourceRepository.sources
             .map((s) => s.toBackupJson())
             .toList(),
-        'favorites': favorites.toJsonList(),
-        'history': history.toJsonList(),
-        if (follows != null) 'follows': follows!.toJsonList(),
+        'favorites': favorites.items
+            .where((f) => !_isLocalEntry(f.sourceId, f.vodId))
+            .map((f) => f.toJson())
+            .toList(),
+        'history': history.items
+            .where((h) => !_isLocalEntry(h.sourceId, h.vodId))
+            .map((h) => h.toJson())
+            .toList(),
+        if (follows != null)
+          'follows': follows!.items
+              .where((f) => !_isLocalEntry(f.sourceId, f.vodId))
+              .map((f) => f.toJson())
+              .toList(),
         if (associations != null) 'associations': associations!.toJsonList(),
         if (searchHistory != null) 'searchHistory': searchHistory!.toJsonList(),
         'settings': settings.toBackupJson(),
@@ -317,6 +327,7 @@ class BackupService {
     final rawFavs = favorites.decodeList(json['favorites']);
     final mappedFavs = <FavoriteEntry>[];
     for (final fav in rawFavs) {
+      if (_isLocalEntry(fav.sourceId, fav.vodId)) continue;
       if (excludedSourceIds.contains(fav.sourceId)) continue;
       final mappedId = sourceIdRemap[fav.sourceId] ?? fav.sourceId;
       if (mappedId == fav.sourceId) {
@@ -343,6 +354,7 @@ class BackupService {
     final rawHist = history.decodeList(json['history']);
     final mappedHist = <WatchHistoryEntry>[];
     for (final h in rawHist) {
+      if (_isLocalEntry(h.sourceId, h.vodId)) continue;
       if (excludedSourceIds.contains(h.sourceId)) continue;
       final mappedId = sourceIdRemap[h.sourceId] ?? h.sourceId;
       if (mappedId == h.sourceId) {
@@ -366,6 +378,11 @@ class BackupService {
             positionMs: h.positionMs,
             durationMs: h.durationMs,
             updatedAt: h.updatedAt,
+            watchedEpisodeIds: h.watchedEpisodeIds,
+            completedCurrentEpisode: h.completedCurrentEpisode,
+            nextEpisodeTitle: h.nextEpisodeTitle,
+            nextEpisodeId: h.nextEpisodeId,
+            nextEpisodeIndex: h.nextEpisodeIndex,
           ),
         );
       }
@@ -378,6 +395,7 @@ class BackupService {
       final rawFollows = followRepo.decodeList(json['follows']);
       final mappedFollows = <FollowEntry>[];
       for (final item in rawFollows) {
+        if (_isLocalEntry(item.sourceId, item.vodId)) continue;
         if (excludedSourceIds.contains(item.sourceId)) continue;
         final mappedId = sourceIdRemap[item.sourceId] ?? item.sourceId;
         if (mappedId == item.sourceId) {
@@ -471,6 +489,22 @@ class BackupService {
       associationsMerged: associationsMerged,
       searchHistoryMerged: searchHistoryMerged,
     );
+  }
+
+  /// 铁律 C：本地播放路径与本地媒体记录绝不导出进 JSON 备份，导入时一律拒绝。
+  static bool _isLocalEntry(String sourceId, String vodId) {
+    final sid = sourceId.trim().toLowerCase();
+    if (sid == 'local' ||
+        sid == 'local_media' ||
+        sid.startsWith('local:') ||
+        sid.startsWith('file:')) {
+      return true;
+    }
+    if (SecurityGuard.isUncOrDevicePath(vodId) ||
+        SecurityGuard.isSafeLocalMediaPath(vodId)) {
+      return true;
+    }
+    return false;
   }
 
   static VideoSource? _validateSource(Object? item) {

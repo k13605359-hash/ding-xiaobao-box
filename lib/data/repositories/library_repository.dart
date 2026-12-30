@@ -201,7 +201,7 @@ class FavoritesRepository extends _JsonListStore<FavoriteEntry> {
 
   Future<int> mergeImported(List<FavoriteEntry> incoming) => mergeAll(
         incoming,
-        preferIncoming: (a, b) => false,
+        preferIncoming: (a, b) => b.addedAt.isAfter(a.addedAt),
         sortNewestFirst: (a, b) => b.addedAt.compareTo(a.addedAt),
       );
 }

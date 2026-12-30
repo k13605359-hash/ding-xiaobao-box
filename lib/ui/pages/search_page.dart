@@ -9,7 +9,9 @@ import '../../data/repositories/association_repository.dart';
 import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/search_history_repository.dart';
 import '../../data/repositories/source_repository.dart';
+import '../../core/network/friendly_error.dart';
 import '../../services/aggregate_search_service.dart';
+import '../../services/ranking_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
@@ -78,6 +80,9 @@ class _SearchPageState extends State<SearchPage> {
   bool _loading = false;
   bool _loadingMore = false;
   String? _errorMessage;
+  List<String> _hotKeywords = const [];
+  int _hotKeywordsSeq = 0;
+  String _lastHotSourceSignature = '';
 
   AggregateSearchService get _aggregate =>
       widget.aggregateSearchService ??
@@ -87,8 +92,54 @@ class _SearchPageState extends State<SearchPage> {
   void initState() {
     super.initState();
     _lastAllowLan = widget.settingsController.allowLanSources;
+    _lastHotSourceSignature = _computeHotSourceSignature();
     widget.sourceRepository.addListener(_onSourceChanged);
     widget.settingsController.addListener(_onSourceChanged);
+    if (widget.sourceRepository.sources.isNotEmpty) {
+      unawaited(_loadHotKeywords());
+    }
+  }
+
+  VideoSource? get _hotActiveSource {
+    final sources = widget.sourceRepository.sources;
+    if (sources.isEmpty) return null;
+    return widget.sourceRepository
+            .findById(widget.settingsController.activeSourceId) ??
+        sources.first;
+  }
+
+  String _computeHotSourceSignature() {
+    final activeId = _hotActiveSource?.id ?? '';
+    final ids = widget.sourceRepository.sources
+        .map((s) => '${s.id}:${s.url}')
+        .join('|');
+    return '$activeId::$ids';
+  }
+
+  Future<void> _loadHotKeywords() async {
+    final sources = widget.sourceRepository.sources;
+    if (sources.isEmpty) {
+      _hotKeywordsSeq += 1;
+      if (mounted && _hotKeywords.isNotEmpty) {
+        setState(() => _hotKeywords = const []);
+      }
+      return;
+    }
+    final seq = ++_hotKeywordsSeq;
+    final keywords = await RankingService(vodService: widget.vodService)
+        .fetchHotKeywords(
+      sources: sources,
+      activeSource: _hotActiveSource,
+      allowLan: widget.settingsController.allowLanSources,
+      allowLanProvider: () => widget.settingsController.allowLanSources,
+      limit: 10,
+    );
+    if (!mounted || seq != _hotKeywordsSeq) return;
+    if (widget.sourceRepository.sources.isEmpty) {
+      setState(() => _hotKeywords = const []);
+      return;
+    }
+    setState(() => _hotKeywords = keywords);
   }
 
   @override
@@ -133,6 +184,8 @@ class _SearchPageState extends State<SearchPage> {
         _failedPages.clear();
         _submittedTargets = const [];
         _sourcePageCounts.clear();
+        _hotKeywordsSeq += 1;
+        _hotKeywords = const [];
       }
       if (_resultSourceFilter != null &&
           !validSources.containsKey(_resultSourceFilter)) {
@@ -155,7 +208,19 @@ class _SearchPageState extends State<SearchPage> {
         _rawHits = cleaned;
         _hits = _computeVisibleHits(_rawHits);
       }
+      if (validSources.isEmpty) {
+        _hotKeywordsSeq += 1;
+        _hotKeywords = const [];
+      }
     });
+
+    final nextHotSig = _computeHotSourceSignature();
+    if (nextHotSig != _lastHotSourceSignature || lanRevoked) {
+      _lastHotSourceSignature = nextHotSig;
+      if (validSources.isNotEmpty) {
+        unawaited(_loadHotKeywords());
+      }
+    }
   }
 
   List<AggregatedSearchHit> _filterValidHits(
@@ -420,7 +485,7 @@ class _SearchPageState extends State<SearchPage> {
         }
         _loading = false;
         _loadingMore = false;
-        _errorMessage = e.toString();
+        _errorMessage = FriendlyErrorFormatter.format(e);
       });
     }
   }
@@ -741,6 +806,47 @@ class _SearchPageState extends State<SearchPage> {
                                         onDeleted: () => widget
                                             .searchHistoryRepository
                                             ?.remove(item),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                              if ((!_searched ||
+                                      (_hits.isEmpty &&
+                                          !_loading &&
+                                          _errorMessage == null)) &&
+                                  _hotKeywords.isNotEmpty) ...[
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.local_fire_department_rounded,
+                                      size: 16,
+                                      color: Color(0xFFF59E0B),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '热门搜索',
+                                      style:
+                                          theme.textTheme.titleSmall?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final kw in _hotKeywords)
+                                      ActionChip(
+                                        label: Text(kw),
+                                        onPressed: () {
+                                          _queryController.text = kw;
+                                          unawaited(
+                                            _runSearch(page: 1, append: false),
+                                          );
+                                        },
                                       ),
                                   ],
                                 ),

@@ -5,6 +5,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/network/friendly_error.dart';
 import '../../core/security/log_sanitizer.dart';
 import '../../core/security/security_guard.dart';
 import '../../data/models/video_source.dart';
@@ -26,12 +27,14 @@ class SourcesPage extends StatefulWidget {
     required this.settingsController,
     required this.vodService,
     this.openBatchImportSignal,
+    this.openSingleAddSignal,
   });
 
   final SourceRepository sourceRepository;
   final AppSettingsController settingsController;
   final VodService vodService;
   final ValueNotifier<int>? openBatchImportSignal;
+  final ValueNotifier<int>? openSingleAddSignal;
 
   @override
   State<SourcesPage> createState() => _SourcesPageState();
@@ -46,11 +49,13 @@ class _SourcesPageState extends State<SourcesPage> {
   void initState() {
     super.initState();
     widget.openBatchImportSignal?.addListener(_handleExternalBatchImport);
+    widget.openSingleAddSignal?.addListener(_handleExternalSingleAdd);
   }
 
   @override
   void dispose() {
     widget.openBatchImportSignal?.removeListener(_handleExternalBatchImport);
+    widget.openSingleAddSignal?.removeListener(_handleExternalSingleAdd);
     super.dispose();
   }
 
@@ -59,6 +64,15 @@ class _SourcesPageState extends State<SourcesPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         unawaited(_openBatchImportDialog());
+      }
+    });
+  }
+
+  void _handleExternalSingleAdd() {
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_openEditor());
       }
     });
   }
@@ -162,7 +176,7 @@ class _SourcesPageState extends State<SourcesPage> {
       if (!mounted) return;
       setState(() {
         _testingIds.remove(source.id);
-        _quickTestMessages[source.id] = '检测失败：$e';
+        _quickTestMessages[source.id] = FriendlyErrorFormatter.format(e);
       });
     }
   }
@@ -551,7 +565,11 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       TextEditingController(text: widget.existing?.name ?? '');
   late final TextEditingController _urlController =
       TextEditingController(text: widget.existing?.url ?? '');
+  final TextEditingController _jsonPasteController = TextEditingController();
 
+  bool _showJsonPasteBox = false;
+  String? _quickImportMessage;
+  bool _quickImportIsWarning = false;
   String? _validationError;
   String? _testMessage;
   bool _testing = false;
@@ -560,7 +578,68 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
   void dispose() {
     _nameController.dispose();
     _urlController.dispose();
+    _jsonPasteController.dispose();
     super.dispose();
+  }
+
+  void _applyParsedJsonText(String rawText) {
+    final trimmed = rawText.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _validationError = '请先粘贴 JSON 文本或选择本地 .json 文件。';
+        _quickImportMessage = null;
+      });
+      return;
+    }
+    try {
+      final result = SubscriptionParser.parse(
+        trimmed,
+        allowLan: widget.allowLanProvider(),
+      );
+      final first = result.candidates.first;
+      _nameController.text = first.name;
+      _urlController.text = first.url;
+      setState(() {
+        _validationError = null;
+        if (result.candidates.length == 1) {
+          _quickImportIsWarning = false;
+          _quickImportMessage = '已自动识别并填入标准源「${first.name}」。';
+        } else {
+          _quickImportIsWarning = true;
+          _quickImportMessage =
+              '检测到共 ${result.candidates.length} 个源，已填入第 1 个；如需全部导入请使用批量导入订阅。';
+        }
+      });
+    } catch (e) {
+      setState(() {
+        _quickImportMessage = null;
+        _validationError = FriendlyErrorFormatter.format(e);
+      });
+    }
+  }
+
+  Future<void> _pickLocalJsonFile() async {
+    try {
+      const group = XTypeGroup(
+        label: 'JSON / 订阅文本文件',
+        extensions: ['json', 'txt'],
+      );
+      final file = await openFile(acceptedTypeGroups: const [group]);
+      if (file == null) return;
+      final bytes = await readPickedFile(file, maxBytes: 5 * 1024 * 1024);
+      if (bytes == null) {
+        if (!mounted) return;
+        setState(() => _validationError = '所选文件超过 5 MB 安全上限。');
+        return;
+      }
+      final text = utf8.decode(bytes, allowMalformed: true);
+      if (!mounted) return;
+      _jsonPasteController.text = text;
+      _applyParsedJsonText(text);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _validationError = FriendlyErrorFormatter.format(e));
+    }
   }
 
   VideoSource? _buildDraft() {
@@ -617,7 +696,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       if (!mounted) return;
       setState(() {
         _testing = false;
-        _testMessage = '检测失败：$e';
+        _testMessage = FriendlyErrorFormatter.format(e);
       });
     }
   }
@@ -636,6 +715,68 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _testing
+                        ? null
+                        : () => setState(
+                              () => _showJsonPasteBox = !_showJsonPasteBox,
+                            ),
+                    icon: const Icon(Icons.content_paste_go_rounded, size: 17),
+                    label: Text(_showJsonPasteBox ? '收起 JSON 粘贴框' : '粘贴 JSON 识别'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _testing ? null : _pickLocalJsonFile,
+                    icon: const Icon(Icons.folder_open_rounded, size: 17),
+                    label: const Text('选择本地 JSON 文件'),
+                  ),
+                ],
+              ),
+              if (_showJsonPasteBox) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _jsonPasteController,
+                  minLines: 3,
+                  maxLines: 6,
+                  decoration: const InputDecoration(
+                    labelText: '粘贴单源或订阅 JSON 文本',
+                    hintText:
+                        '支持 {"name":"测试源","url":"https://.../api.php/provide/vod"}、MoonTV 或 TVBox JSON',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _testing
+                        ? null
+                        : () => _applyParsedJsonText(_jsonPasteController.text),
+                    icon: const Icon(Icons.auto_fix_high_rounded, size: 17),
+                    label: const Text('识别并填入'),
+                  ),
+                ),
+              ],
+              if (_quickImportMessage != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: (_quickImportIsWarning
+                            ? const Color(0xFFF59E0B)
+                            : const Color(0xFF22C55E))
+                        .withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    _quickImportMessage!,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
               TextField(
                 controller: _nameController,
                 maxLength: VideoSource.maxNameLength,
@@ -768,7 +909,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
       if (!mounted) return;
       setState(() {
         _fetchingUrl = false;
-        _errorText = '拉取订阅链接失败：$e';
+        _errorText = FriendlyErrorFormatter.format(e);
       });
     }
   }
@@ -815,7 +956,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
       _probeMessages.clear();
       setState(() => _parsed = result);
     } catch (e) {
-      setState(() => _errorText = e.toString());
+      setState(() => _errorText = FriendlyErrorFormatter.format(e));
     }
   }
 

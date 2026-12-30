@@ -52,6 +52,8 @@ class PlayerViewport extends StatefulWidget {
     this.onPreviousEpisode,
     this.onNextEpisode,
     this.subtitleService,
+    this.bottomRightOverlay,
+    this.onRequestFocus,
   });
 
   final GlobalKey<VideoState> videoKey;
@@ -62,6 +64,8 @@ class PlayerViewport extends StatefulWidget {
   final VoidCallback? onPreviousEpisode;
   final VoidCallback? onNextEpisode;
   final SubtitleService? subtitleService;
+  final Widget? bottomRightOverlay;
+  final VoidCallback? onRequestFocus;
 
   @override
   State<PlayerViewport> createState() => _PlayerViewportState();
@@ -71,24 +75,230 @@ class _PlayerViewportState extends State<PlayerViewport> {
   static const Color _theaterBarBg = Color(0xFF0B111B);
   static const Color _theaterBorder = Color(0xFF1F2B3D);
   static const Color _primeAccent = Color(0xFF00A8E1);
+  static const Color _osdBrightText = Color(0xFFF3F6FA);
 
   String? _osdMessage;
   Timer? _osdTimer;
   int _subtitleLoadSeq = 0;
 
+  // 项 10：触屏手势与纯 Flutter 亮度遮罩状态
+  double _brightnessLevel = 1.0;
+  bool _tempSpeedActive = false;
+  double _rateBeforeTempSpeed = 1.0;
+  DateTime? _lastTapAt;
+  DateTime? _lastDoubleTapAt;
+  int _observedPlaybackGen = -1;
+  bool _isHorizontalDragging = false;
+  double _dragSeekDeltaSeconds = 0.0;
+  bool _isVerticalDragging = false;
+  bool _verticalDragIsLeft = false;
+  EdgeInsets _lastSyncedSubtitlePadding =
+      const EdgeInsets.fromLTRB(16, 0, 16, 28);
+
+  @override
+  void initState() {
+    super.initState();
+    _observedPlaybackGen = widget.playerController.playbackGeneration;
+    widget.playerController.addListener(_onPlayerStateTick);
+  }
+
+  void _onPlayerStateTick() {
+    final gen = widget.playerController.playbackGeneration;
+    if (gen != _observedPlaybackGen) {
+      _observedPlaybackGen = gen;
+      if (_tempSpeedActive) {
+        _endTempSpeed(silent: true);
+      }
+    }
+  }
+
   @override
   void dispose() {
+    widget.playerController.removeListener(_onPlayerStateTick);
+    if (_tempSpeedActive) {
+      _tempSpeedActive = false;
+      unawaited(widget.playerController.setRate(_rateBeforeTempSpeed));
+    }
     _osdTimer?.cancel();
     super.dispose();
   }
 
-  void _showOsd(String text) {
+  void _showOsd(String text, {bool pinned = false}) {
     _osdTimer?.cancel();
     if (!mounted) return;
     setState(() => _osdMessage = text);
-    _osdTimer = Timer(const Duration(milliseconds: 1400), () {
-      if (mounted) {
-        setState(() => _osdMessage = null);
+    if (!pinned) {
+      _osdTimer = Timer(const Duration(milliseconds: 1400), () {
+        if (mounted) {
+          setState(() => _osdMessage = null);
+        }
+      });
+    }
+  }
+
+  void _clearOsd() {
+    _osdTimer?.cancel();
+    if (!mounted) return;
+    setState(() => _osdMessage = null);
+  }
+
+  void _startTempSpeed() {
+    if (!widget.settingsController.touchGesturesEnabled) return;
+    final now = DateTime.now();
+    // 禁止在双击触发窗口内误触发长按临时倍速。
+    if (_lastDoubleTapAt != null &&
+        now.difference(_lastDoubleTapAt!) < const Duration(milliseconds: 450)) {
+      return;
+    }
+    if (_tempSpeedActive) return;
+    _rateBeforeTempSpeed = widget.playerController.rate;
+    _tempSpeedActive = true;
+    unawaited(widget.playerController.setRate(2.0));
+    _showOsd('2.0x 临时倍速中', pinned: true);
+  }
+
+  void _endTempSpeed({bool silent = false}) {
+    if (!_tempSpeedActive) return;
+    _tempSpeedActive = false;
+    final restore = _rateBeforeTempSpeed;
+    unawaited(widget.playerController.setRate(restore));
+    if (silent) {
+      _clearOsd();
+    } else {
+      _showOsd('已恢复 ${formatPlaybackSpeed(restore)}');
+    }
+  }
+
+  void _handleCanvasTapDown() {
+    widget.onRequestFocus?.call();
+    final now = DateTime.now();
+    if (_lastTapAt != null &&
+        now.difference(_lastTapAt!) < const Duration(milliseconds: 320)) {
+      _lastDoubleTapAt = now;
+    }
+    _lastTapAt = now;
+  }
+
+  void _handleHorizontalDragStart(DragStartDetails details) {
+    if (!widget.settingsController.touchGesturesEnabled || _tempSpeedActive) {
+      return;
+    }
+    _isHorizontalDragging = true;
+    _dragSeekDeltaSeconds = 0.0;
+  }
+
+  void _handleHorizontalDragUpdate(
+    DragUpdateDetails details,
+    double viewportWidth,
+  ) {
+    if (!_isHorizontalDragging ||
+        !widget.settingsController.touchGesturesEnabled) {
+      return;
+    }
+    final width = viewportWidth <= 0 ? 320.0 : viewportWidth;
+    final secondsDelta = (details.delta.dx / width) * 90.0;
+    _dragSeekDeltaSeconds = (_dragSeekDeltaSeconds + secondsDelta).clamp(
+      -600.0,
+      600.0,
+    );
+    final player = widget.playerController;
+    final deltaSec = _dragSeekDeltaSeconds.round();
+    final targetMs = (player.position.inMilliseconds + deltaSec * 1000).clamp(
+      0,
+      player.duration.inMilliseconds > 0
+          ? player.duration.inMilliseconds
+          : 1 << 30,
+    );
+    final targetDur = Duration(milliseconds: targetMs);
+    final sign = deltaSec >= 0 ? '+' : '';
+    final durLabel = player.duration > Duration.zero
+        ? ' / ${formatPlaybackDuration(player.duration)}'
+        : '';
+    _showOsd(
+      '$sign${deltaSec}s · ${formatPlaybackDuration(targetDur)}$durLabel',
+      pinned: true,
+    );
+  }
+
+  void _handleHorizontalDragEnd(DragEndDetails details) {
+    if (!_isHorizontalDragging) return;
+    _isHorizontalDragging = false;
+    final deltaSec = _dragSeekDeltaSeconds.round();
+    _dragSeekDeltaSeconds = 0.0;
+    if (deltaSec != 0) {
+      unawaited(widget.playerController.seekRelative(Duration(seconds: deltaSec)));
+      _showOsd(deltaSec > 0 ? '快进 ${deltaSec}s' : '快退 ${-deltaSec}s');
+    } else {
+      _clearOsd();
+    }
+  }
+
+  void _handleHorizontalDragCancel() {
+    if (!_isHorizontalDragging) return;
+    _isHorizontalDragging = false;
+    _dragSeekDeltaSeconds = 0.0;
+    _clearOsd();
+  }
+
+  void _handleVerticalDragStart(
+    DragStartDetails details,
+    double viewportWidth,
+  ) {
+    if (!widget.settingsController.touchGesturesEnabled || _tempSpeedActive) {
+      return;
+    }
+    _isVerticalDragging = true;
+    _verticalDragIsLeft = details.localPosition.dx < (viewportWidth / 2);
+  }
+
+  void _handleVerticalDragUpdate(
+    DragUpdateDetails details,
+    double viewportHeight,
+  ) {
+    if (!_isVerticalDragging ||
+        !widget.settingsController.touchGesturesEnabled) {
+      return;
+    }
+    final height = viewportHeight <= 0 ? 200.0 : viewportHeight;
+    final deltaRatio = -details.delta.dy / height;
+    if (_verticalDragIsLeft) {
+      // 左侧上下滑：纯 Flutter 零权限亮度遮罩（30% ~ 100%）。
+      final next = (_brightnessLevel + deltaRatio * 0.85).clamp(0.30, 1.00);
+      setState(() => _brightnessLevel = next);
+      _showOsd('亮度 ${(next * 100).round()}%', pinned: true);
+    } else {
+      // 右侧上下滑：音量（0% ~ 100%）。
+      final nextVol =
+          (widget.playerController.volume + deltaRatio * 100.0).clamp(0.0, 100.0);
+      unawaited(widget.playerController.setVolume(nextVol));
+      _showOsd('音量 ${nextVol.round()}%', pinned: true);
+    }
+  }
+
+  void _handleVerticalDragEnd(DragEndDetails details) {
+    if (!_isVerticalDragging) return;
+    _isVerticalDragging = false;
+    if (_verticalDragIsLeft) {
+      _showOsd('亮度 ${(_brightnessLevel * 100).round()}%');
+    } else {
+      _showOsd('音量 ${widget.playerController.volume.round()}%');
+    }
+  }
+
+  void _handleVerticalDragCancel() {
+    if (!_isVerticalDragging) return;
+    _isVerticalDragging = false;
+    _clearOsd();
+  }
+
+  void _syncSubtitleViewPadding(EdgeInsets desired) {
+    if (desired == _lastSyncedSubtitlePadding) return;
+    _lastSyncedSubtitlePadding = desired;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final state = widget.videoKey.currentState;
+      if (state != null) {
+        state.setSubtitleViewPadding(desired);
       }
     });
   }
@@ -149,7 +359,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
       isScrollControlled: true,
       showDragHandle: true,
       builder: (sheetContext) {
-        final maxHeight = MediaQuery.of(sheetContext).size.height * 0.78;
+        final maxHeight = MediaQuery.of(sheetContext).size.height * 0.82;
         return SafeArea(
           child: ConstrainedBox(
             constraints: BoxConstraints(maxHeight: maxHeight),
@@ -158,10 +368,14 @@ class _PlayerViewportState extends State<PlayerViewport> {
               builder: (context, _) {
                 final tracks = player.subtitleTracks;
                 final hasMedia = player.hasActiveMedia;
-                return ListView(
-                shrinkWrap: true,
-                children: [
+                return SingleChildScrollView(
+                  primary: false,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
                   SwitchListTile(
+                    dense: true,
                     title: const Text('显示字幕'),
                     value: player.subtitlesEnabled,
                     onChanged: (v) {
@@ -170,6 +384,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     },
                   ),
                   ListTile(
+                    dense: true,
                     title: const Text('关闭字幕'),
                     trailing: player.selectedSubtitle.id == 'no'
                         ? const Icon(Icons.check_rounded)
@@ -180,6 +395,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     },
                   ),
                   ListTile(
+                    dense: true,
                     title: const Text('自动选择内置字幕'),
                     onTap: () {
                       _subtitleLoadSeq += 1;
@@ -190,6 +406,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   ),
                   for (final track in tracks)
                     ListTile(
+                      dense: true,
                       title: Text(
                         (track.title?.trim().isNotEmpty ?? false)
                             ? track.title!
@@ -206,8 +423,9 @@ class _PlayerViewportState extends State<PlayerViewport> {
                         unawaited(player.selectSubtitleTrack(track));
                       },
                     ),
-                  const Divider(),
+                  const Divider(height: 1),
                   ListTile(
+                    dense: true,
                     leading: const Icon(Icons.link_rounded),
                     enabled: hasMedia,
                     title: const Text('加载远程字幕（WebVTT / SRT）'),
@@ -222,6 +440,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                         : null,
                   ),
                   ListTile(
+                    dense: true,
                     leading: const Icon(Icons.file_open_outlined),
                     enabled: hasMedia,
                     title: const Text('导入本地字幕文件'),
@@ -236,35 +455,127 @@ class _PlayerViewportState extends State<PlayerViewport> {
                         : null,
                   ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                    child: Wrap(
-                      spacing: 8,
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('字幕大小'),
-                        for (final size in const [16.0, 22.0, 28.0])
-                          ChoiceChip(
-                            label: Text(
-                              size <= 16
-                                  ? '小'
-                                  : size >= 28
-                                      ? '大'
-                                      : '中',
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            const Text('字幕大小'),
+                            for (final size in const [16.0, 22.0, 28.0])
+                              ChoiceChip(
+                                label: Text(
+                                  size <= 16
+                                      ? '小'
+                                      : size >= 28
+                                          ? '大'
+                                          : '中',
+                                ),
+                                selected: (widget.settingsController
+                                            .subtitleFontSize -
+                                        size)
+                                    .abs() <
+                                    0.1,
+                                onSelected: (_) => widget.settingsController
+                                    .setSubtitleFontSize(size),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            const Text('字幕颜色'),
+                            for (final preset in SubtitleColorPreset.values)
+                              ChoiceChip(
+                                label: Text(preset.label),
+                                selected: widget.settingsController
+                                        .subtitleColorPreset ==
+                                    preset,
+                                onSelected: (_) => widget.settingsController
+                                    .setSubtitleColorPreset(preset),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            const Text('底条背景'),
+                            for (final bg in SubtitleBgOpacityPreset.values)
+                              ChoiceChip(
+                                label: Text(bg.label),
+                                selected: widget.settingsController
+                                        .subtitleBgOpacityPreset ==
+                                    bg,
+                                onSelected: (_) => widget.settingsController
+                                    .setSubtitleBgOpacityPreset(bg),
+                              ),
+                            FilterChip(
+                              label: const Text('文字描边阴影'),
+                              selected: widget
+                                  .settingsController.subtitleShadowEnabled,
+                              onSelected: (v) => widget.settingsController
+                                  .setSubtitleShadowEnabled(v),
                             ),
-                            selected: (widget.settingsController
-                                        .subtitleFontSize -
-                                    size)
-                                .abs() <
-                                0.1,
-                            onSelected: (_) => widget.settingsController
-                                .setSubtitleFontSize(size),
-                          ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          '字幕时间轴偏移（±0.1s 微调）',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            OutlinedButton(
+                              onPressed: () =>
+                                  unawaited(player.adjustSubtitleDelay(-0.5)),
+                              child: const Text('-0.5s'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () =>
+                                  unawaited(player.adjustSubtitleDelay(-0.1)),
+                              child: const Text('-0.1s'),
+                            ),
+                            ActionChip(
+                              key: const ValueKey('subtitle_delay_reset_chip'),
+                              label: Text(
+                                '${player.subtitleDelaySeconds >= 0 ? '+' : ''}${player.subtitleDelaySeconds.toStringAsFixed(1)}s（归零）',
+                              ),
+                              onPressed: () =>
+                                  unawaited(player.setSubtitleDelay(0.0)),
+                            ),
+                            OutlinedButton(
+                              onPressed: () =>
+                                  unawaited(player.adjustSubtitleDelay(0.1)),
+                              child: const Text('+0.1s'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () =>
+                                  unawaited(player.adjustSubtitleDelay(0.5)),
+                              child: const Text('+0.5s'),
+                            ),
+                          ],
+                        ),
                       ],
                     ),
                   ),
-                ],
-              );
-            },
-          ),
+                    ],
+                  ),
+                );
+              },
+            ),
           ),
         );
       },
@@ -604,18 +915,28 @@ class _PlayerViewportState extends State<PlayerViewport> {
         final videoController = player.videoController;
         final shortcuts = _buildDesktopShortcuts();
 
+        final touchGestures = widget.settingsController.touchGesturesEnabled;
+        final isFullscreen = widget.videoKey.currentState?.isFullscreen() ?? false;
+        final desiredSubPadding = isFullscreen
+            ? const EdgeInsets.fromLTRB(16, 0, 16, 68)
+            : const EdgeInsets.fromLTRB(16, 0, 16, 28);
+        _syncSubtitleViewPadding(desiredSubPadding);
+
         final mobileNormalTheme = MaterialVideoControlsThemeData(
-          seekGesture: true,
-          seekOnDoubleTap: true,
-          speedUpOnLongPress: true,
+          // 自定义手势层统一接管滑动与长按（防双击冲突与 PointerCancel 卡死 2x）；
+          // 关闭 touchGesturesEnabled 时一并禁用内置手势防误触。
+          seekGesture: false,
+          seekOnDoubleTap: touchGestures,
+          speedUpOnLongPress: false,
           speedUpFactor: 2.0,
-          volumeGesture: true,
+          volumeGesture: false,
           initialVolume: (player.volume / 100.0).clamp(0.0, 1.0),
           onVolumeChanged: (v) => unawaited(player.setVolume(v * 100.0)),
           brightnessGesture: false,
-          seekBarColor: Colors.white.withValues(alpha: 0.25),
+          shiftSubtitlesOnControlsVisibilityChange: true,
+          seekBarColor: Colors.white.withValues(alpha: 0.30),
           seekBarPositionColor: _primeAccent,
-          seekBarThumbColor: Colors.white,
+          seekBarThumbColor: _osdBrightText,
           bottomButtonBar: [
             const MaterialPositionIndicator(),
             const Spacer(),
@@ -700,9 +1021,58 @@ class _PlayerViewportState extends State<PlayerViewport> {
             children: [
               AspectRatio(
                 aspectRatio: 16 / 9,
-                child: ColoredBox(
-                  color: Colors.black,
-                  child: Stack(
+                child: Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: (_) => _handleCanvasTapDown(),
+                  onPointerUp: (_) => _endTempSpeed(),
+                  onPointerCancel: (_) => _endTempSpeed(),
+                  child: LayoutBuilder(
+                    builder: (context, canvasConstraints) => GestureDetector(
+                      key: const ValueKey('player_touch_gesture_layer'),
+                      behavior: HitTestBehavior.translucent,
+                      onLongPressStart: touchGestures
+                          ? (_) => _startTempSpeed()
+                          : null,
+                      onLongPressEnd: touchGestures
+                          ? (_) => _endTempSpeed()
+                          : null,
+                      onLongPressCancel: touchGestures ? _endTempSpeed : null,
+                      onHorizontalDragStart: touchGestures
+                          ? _handleHorizontalDragStart
+                          : null,
+                      onHorizontalDragUpdate: touchGestures
+                          ? (d) => _handleHorizontalDragUpdate(
+                                d,
+                                canvasConstraints.maxWidth,
+                              )
+                          : null,
+                      onHorizontalDragEnd: touchGestures
+                          ? _handleHorizontalDragEnd
+                          : null,
+                      onHorizontalDragCancel: touchGestures
+                          ? _handleHorizontalDragCancel
+                          : null,
+                      onVerticalDragStart: touchGestures
+                          ? (d) => _handleVerticalDragStart(
+                                d,
+                                canvasConstraints.maxWidth,
+                              )
+                          : null,
+                      onVerticalDragUpdate: touchGestures
+                          ? (d) => _handleVerticalDragUpdate(
+                                d,
+                                canvasConstraints.maxHeight,
+                              )
+                          : null,
+                      onVerticalDragEnd: touchGestures
+                          ? _handleVerticalDragEnd
+                          : null,
+                      onVerticalDragCancel: touchGestures
+                          ? _handleVerticalDragCancel
+                          : null,
+                      child: ColoredBox(
+                        color: Colors.black,
+                        child: Stack(
                     fit: StackFit.expand,
                     children: [
                       if (videoController != null)
@@ -717,11 +1087,32 @@ class _PlayerViewportState extends State<PlayerViewport> {
                               controller: videoController,
                               subtitleViewConfiguration:
                                   SubtitleViewConfiguration(
+                                visible: player.subtitlesEnabled,
+                                padding: desiredSubPadding,
                                 style: TextStyle(
+                                  height: 1.38,
                                   fontSize: widget
                                       .settingsController.subtitleFontSize,
-                                  color: Colors.white,
-                                  backgroundColor: const Color(0xaa000000),
+                                  fontWeight: FontWeight.w600,
+                                  color: widget.settingsController
+                                      .subtitleColorPreset.color,
+                                  backgroundColor: widget.settingsController
+                                      .subtitleBgOpacityPreset.backgroundColor,
+                                  shadows: widget.settingsController
+                                          .subtitleShadowEnabled
+                                      ? const [
+                                          Shadow(
+                                            color: Color(0xEE000000),
+                                            blurRadius: 4,
+                                            offset: Offset(0, 1),
+                                          ),
+                                          Shadow(
+                                            color: Color(0xCC000000),
+                                            blurRadius: 2,
+                                            offset: Offset(1, 0),
+                                          ),
+                                        ]
+                                      : null,
                                 ),
                               ),
                             ),
@@ -849,6 +1240,18 @@ class _PlayerViewportState extends State<PlayerViewport> {
                             ),
                           ),
                         ),
+                      // 纯 Flutter 零权限画面亮度遮罩（30% ~ 100%）。
+                      if (_brightnessLevel < 0.999)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: ColoredBox(
+                              key: const ValueKey('player_brightness_overlay'),
+                              color: Colors.black.withValues(
+                                alpha: (1.0 - _brightnessLevel).clamp(0.0, 0.70),
+                              ),
+                            ),
+                          ),
+                        ),
                       if (_osdMessage != null)
                         Positioned(
                           top: 12,
@@ -856,27 +1259,39 @@ class _PlayerViewportState extends State<PlayerViewport> {
                           child: IgnorePointer(
                             child: Container(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 5,
+                                horizontal: 12,
+                                vertical: 6,
                               ),
                               decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.78),
+                                color: const Color(0xDD0B111B),
                                 borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.22),
+                                ),
                               ),
                               child: Text(
                                 _osdMessage!,
                                 style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
+                                  color: _osdBrightText,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ),
                           ),
                         ),
+                      if (widget.bottomRightOverlay != null)
+                        Positioned(
+                          right: 12,
+                          bottom: 14,
+                          child: widget.bottomRightOverlay!,
+                        ),
                     ],
                   ),
                 ),
+                      ),
+                    ),
+                  ),
               ),
               Container(
                 padding: const EdgeInsets.symmetric(
@@ -902,11 +1317,9 @@ class _PlayerViewportState extends State<PlayerViewport> {
                       style: TextStyle(
                         color: player.hasPlaybackError
                             ? const Color(0xFFFF9A9A)
-                            : Colors.white.withValues(alpha: 0.76),
-                        fontSize: 12,
-                        fontWeight: player.hasPlaybackError
-                            ? FontWeight.w600
-                            : FontWeight.normal,
+                            : _osdBrightText,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
                       ),
                     );
                     final actions = <Widget>[
@@ -960,10 +1373,55 @@ class _PlayerViewportState extends State<PlayerViewport> {
                               : Icons.volume_up_rounded,
                         ),
                       ),
+                      PopupMenuButton<String>(
+                        tooltip: '解码与手势',
+                        icon: const Icon(
+                          Icons.tune_rounded,
+                          color: _osdBrightText,
+                        ),
+                        onSelected: (value) async {
+                          if (value == 'compat_decode') {
+                            final next =
+                                !widget.settingsController.compatibleDecodeMode;
+                            await widget.settingsController
+                                .setCompatibleDecodeMode(next);
+                            await widget.playerController
+                                .setCompatibleDecodeMode(next);
+                            _showOsd(
+                              next ? '已开启兼容解码模式（软解）' : '已恢复硬件加速解码',
+                            );
+                          } else if (value == 'touch_gestures') {
+                            final next =
+                                !widget.settingsController.touchGesturesEnabled;
+                            await widget.settingsController
+                                .setTouchGesturesEnabled(next);
+                            if (!next) {
+                              _endTempSpeed(silent: true);
+                            }
+                            _showOsd(
+                              next ? '已开启触屏滑动与长按手势' : '已关闭触屏手势（防误触）',
+                            );
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          CheckedPopupMenuItem<String>(
+                            value: 'compat_decode',
+                            checked:
+                                widget.settingsController.compatibleDecodeMode,
+                            child: const Text('兼容解码模式（黑屏/花屏开启）'),
+                          ),
+                          CheckedPopupMenuItem<String>(
+                            value: 'touch_gestures',
+                            checked:
+                                widget.settingsController.touchGesturesEnabled,
+                            child: const Text('触屏滑动与长按手势'),
+                          ),
+                        ],
+                      ),
                       IconButton(
                         tooltip: '停止',
                         visualDensity: density,
-                        color: Colors.white70,
+                        color: _osdBrightText,
                         onPressed: player.stop,
                         icon: const Icon(Icons.stop_rounded),
                       ),
@@ -1003,6 +1461,84 @@ class _PlayerViewportState extends State<PlayerViewport> {
 }
 
 /// 页面级桌面快捷键拦截器：在非输入框焦点时响应 Space / 方向键 / M / [ / ] / F / Esc / N / P。
+/// 片尾「下一集」可取消倒计时浮窗卡片（项 8）。
+class NextEpisodeCountdownCard extends StatelessWidget {
+  const NextEpisodeCountdownCard({
+    super.key,
+    required this.nextEpisodeTitle,
+    required this.remainingSeconds,
+    required this.onPlayNow,
+    required this.onCancel,
+  });
+
+  final String nextEpisodeTitle;
+  final int remainingSeconds;
+  final VoidCallback onPlayNow;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final safeSeconds = remainingSeconds < 0 ? 0 : remainingSeconds;
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        key: const ValueKey('next_episode_countdown_card'),
+        constraints: const BoxConstraints(maxWidth: 320),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xEB0B111B),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: const Color(0xFF00A8E1).withValues(alpha: 0.55),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '即将播放下一集：$nextEpisodeTitle（${safeSeconds}s）',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFFF3F6FA),
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                FilledButton.tonal(
+                  key: const ValueKey('next_episode_play_now'),
+                  onPressed: onPlayNow,
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: const Color(0xFF00A8E1),
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text('立即播放'),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  key: const ValueKey('next_episode_cancel'),
+                  onPressed: onCancel,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: const Color(0xFFD6E0EC),
+                  ),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class PlayerKeyboardScope extends StatelessWidget {
   const PlayerKeyboardScope({
     super.key,
@@ -1010,6 +1546,7 @@ class PlayerKeyboardScope extends StatelessWidget {
     required this.videoKey,
     required this.playerController,
     required this.settingsController,
+    this.focusNode,
     this.onPreviousEpisode,
     this.onNextEpisode,
   });
@@ -1018,13 +1555,15 @@ class PlayerKeyboardScope extends StatelessWidget {
   final GlobalKey<VideoState> videoKey;
   final AppPlayerController playerController;
   final AppSettingsController settingsController;
+  final FocusNode? focusNode;
   final VoidCallback? onPreviousEpisode;
   final VoidCallback? onNextEpisode;
 
   bool _isTypingInTextField() {
     final focusContext = FocusManager.instance.primaryFocus?.context;
     if (focusContext == null) return false;
-    return focusContext.widget is EditableText;
+    if (focusContext.widget is EditableText) return true;
+    return focusContext.findAncestorWidgetOfExactType<EditableText>() != null;
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
@@ -1119,6 +1658,7 @@ class PlayerKeyboardScope extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Focus(
+      focusNode: focusNode,
       autofocus: true,
       onKeyEvent: _handleKeyEvent,
       child: child,

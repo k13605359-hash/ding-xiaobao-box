@@ -375,26 +375,99 @@ abstract final class SecurityGuard {
   ///
   /// Windows Win32 路径规范化会将任意两个前导斜杠（`\\`、`//`、`\/`、`/\`）识别为 UNC/设备路径
   /// （如 `\\attacker\share\a.m3u`、`\\?\UNC\...`、`\\.\...`），直接读取可触发 SMB 外连泄漏 Net-NTLMv2 哈希。
+  static const Set<String> _windowsReservedDeviceNames = {
+    'CON',
+    'PRN',
+    'AUX',
+    'NUL',
+    'COM1',
+    'COM2',
+    'COM3',
+    'COM4',
+    'COM5',
+    'COM6',
+    'COM7',
+    'COM8',
+    'COM9',
+    'LPT1',
+    'LPT2',
+    'LPT3',
+    'LPT4',
+    'LPT5',
+    'LPT6',
+    'LPT7',
+    'LPT8',
+    'LPT9',
+  };
+
   static bool isUncOrDevicePath(String rawPath) {
     final trimmed = rawPath.trim();
     if (trimmed.isEmpty) {
       return false;
     }
-    if (_controlCharsRegex.hasMatch(trimmed)) {
+    // 拒绝 NUL 字节与任意 ASCII 控制字符。
+    if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(trimmed)) {
       return true;
     }
-    if (RegExp(r'^[\\/]{2}').hasMatch(trimmed)) {
+    // 拦截任意两个前导斜杠（\\、//、\/、/\）及反斜杠+空白伪装（\ server）。
+    if (RegExp(r'^[\\/]{2}').hasMatch(trimmed) ||
+        RegExp(r'^\\\s').hasMatch(trimmed)) {
       return true;
     }
     final lower = trimmed.toLowerCase();
-    if (lower.startsWith('file:')) {
+    if (lower.startsWith('file:') ||
+        lower.startsWith('%5c%5c') ||
+        lower.startsWith('%2f%2f') ||
+        lower.contains('file:%2f%2f')) {
       return true;
     }
-    // 拦截形如 scheme:// 的远程协议伪装为本地路径（单字母盘符如 C:\ 不受影响）。
+    // 拦截形如 scheme:// 或 scheme: 的远程/设备协议伪装（单字母盘符如 C:\ 不受影响）。
     if (RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]+:').hasMatch(trimmed)) {
       return true;
     }
+    // 拦截 Windows 盘符相对路径（如 C:foo.mp4、C:）。
+    if (RegExp(r'^[a-zA-Z]:(?![\\/])').hasMatch(trimmed)) {
+      return true;
+    }
+    // 拦截 NTFS 备用数据流 ADS（盘符冒号之后再次出现冒号，如 C:\a\b.mp4:stream）。
+    if (RegExp(r'^[a-zA-Z]:').hasMatch(trimmed) &&
+        trimmed.indexOf(':', 2) != -1) {
+      return true;
+    }
+    // 逐段校验：拦截未规范化 .. 路径穿越及 Windows 保留设备名（含带后缀如 NUL.mp4）。
+    final segments = trimmed.split(RegExp(r'[\\/]'));
+    for (var i = 0; i < segments.length; i++) {
+      final seg = segments[i];
+      if (seg.isEmpty) continue;
+      if (i == 0 && RegExp(r'^[a-zA-Z]:$').hasMatch(seg)) continue;
+      if (seg == '..') {
+        return true;
+      }
+      final dotIdx = seg.indexOf('.');
+      final base = (dotIdx >= 0 ? seg.substring(0, dotIdx) : seg)
+          .trim()
+          .toUpperCase();
+      if (_windowsReservedDeviceNames.contains(base)) {
+        return true;
+      }
+    }
     return false;
+  }
+
+  /// 判断是否为安全的本机绝对媒体路径：
+  /// 严格拒绝 UNC/设备路径/伪装协议/ADS/保留设备名/..，仅放行 Windows 绝对盘符路径或 POSIX 单斜杠绝对路径。
+  static bool isSafeLocalMediaPath(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) {
+      return false;
+    }
+    if (isUncOrDevicePath(trimmed)) {
+      return false;
+    }
+    final isWindowsAbsolute = RegExp(r'^[a-zA-Z]:[\\/].+').hasMatch(trimmed);
+    final isPosixAbsolute =
+        trimmed.startsWith('/') && !trimmed.startsWith('//') && trimmed.length > 1;
+    return isWindowsAbsolute || isPosixAbsolute;
   }
 
   /// 清洗封面/台标地址：仅保留格式合法且含主机名的 `http://` 或 `https://` URL，其余一律置空。

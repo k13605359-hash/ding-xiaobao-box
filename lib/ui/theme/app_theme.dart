@@ -130,21 +130,24 @@ abstract final class AppTheme {
       ),
       chipTheme: ChipThemeData(
         backgroundColor: darkSurfaceHigh,
-        selectedColor: primeCyan.withValues(alpha: 0.24),
+        selectedColor: const Color(0xFF0D3347),
         checkmarkColor: const Color(0xFF9BE7FF),
-        side: const BorderSide(color: darkBorder),
-        labelStyle: WidgetStateTextStyle.resolveWith((states) {
+        side: WidgetStateBorderSide.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
-          return TextStyle(
-            color: selected ? const Color(0xFF9BE7FF) : darkTextPrimary,
-            fontSize: 13,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          return BorderSide(
+            color: selected ? primeCyan.withValues(alpha: 0.78) : darkBorder,
+            width: selected ? 1.2 : 1,
           );
         }),
+        labelStyle: const TextStyle(
+          color: darkTextPrimary,
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
         secondaryLabelStyle: const TextStyle(
           color: Color(0xFF9BE7FF),
           fontSize: 13,
-          fontWeight: FontWeight.w600,
+          fontWeight: FontWeight.w700,
         ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       ),
@@ -302,21 +305,24 @@ abstract final class AppTheme {
       ),
       chipTheme: ChipThemeData(
         backgroundColor: lightSurface,
-        selectedColor: primeBlueLight,
-        checkmarkColor: Colors.white,
-        side: const BorderSide(color: lightBorder),
-        labelStyle: WidgetStateTextStyle.resolveWith((states) {
+        selectedColor: const Color(0xFFD6EEF9),
+        checkmarkColor: const Color(0xFF005A87),
+        side: WidgetStateBorderSide.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
-          return TextStyle(
-            color: selected ? Colors.white : lightTextPrimary,
-            fontSize: 13,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          return BorderSide(
+            color: selected ? const Color(0xFF0071A4) : lightBorder,
+            width: selected ? 1.2 : 1,
           );
         }),
-        secondaryLabelStyle: const TextStyle(
-          color: Colors.white,
+        labelStyle: const TextStyle(
+          color: lightTextPrimary,
           fontSize: 13,
-          fontWeight: FontWeight.w600,
+          fontWeight: FontWeight.w500,
+        ),
+        secondaryLabelStyle: const TextStyle(
+          color: Color(0xFF00273B),
+          fontSize: 13,
+          fontWeight: FontWeight.w700,
         ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       ),

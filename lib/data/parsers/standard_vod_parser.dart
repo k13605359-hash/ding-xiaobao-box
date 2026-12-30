@@ -106,6 +106,11 @@ abstract final class StandardVodParser {
         final time = m['vod_time']?.toString().trim() ?? '';
         final playFrom = m['vod_play_from']?.toString() ?? '';
         final vodEn = m['vod_en']?.toString().trim() ?? '';
+        final rawHits = _parseInt(m['vod_hits'], fallback: 0);
+        final vodHits = rawHits > 0 ? rawHits : 0;
+        final vodScore = _parseScore(m['vod_score'], m['vod_douban_score']);
+        final vodYear = m['vod_year']?.toString().trim() ?? '';
+        final vodArea = m['vod_area']?.toString().trim() ?? '';
 
         items.add(
           VodSummary(
@@ -118,6 +123,10 @@ abstract final class StandardVodParser {
             time: time,
             playFrom: playFrom,
             vodEn: vodEn,
+            vodHits: vodHits,
+            vodScore: vodScore,
+            vodYear: vodYear,
+            vodArea: vodArea,
           ),
         );
 
@@ -265,6 +274,24 @@ abstract final class StandardVodParser {
     }
 
     return sources;
+  }
+
+  static double _parseScore(dynamic primary, dynamic secondary) {
+    final first = _tryPositiveDouble(primary);
+    if (first > 0) return first;
+    return _tryPositiveDouble(secondary);
+  }
+
+  static double _tryPositiveDouble(dynamic raw) {
+    if (raw is num) {
+      final v = raw.toDouble();
+      return (v.isFinite && v > 0) ? v : 0.0;
+    }
+    if (raw is String) {
+      final v = double.tryParse(raw.trim());
+      if (v != null && v.isFinite && v > 0) return v;
+    }
+    return 0.0;
   }
 
   static int _parseInt(dynamic value, {required int fallback}) {
