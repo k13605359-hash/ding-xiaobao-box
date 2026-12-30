@@ -133,6 +133,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   int _retryToken = 0;
   bool _opening = false;
   bool _hasNativeStream = false;
+  bool _nativeStopRequired = false;
   bool _mediaReady = false;
   bool _hasPlaybackError = false;
   Future<bool>? _pendingStop;
@@ -503,10 +504,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           await nativeStopForTest!();
         }
         _hasNativeStream = false;
+        _nativeStopRequired = false;
         return true;
       } catch (_) {
-        // 停播失败意味着旧流仍可能运行，禁止在它上面切换协议白名单。
+        // 停播失败意味着旧流仍可能运行，禁止在它上面切换协议白名单，直到下次原生停播真正成功才解除。
         _hasNativeStream = true;
+        _nativeStopRequired = true;
         return false;
       }
     }();
@@ -1567,17 +1570,19 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _manualStop ||
         _retrying ||
         _opening ||
-        activeUrl == null ||
-        (player == null && !allowWithoutNativePlayerForTest)) {
+        activeUrl == null) {
       return;
     }
     if (_retryCount >= 3) {
-      // 第 3 次重连真正失败并再次报错耗尽时，才关闭 WebDAV 临时转发器。
+      // 第 3 次重连真正失败并再次报错耗尽时，才关闭 WebDAV 临时转发器（不依赖原生播放器句柄）。
       if (_webDavRelay != null && !_isPlaying) {
         _releaseRelay();
         _activeCleanUrl = null;
         _manualStop = true;
       }
+      return;
+    }
+    if (player == null && !allowWithoutNativePlayerForTest) {
       return;
     }
 
@@ -1768,7 +1773,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           !_manualStop &&
           generation == _openGeneration &&
           _activeCleanUrl == activeUrl;
-      if (sameStream && !_isPlaying) {
+      if (sameStream && retryErr != null && _isPlaying) {
+        // 重连收尾瞬间若内核短暂处于 playing=true，交接给 _pendingPlayingError，
+        // 沿用首播机制：一旦紧接着 playing 翻转为 false 立刻结算（耗尽则释放转发器）。
+        _pendingPlayingError = retryErr;
+      } else if (sameStream && !_isPlaying) {
         if (retryErr != null) {
           _hasPlaybackError = true;
           _statusText = '播放异常：$retryErr';
@@ -1938,6 +1947,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _player = null;
     _videoController = null;
     _hasNativeStream = false;
+    _nativeStopRequired = false;
     _mediaReady = false;
     _completeExternalSync(false);
     if (player != null) {
@@ -2054,24 +2064,66 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (actualDemuxerLavf.trim().isEmpty) {
       return false;
     }
-    if (RegExp(r'(?:^|,)protocol_whitelist=', caseSensitive: false)
-            .allMatches(actualDemuxerLavf)
-            .length != 1) {
-      return false;
-    }
-    final match = RegExp(
-      r'(?:^|,)protocol_whitelist=([^=]+?)(?:,[a-zA-Z0-9_-]+=|$)',
+    final prefixMatches = RegExp(
+      r'(?:^|,)protocol_whitelist=',
       caseSensitive: false,
-    ).firstMatch(actualDemuxerLavf);
-    if (match == null) {
+    ).allMatches(actualDemuxerLavf).toList();
+    if (prefixMatches.length != 1) {
       return false;
     }
-    final rawList = (match.group(1) ?? '')
-        .replaceAll('[', '')
-        .replaceAll(']', '')
-        .replaceAll('"', '')
-        .replaceAll("'", '')
-        .trim();
+    var rest = actualDemuxerLavf.substring(prefixMatches.single.end);
+    if (rest.isEmpty) {
+      return false;
+    }
+    String? outerQuote;
+    if (rest.startsWith('"') || rest.startsWith("'")) {
+      outerQuote = rest[0];
+      rest = rest.substring(1);
+    }
+    String rawList;
+    if (rest.startsWith('[')) {
+      // 有方括号时必须完整提取至闭合 ']'，防止括号内出现 ",key=" 提前截断放行禁用协议。
+      final closeIdx = rest.indexOf(']');
+      if (closeIdx <= 1) {
+        return false;
+      }
+      rawList = rest.substring(1, closeIdx);
+      var tail = rest.substring(closeIdx + 1);
+      if (outerQuote != null) {
+        if (!tail.startsWith(outerQuote)) return false;
+        tail = tail.substring(1);
+      }
+      if (tail.isNotEmpty && !tail.startsWith(',')) {
+        return false;
+      }
+      if (rawList.contains('[') ||
+          rawList.contains(']') ||
+          rawList.contains('=') ||
+          rawList.contains('"') ||
+          rawList.contains("'")) {
+        return false;
+      }
+    } else {
+      if (outerQuote != null) {
+        final endQuote = rest.indexOf(outerQuote);
+        if (endQuote <= 0) return false;
+        rawList = rest.substring(0, endQuote);
+        final tail = rest.substring(endQuote + 1);
+        if (tail.isNotEmpty && !tail.startsWith(',')) return false;
+      } else {
+        final nextKeyMatch = RegExp(r',[a-zA-Z0-9_-]+=').firstMatch(rest);
+        rawList =
+            nextKeyMatch != null ? rest.substring(0, nextKeyMatch.start) : rest;
+      }
+      if (rawList.contains('[') ||
+          rawList.contains(']') ||
+          rawList.contains('=') ||
+          rawList.contains('"') ||
+          rawList.contains("'")) {
+        return false;
+      }
+    }
+    rawList = rawList.trim();
     if (rawList.isEmpty) {
       return false;
     }
@@ -2183,7 +2235,28 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       );
     }
 
+    ({
+      bool ok,
+      bool stale,
+      bool staleByStream,
+      String? blockedMessage,
+      int appliedGen,
+      ProxyResolution resolution,
+    }) unstoppedBlocked(ProxyResolution res) {
+      return (
+        ok: false,
+        stale: false,
+        staleByStream: false,
+        blockedMessage: '旧视频尚未安全停播，已阻止写入安全白名单。',
+        appliedGen: expectedGen,
+        resolution: res,
+      );
+    }
+
     if (proxyApplyOverrideForTest != null) {
+      if (_nativeStopRequired) {
+        return unstoppedBlocked(expectedResolution);
+      }
       if (isAnyStale()) {
         return staleResult(
           expectedResolution,
@@ -2235,6 +2308,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         hook == null &&
         nativePropertyWriteHookForTest == null &&
         nativePropertyReadHookForTest == null) {
+      if (_nativeStopRequired) {
+        return unstoppedBlocked(expectedResolution);
+      }
       if (isAnyStale()) {
         return staleResult(
           expectedResolution,
@@ -2272,6 +2348,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     return _enqueueNativeProxyWrite(() async {
+      if (_nativeStopRequired) {
+        return unstoppedBlocked(expectedResolution);
+      }
       if (isAnyStale()) {
         return staleResult(
           expectedResolution,
@@ -2785,6 +2864,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     required String? activeUrlAtStart,
     required int openGenAtStart,
   }) async {
+    // 原生旧流尚未确认停播时（即使新起播已清 _manualStop、正等待第二次 stop），严禁写入远端代理或白名单。
+    if (_nativeStopRequired) {
+      _statusText = '旧视频尚未安全停播，已阻止切换代理，请先停止播放后重试。';
+      notifyListeners();
+      return _ProxyApplyOutcome.failed;
+    }
     // 本地播放期间（铁律 A）绝不往本地会话写入 httpproxy 或打断本地播放；
     // 待 stop() 或 openRemoteStream() 时按最新代次强制重刷严格远程白名单。
     if (_isLocalPlayback) {
@@ -2799,10 +2884,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
     final isActiveStream = activeUrlAtStart != null;
     bool isStreamExpired() => isActiveStream
-        ? (_manualStop ||
+        ? (_nativeStopRequired ||
+            _manualStop ||
             _openGeneration != openGenAtStart ||
             _activeCleanUrl != activeUrlAtStart)
-        : (_openGeneration != openGenAtStart ||
+        : (_nativeStopRequired ||
+            _openGeneration != openGenAtStart ||
             _activeCleanUrl != null ||
             _isLocalPlayback ||
             _hasNativeStream ||
@@ -2814,7 +2901,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (isActiveStream) {
         return isStreamExpired();
       }
-      if (_isLocalPlayback ||
+      if (_nativeStopRequired ||
+          _isLocalPlayback ||
           _nativeWhitelistMode == _NativeWhitelistMode.localOnly ||
           (_manualStop && _hasNativeStream)) {
         return true;

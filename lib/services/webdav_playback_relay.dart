@@ -104,6 +104,11 @@ final class WebDavPlaybackRelay {
     return end >= 0 && end + 1 == total;
   }
 
+  static bool _isUnknownTotalZeroRange(String contentRange) => RegExp(
+    r'^bytes\s+0-\d+/\*$',
+    caseSensitive: false,
+  ).hasMatch(contentRange.trim());
+
   static bool _isOpenEndedZeroRange(String range) =>
       RegExp(r'^bytes\s*=\s*0-\s*$', caseSensitive: false).hasMatch(range.trim());
 
@@ -196,16 +201,18 @@ final class WebDavPlaybackRelay {
 
       bool acceptOrRetryPartialPlaylist(
         WebDavTransportResponse upstream, {
-        required bool forwardRange,
+        required bool sentRange,
       }) {
         if (upstream.statusCode != HttpStatus.partialContent) return true;
         final contentRange = upstream.headers['content-range'] ?? '';
         if (_isFullContentRange(contentRange)) return true;
-        // 若因无后缀透传了 FFmpeg 默认 Range: bytes=0- 导致上游回未知总长 206，回退一次无 Range 的全量 GET。
-        if (forwardRange &&
+        // 仅在实际向远端透传了 Range: bytes=0- 且上游返回合法未知总长 bytes 0-N/* 时回退一次无 Range GET；
+        // 明确已知总长的半截清单（如 bytes 0-14/100）或未发 Range 收到非全量 206 一律直接拒收报 502。
+        if (sentRange &&
             range != null &&
             !head &&
-            _isOpenEndedZeroRange(range)) {
+            _isOpenEndedZeroRange(range) &&
+            _isUnknownTotalZeroRange(contentRange)) {
           retryWithoutRange = true;
           return false;
         }
@@ -247,38 +254,39 @@ final class WebDavPlaybackRelay {
         );
       }
 
-      Future<void> dispatch({required bool forwardRange}) =>
-          _service._sendWithRedirects(
-            connection: _connection,
-            method: request.method,
-            initialUri: route.url,
-            headers: {
-              'Accept-Encoding': 'identity',
-              if (forwardRange && range != null && !playlist) 'Range': range,
-            },
-            allowLan: false,
-            allowLanProvider: _allowLan,
-            allowCredentials: route.credentials,
-            timeout: WebDavService.defaultTimeout,
-            readBody: false,
-            relay: this,
-            onMedia: (upstream, finalUri, credentials, remaining) async {
-              final code = upstream.statusCode;
-              if (code < 200 || code >= 300) {
-                response.statusCode = code;
+      Future<void> dispatch({required bool forwardRange}) {
+        final sentRange = forwardRange && range != null && !playlist;
+        return _service._sendWithRedirects(
+          connection: _connection,
+          method: request.method,
+          initialUri: route.url,
+          headers: {
+            'Accept-Encoding': 'identity',
+            if (sentRange) 'Range': range,
+          },
+          allowLan: false,
+          allowLanProvider: _allowLan,
+          allowCredentials: route.credentials,
+          timeout: WebDavService.defaultTimeout,
+          readBody: false,
+          relay: this,
+          onMedia: (upstream, finalUri, credentials, remaining) async {
+            final code = upstream.statusCode;
+            if (code < 200 || code >= 300) {
+              response.statusCode = code;
+              return;
+            }
+            final type = upstream.headers['content-type'] ?? '';
+            final lowerType = type.toLowerCase();
+            if (playlist ||
+                _isManifest(finalUri) ||
+                lowerType.contains('mpegurl')) {
+              if (!acceptOrRetryPartialPlaylist(
+                upstream,
+                sentRange: sentRange,
+              )) {
                 return;
               }
-              final type = upstream.headers['content-type'] ?? '';
-              final lowerType = type.toLowerCase();
-              if (playlist ||
-                  _isManifest(finalUri) ||
-                  lowerType.contains('mpegurl')) {
-                if (!acceptOrRetryPartialPlaylist(
-                  upstream,
-                  forwardRange: forwardRange,
-                )) {
-                  return;
-                }
                 if (head) {
                   response.statusCode = HttpStatus.ok;
                   response.headers.set(
@@ -339,7 +347,7 @@ final class WebDavPlaybackRelay {
                   if (_looksLikeM3u8Bytes(initialBytes)) {
                     if (!acceptOrRetryPartialPlaylist(
                       upstream,
-                      forwardRange: forwardRange,
+                      sentRange: sentRange,
                     )) {
                       return;
                     }
@@ -403,15 +411,16 @@ final class WebDavPlaybackRelay {
               var streamFinished = false;
               bindDownstreamAbort(upstream, () => streamFinished);
               // 视频本身按下游背压转发，不进元数据缓冲区。
-              try {
-                await response.addStream(
-                  upstream.bodyStream.timeout(WebDavService.defaultTimeout),
-                );
-              } finally {
-                streamFinished = true;
-              }
-            },
-          );
+            try {
+              await response.addStream(
+                upstream.bodyStream.timeout(WebDavService.defaultTimeout),
+              );
+            } finally {
+              streamFinished = true;
+            }
+          },
+        );
+      }
 
       await dispatch(forwardRange: true);
       if (retryWithoutRange && !_closed) {

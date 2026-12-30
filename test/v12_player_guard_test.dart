@@ -24,6 +24,7 @@ class _Native {
   Future<void> Function(String, String)? beforeWrite;
   String Function(String, String)? onRead;
   bool stopFails = false;
+  Future<void> Function()? beforeStop;
   int stops = 0;
   int localOpens = 0;
   Future<bool> Function()? onLocalOpen;
@@ -42,6 +43,7 @@ class _Native {
     },
     nativeStopForTest: () async {
       stops++;
+      await beforeStop?.call();
       if (stopFails) throw StateError('stop failed');
     },
     localOpenForTest: () async {
@@ -391,15 +393,79 @@ void main() {
       ),
       isTrue,
     );
-    expect(
-      AppPlayerController.verifyNativeProxyReadback(
-        expected: const ProxyResolution.direct(),
-        actualHttpProxy: '',
-        actualStreamLavf: 'reconnect=1,http_proxy=none',
-        actualDemuxerLavf:
-            'allowed_extensions=ALL,protocol_whitelist=file,crypto,rw_timeout=10000,http_proxy=none',
-      ),
-      isFalse,
-    );
+    // P1-03 / P2-F：括号内混入键值/禁用协议、不闭合方括号、孤立右括号、尾部脏串与重复白名单必须全拒。
+    for (final bad in [
+      'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto,foo=bar,file],http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto,http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto],http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto]junk,http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto],protocol_whitelist=[file],http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=file,crypto,rw_timeout=10000,http_proxy=none',
+    ]) {
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: const ProxyResolution.direct(),
+          actualHttpProxy: '',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf: bad,
+        ),
+        isFalse,
+        reason: bad,
+      );
+    }
+    for (final good in [
+      'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto],rw_timeout=10000,http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist="tcp,tls,http,https,crypto",http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist="[tcp,tls,http,https,crypto]",http_proxy=none',
+    ]) {
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: const ProxyResolution.direct(),
+          actualHttpProxy: '',
+          actualStreamLavf: 'reconnect=1,http_proxy=none',
+          actualDemuxerLavf: good,
+        ),
+        isTrue,
+        reason: good,
+      );
+    }
+  });
+
+  test('P0-01 停播失败后重新起播远程，第二次 stop 等待期间切代理必须零写入', () async {
+    expect(await player.openLocalFile(path), isTrue);
+    expect(native.properties[_demuxer], _local);
+    native.writes.clear();
+
+    // 第 1 次停播失败：保留 _nativeStopRequired = true，旧本地流仍存活。
+    native.stopFails = true;
+    await player.stop();
+    expect(native.stops, 1);
+    expect(native.writes, isEmpty);
+
+    // 重新起播远程流，卡住第 2 次原生 stop（此时 openRemoteStream 已提前清 _manualStop）。
+    final secondStopEntered = Completer<void>();
+    final releaseSecondStop = Completer<void>();
+    native.stopFails = false;
+    native.beforeStop = () async {
+      if (!secondStopEntered.isCompleted) {
+        secondStopEntered.complete();
+        await releaseSecondStop.future;
+      }
+    };
+    final remoteOpening = player.openRemoteStream(_remote, allowLan: false);
+    await secondStopEntered.future;
+
+    // 第 2 次 stop 尚未返回前切换代理：必须拒写，绝不能往未停稳的本地流写入远端代理配置。
+    NetworkProxyRuntime.apply(_proxy);
+    expect(await player.applyNetworkProxy(), isFalse);
+    expect(native.writes, isEmpty);
+    expect(native.properties[_demuxer], _local);
+
+    // 放行第 2 次 stop 成功后，新远程流按最新代理起播并彻底清除 file 协议。
+    releaseSecondStop.complete();
+    expect(await remoteOpening, isTrue);
+    expect(native.stops, 2);
+    expect(native.properties[_demuxer], contains('httpproxy'));
+    expect(native.properties[_demuxer], isNot(contains('file')));
   });
 }

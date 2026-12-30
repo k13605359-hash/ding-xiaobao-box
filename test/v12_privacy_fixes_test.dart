@@ -6,6 +6,7 @@ import 'package:ding_xiaobao_box/core/network/friendly_error.dart';
 import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
 import 'package:ding_xiaobao_box/core/security/security_guard.dart';
 import 'package:ding_xiaobao_box/data/models/library_models.dart';
+import 'package:ding_xiaobao_box/data/models/video_source.dart';
 import 'package:ding_xiaobao_box/data/models/webdav_models.dart';
 import 'package:ding_xiaobao_box/data/parsers/subscription_parser.dart';
 import 'package:ding_xiaobao_box/data/repositories/association_repository.dart';
@@ -371,16 +372,12 @@ void main() {
       expect(text, isNot(contains('绕过样本')));
     }
 
-    // 同步测试旧备份直接含绕过样本（含中段控制字符与首尾控制字符+本地路径）在导入阶段也会被过滤。
-    // 注：FavoriteEntry.tryFromJson 会先 trim 首尾空白，因此单测额外验证带中段控制字符与换行包裹本地路径。
+    // 同步测试旧备份直接含全部 14 条绕过样本（含首尾控制字符）在导入阶段都会在 trim 前被拦截。
     final legacyWithBypass = jsonEncode({
       'format': BackupService.formatId,
       'schemaVersion': BackupService.schemaVersion,
       'favorites': [
-        for (final fav in backup.favorites.items)
-          if (fav.vodId != '\nhttp://example.com/secret10' &&
-              fav.vodId != 'tmdb:secret11\r\n')
-            fav.toJson(),
+        ...backup.favorites.toJsonList(),
         FavoriteEntry(
           sourceId: 'remote',
           sourceName: '站点',
@@ -414,5 +411,79 @@ void main() {
       receiver.associations!.items.single.links.map((e) => e.vodId),
       containsAll([urlVodId, colonVodId]),
     );
+  });
+
+  test('P0-02 合法远程源但 sources[].id 为本机路径时，导入、导出与 WebDAV PUT 全部阻断', () async {
+    const validApi = 'https://api.example.org/api.php/provide/vod';
+    const validApi2 = 'https://api2.example.org/api.php/provide/vod';
+    final now = DateTime.utc(2026, 12, 30);
+
+    // 1) 即使本地仓库已有带本机路径 ID 的脏源，导出与 WebDAV 上传也绝不带出。
+    final dirty = _backup();
+    await dirty.sourceRepository.addSource(
+      VideoSource(
+        id: r'D:\Movies\private-source-id.mp4',
+        name: '脏ID远程源',
+        url: validApi,
+        createdAt: now,
+      ),
+    );
+    await dirty.sourceRepository.addSource(
+      VideoSource(
+        id: 'clean_src',
+        name: '正常远程源',
+        url: validApi2,
+        createdAt: now,
+      ),
+    );
+    final uploads = <String>[];
+    final dav = WebDavService(
+      dnsLookup: (_) async => [InternetAddress('93.184.216.34')],
+      transport: (request) async {
+        expect(request.method, 'PUT');
+        uploads.add(utf8.decode(request.bodyBytes!));
+        return const WebDavTransportResponse(
+          statusCode: 201,
+          headers: {},
+          bodyStream: Stream<List<int>>.empty(),
+        );
+      },
+    );
+    await dav.uploadSync(connection: conn, backupService: dirty);
+    for (final text in [dirty.exportJson(now: now), uploads.single]) {
+      expect(text, contains('clean_src'));
+      expect(text, isNot(contains('private-source-id')));
+    }
+
+    // 2) 导入旧备份含本机路径/编码路径/local_media ID 的远程源时必须跳过，且不得将收藏重映射到脏源 ID。
+    final legacy = jsonEncode({
+      'format': BackupService.formatId,
+      'schemaVersion': BackupService.schemaVersion,
+      'sources': [
+        {'id': r'D:\Movies\leak1.mp4', 'name': '源1', 'url': validApi},
+        {'id': 'file%3a///C:/leak2.mp4', 'name': '源2', 'url': 'https://s2.example.org/vod'},
+        {'id': 'local_media', 'name': '源3', 'url': 'https://s3.example.org/vod'},
+        {'id': '\nremote_ctrl', 'name': '源4', 'url': 'https://s4.example.org/vod'},
+        {'id': 'ok_src', 'name': '好源', 'url': validApi2},
+      ],
+      'favorites': [
+        FavoriteEntry(
+          sourceId: r'D:\Movies\leak1.mp4',
+          sourceName: '源1',
+          vodId: '100',
+          vodName: '关联脏源',
+          addedAt: now,
+        ).toJson(),
+      ],
+    });
+    SharedPreferences.setMockInitialValues({});
+    final cleanReceiver = _backup();
+    final report = await cleanReceiver.importJson(legacy);
+    expect(report.sourcesAdded, 1);
+    expect(report.sourcesSkipped, 4);
+    expect(report.favoritesMerged, 0);
+    expect(cleanReceiver.sourceRepository.sources.single.id, 'ok_src');
+    expect(cleanReceiver.exportJson(now: now), isNot(contains('leak')));
+    expect(cleanReceiver.exportJson(now: now), isNot(contains('remote_ctrl')));
   });
 }

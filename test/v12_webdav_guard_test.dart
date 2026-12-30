@@ -102,6 +102,14 @@ class _Headers extends Fake implements HttpHeaders {
   void set(String name, Object value, {bool preserveHeaderCase = false}) {}
 }
 
+class _FakeSocket extends Fake implements Socket {
+  bool destroyed = false;
+  @override
+  void destroy() {
+    destroyed = true;
+  }
+}
+
 // 使用 Dart 原生客户端。真实 TCP 只访问用例内绑定的回环端口。
 class _NativeIo extends HttpOverrides {}
 
@@ -989,7 +997,17 @@ void main() {
     await r2.drain<void>();
     expect(r2.statusCode, HttpStatus.badGateway);
 
-    // 3) P1-D：带 Range: bytes=0- 收到 bytes 0-14/* 后自动回退无 Range 的 GET 并返回 200，且空行/注释后子清单仍带 .m3u8。
+    // 3) P2-01：带 Range: bytes=0- 收到明确已知总长的半截 206（bytes 0-14/100）必须直接 502，不得回退重试。
+    mode = 'no_range_truncated_206';
+    calls.clear();
+    final q2b = await client.getUrl(relay.uri);
+    q2b.headers.set('Range', 'bytes=0-');
+    final r2b = await q2b.close();
+    await r2b.drain<void>();
+    expect(r2b.statusCode, HttpStatus.badGateway);
+    expect(calls, hasLength(1));
+
+    // 4) P1-D / P2-01：带 Range: bytes=0- 收到未知总长 bytes 0-14/* 后自动回退一次无 Range 的 GET 并返回 200，且空行/注释后子清单仍带 .m3u8。
     mode = 'star_total_206';
     calls.clear();
     final q3 = await client.getUrl(relay.uri);
@@ -1006,8 +1024,9 @@ void main() {
     expect(subUrl.path, endsWith('.m3u8'));
   });
 
-  test('P1-E 下游提前断开立即触发上游 onClose 回收，无需苦等 15 秒超时', () async {
+  test('P1-E / P2-02 下游提前断开立即触发上游 onClose 回收且全生命周期仅关闭 1 次', () async {
     final upstreamClosed = Completer<void>();
+    var closeCalls = 0;
     final streamCtrl = StreamController<List<int>>();
     addTearDown(() => streamCtrl.close());
     final service = WebDavService(
@@ -1020,6 +1039,7 @@ void main() {
           contentLength: 1024 * 1024,
           bodyStream: streamCtrl.stream,
           onClose: () {
+            closeCalls++;
             if (!upstreamClosed.isCompleted) upstreamClosed.complete();
             if (!streamCtrl.isClosed) unawaited(streamCtrl.close());
           },
@@ -1058,10 +1078,12 @@ void main() {
 
     await upstreamClosed.future.timeout(const Duration(seconds: 3));
     feeder.cancel();
-    expect(upstreamClosed.isCompleted, isTrue);
+    // 等待 _sendWithRedirects finally 全部收尾后，验证 onClose 严格只被调用 1 次（零重复关闭）。
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(closeCalls, 1);
   });
 
-  test('P2-A 第 3 次重连 open() 等待期内核报错不被 _retrying 吞掉，收尾立即释放转发器', () async {
+  test('P2-A / P1-01 第 3 次重连 open() 报错与短暂 playing=true 后报错均交接释放转发器', () async {
     final service = WebDavService(
       dnsLookup: _public,
       transport: (req) async => _reply(200),
@@ -1101,5 +1123,171 @@ void main() {
     expect(player.hasPlaybackError, isTrue);
     expect(player.statusText, contains('tcp reset during attempt 3'));
     expect(relay.isClosed, isTrue);
+
+    // P1-01：第 3 次重连期间先 playing=true 再报错，finally 交接给 _pendingPlayingError，随后 playing=false 立刻释放转发器。
+    final relay2 = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay2.close);
+    expect(
+      await player.openRemoteStream(
+        target.uri.toString(),
+        allowLan: false,
+        webDavRelay: relay2,
+      ),
+      isTrue,
+    );
+    await player.debugTriggerReconnect('drop-a', onOpen: () async {});
+    await player.debugTriggerReconnect('drop-b', onOpen: () async {});
+    await player.debugTriggerReconnect(
+      'drop-c',
+      onOpen: () async {
+        player.debugEmitPlaying(true);
+        player.debugEmitError('transient error while playing');
+      },
+    );
+    expect(player.isPlaying, isTrue);
+    expect(relay2.isClosed, isFalse);
+    player.debugEmitPlaying(false);
+    await Future<void>.delayed(Duration.zero);
+    expect(player.hasPlaybackError, isTrue);
+    expect(player.statusText, contains('transient error while playing'));
+    expect(relay2.isClosed, isTrue);
+  });
+
+  testWidgets('P1-02 / P2-B HTTPS 双栈 IPv6 TLS 握手卡死 3 秒后切 IPv4 并销毁迟到 SecureSocket', (tester) async {
+    const httpsNas = WebDavConnection(
+      id: 'tls',
+      name: 'TLS NAS',
+      url: 'https://nas.example.org/dav',
+      username: 'name',
+      password: 'private-password',
+    );
+    var now = DateTime.utc(2026);
+    final dialed = <String>[];
+    final tlsHosts = <String>[];
+    final ipv6Tcp = _FakeSocket();
+    final lateTlsSocket = _FakeSocket();
+    final tlsCompleter = Completer<Socket>();
+    final service = WebDavService(
+      now: () => now,
+      dnsLookup: (_) async => [
+        InternetAddress('2001:db8::1'),
+        InternetAddress('93.184.216.34'),
+      ],
+      httpClientFactory: () => _NativeIo().createHttpClient(null),
+      connect: (address, port) async {
+        dialed.add('${address.address}:$port');
+        if (address.type == InternetAddressType.IPv6) {
+          return ConnectionTask.fromSocket(Future.value(ipv6Tcp), () {});
+        }
+        throw const SocketException('ipv4 tls fallback reached');
+      },
+      secureSocket: (socket, host) {
+        tlsHosts.add(host);
+        return tlsCompleter.future;
+      },
+    );
+
+    final checked = expectLater(
+      service.getText(httpsNas, '/file'),
+      throwsA(
+        isA<WebDavException>()
+            .having((e) => e.message, '切到IPv4', contains('ipv4 tls fallback reached')),
+      ),
+    );
+    await tester.pump();
+    expect(dialed, ['2001:db8::1:443']);
+    expect(tlsHosts, ['nas.example.org']);
+    // TCP 立即成功但 TLS 卡住：3 秒单地址预算到期后应销毁原 TCP、切换到 IPv4，且迟到 SecureSocket 也被销毁。
+    now = now.add(const Duration(seconds: 3));
+    await tester.pump(const Duration(seconds: 3));
+    expect(ipv6Tcp.destroyed, isTrue);
+    expect(dialed, ['2001:db8::1:443', '93.184.216.34:443']);
+    tlsCompleter.complete(lateTlsSocket);
+    await tester.pump();
+    expect(lateTlsSocket.destroyed, isTrue);
+    await checked;
+
+    // 明确的证书校验失败必须立即终止，不得回退尝试下一个候选地址。
+    final certDialed = <String>[];
+    final certService = WebDavService(
+      dnsLookup: (_) async => [
+        InternetAddress('2001:db8::1'),
+        InternetAddress('93.184.216.34'),
+      ],
+      httpClientFactory: () => _NativeIo().createHttpClient(null),
+      connect: (address, port) async {
+        certDialed.add('${address.address}:$port');
+        return ConnectionTask.fromSocket(Future.value(_FakeSocket()), () {});
+      },
+      secureSocket: (socket, host) async =>
+          throw const HandshakeException('CERTIFICATE_VERIFY_FAILED'),
+    );
+    await expectLater(
+      certService.getText(httpsNas, '/file'),
+      throwsA(
+        isA<WebDavException>().having((e) => e.message, '证书失败', contains('证书')),
+      ),
+    );
+    expect(certDialed, ['2001:db8::1:443']);
+  });
+
+  test('P1-E 并发请求超过 16 路上限返回 503，释放后恢复 200', () async {
+    final gates = <Completer<void>>[];
+    var holdRequests = true;
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (req) async {
+        if (req.method == 'HEAD') return _reply(200);
+        if (holdRequests) {
+          final gate = Completer<void>();
+          gates.add(gate);
+          await gate.future;
+        }
+        return _reply(200, body: 'ok');
+      },
+    );
+    final target = await service.resolvePlaybackTarget(_nas, _movie);
+    final relay = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay.close);
+
+    final client = _NativeIo().createHttpClient(null)
+      ..maxConnectionsPerHost = 32
+      ..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+
+    final inflight = <Future<HttpClientResponse>>[];
+    for (var i = 0; i < WebDavPlaybackRelay.maxConcurrentRequests; i++) {
+      inflight.add(client.getUrl(relay.uri).then((q) => q.close()));
+    }
+    while (gates.length < WebDavPlaybackRelay.maxConcurrentRequests) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+
+    // 第 17 个并发请求应立即被限流返回 503。
+    final overflow = await (await client.getUrl(relay.uri)).close();
+    await overflow.drain<void>();
+    expect(overflow.statusCode, HttpStatus.serviceUnavailable);
+
+    // 释放所有占槽请求后恢复正常 200。
+    holdRequests = false;
+    for (final g in gates) {
+      g.complete();
+    }
+    for (final f in inflight) {
+      final res = await f;
+      expect(res.statusCode, 200);
+      await res.drain<void>();
+    }
+    final recovered = await (await client.getUrl(relay.uri)).close();
+    expect(recovered.statusCode, 200);
+    expect(await utf8.decoder.bind(recovered).join(), 'ok');
   });
 }

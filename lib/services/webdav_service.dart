@@ -99,11 +99,16 @@ class WebDavService {
     WebDavTransport? transport,
     DateTime Function()? now,
     Future<ConnectionTask<Socket>> Function(InternetAddress, int)? connect,
+    Future<Socket> Function(Socket, String)? secureSocket,
   })  : _dnsLookup = dnsLookup ?? InternetAddress.lookup,
         _httpClientFactory = httpClientFactory ?? HttpClient.new,
         _now = now ?? DateTime.now,
         _connect = connect ?? Socket.startConnect,
+        _secureSocket = secureSocket ?? _defaultSecureSocket,
         _transport = transport;
+
+  static Future<Socket> _defaultSecureSocket(Socket socket, String host) =>
+      SecureSocket.secure(socket, host: host);
 
   static const Duration defaultTimeout = Duration(seconds: 15);
   static const int maxRedirects = 5;
@@ -117,6 +122,7 @@ class WebDavService {
   final WebDavTransport? _transport;
   final DateTime Function() _now;
   final Future<ConnectionTask<Socket>> Function(InternetAddress, int) _connect;
+  final Future<Socket> Function(Socket, String) _secureSocket;
 
   /// 计算标准规范化有效端口（http → 80，https → 443）。
   static int effectivePort(Uri uri) {
@@ -881,6 +887,7 @@ class WebDavService {
       );
 
       WebDavTransportResponse? transportRes;
+      FutureOr<void> Function()? closeOnce;
       try {
         if (_transport != null) {
           var expired = false;
@@ -894,6 +901,22 @@ class WebDavService {
         } else {
           transportRes = await _sendViaDartHttpClient(
             requestModel, resolvedAddresses, verifyLiveAccess, remaining, relay,
+          );
+        }
+        final rawClose = transportRes.onClose;
+        if (rawClose != null) {
+          var closed = false;
+          closeOnce = () {
+            if (closed) return null;
+            closed = true;
+            return rawClose();
+          };
+          transportRes = WebDavTransportResponse(
+            statusCode: transportRes.statusCode,
+            headers: transportRes.headers,
+            bodyStream: transportRes.bodyStream,
+            contentLength: transportRes.contentLength,
+            onClose: closeOnce,
           );
         }
         verifyLiveAccess();
@@ -1017,9 +1040,9 @@ class WebDavService {
           secrets: secrets,
         );
       } finally {
-        if (transportRes?.onClose != null) {
+        if (closeOnce != null) {
           try {
-            await transportRes!.onClose!();
+            await closeOnce();
           } catch (_) {}
         }
       }
@@ -1205,10 +1228,40 @@ class WebDavService {
         final attemptTimeout = isLast || budget <= _pinnedSingleAttemptTimeout
             ? budget
             : _pinnedSingleAttemptTimeout;
+        final attemptDeadline = _now().add(attemptTimeout);
+        Duration attemptLeft() {
+          final left = attemptDeadline.difference(_now());
+          if (left <= Duration.zero) {
+            throw TimeoutException('WebDAV single-address connect');
+          }
+          return left;
+        }
+
         ConnectionTask<Socket>? attemptTask;
         Socket? attemptSocket;
+        var attemptTimedOut = false;
         try {
-          attemptTask = await _connect(address, effectivePort(uri));
+          final startFuture = _connect(address, effectivePort(uri));
+          unawaited(
+            startFuture.then(
+              (t) {
+                if (cancelled || attemptTimedOut) {
+                  t.cancel();
+                  unawaited(
+                    t.socket.then((s) => s.destroy(), onError: (_) {}),
+                  );
+                }
+              },
+              onError: (_) {},
+            ),
+          );
+          attemptTask = await startFuture.timeout(
+            attemptLeft(),
+            onTimeout: () {
+              attemptTimedOut = true;
+              throw TimeoutException('WebDAV single-address startConnect');
+            },
+          );
           task = attemptTask;
           if (cancelled) {
             attemptTask.cancel();
@@ -1218,8 +1271,9 @@ class WebDavService {
             throw const SocketException('cancelled');
           }
           attemptSocket = await attemptTask.socket.timeout(
-            attemptTimeout,
+            attemptLeft(),
             onTimeout: () {
+              attemptTimedOut = true;
               attemptTask!.cancel();
               unawaited(
                 attemptTask.socket.then((s) => s.destroy(), onError: (_) {}),
@@ -1231,14 +1285,35 @@ class WebDavService {
           if (cancelled) throw const SocketException('cancelled');
           verifyLiveAccess();
           if (uri.scheme == 'https') {
-            final secure = await SecureSocket.secure(
-              attemptSocket,
-              host: uri.host,
+            final tlsFuture = _secureSocket(attemptSocket, uri.host);
+            unawaited(
+              tlsFuture.then(
+                (s) {
+                  if (cancelled || attemptTimedOut) s.destroy();
+                },
+                onError: (_) {},
+              ),
+            );
+            final secure = await tlsFuture.timeout(
+              attemptLeft(),
+              onTimeout: () {
+                attemptTimedOut = true;
+                attemptSocket?.destroy();
+                throw TimeoutException('WebDAV single-address TLS handshake');
+              },
             );
             connected = secure;
             if (cancelled) {
               secure.destroy();
+              if (identical(connected, secure)) connected = null;
               throw const SocketException('cancelled');
+            }
+            try {
+              verifyLiveAccess();
+            } catch (_) {
+              secure.destroy();
+              if (identical(connected, secure)) connected = null;
+              rethrow;
             }
             return secure;
           }

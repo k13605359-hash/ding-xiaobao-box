@@ -97,6 +97,7 @@ class BackupService {
         'appVersion': AppMeta.appVersion,
         'exportedAt': (now ?? DateTime.now()).toIso8601String(),
         'sources': sourceRepository.sources
+            .where((s) => !_isUnsafeSourceId(s.id))
             .map((s) => s.toBackupJson())
             .toList(),
         'favorites': favorites.items
@@ -258,10 +259,12 @@ class BackupService {
       for (final item in rawSources) {
         final source = _validateSource(item);
         if (source == null) {
-          if (item is Map && item['type'] == 'm3uPlaylist') {
-            final obsoleteId = item['id']?.toString().trim() ?? '';
-            if (obsoleteId.isNotEmpty) {
-              excludedSourceIds.add(obsoleteId);
+          if (item is Map) {
+            final rejectedId = item['id']?.toString().trim() ?? '';
+            if (rejectedId.isNotEmpty &&
+                (item['type'] == 'm3uPlaylist' ||
+                    _isUnsafeSourceId(item['id']?.toString() ?? ''))) {
+              excludedSourceIds.add(rejectedId);
             }
           }
           skipped += 1;
@@ -272,6 +275,11 @@ class BackupService {
         // 若本地已有相同规范化地址的源，则复用本地源并重映射该源的历史/收藏，避免跨设备重复导入。
         final existingByUrl = sourceRepository.findByNormalizedUrl(source.url);
         if (existingByUrl != null) {
+          if (_isUnsafeSourceId(existingByUrl.id)) {
+            excludedSourceIds.add(source.id);
+            skipped += 1;
+            continue;
+          }
           if (existingByUrl.id != source.id) {
             sourceIdRemap[source.id] = existingByUrl.id;
           }
@@ -327,13 +335,14 @@ class BackupService {
       await settings.setActiveSourceId(sourceRepository.sources.first.id);
     }
 
-    // 2) 收藏 / 历史：隔离冲突源与淘汰旧源，并应用源 ID 重映射后合并。
-    final rawFavs = favorites.decodeList(json['favorites']);
+    // 2) 收藏 / 历史：隔离冲突源与淘汰旧源，并在模型 trim 前先过滤原始控制字符与本机路径，再应用源 ID 重映射合并。
+    final rawFavs = favorites.decodeList(_stripUnsafeRawEntries(json['favorites']));
     final mappedFavs = <FavoriteEntry>[];
     for (final fav in rawFavs) {
       if (_isLocalEntry(fav.sourceId, fav.vodId)) continue;
       if (excludedSourceIds.contains(fav.sourceId)) continue;
       final mappedId = sourceIdRemap[fav.sourceId] ?? fav.sourceId;
+      if (_isLocalEntry(mappedId, fav.vodId)) continue;
       if (mappedId == fav.sourceId) {
         mappedFavs.add(fav);
       } else {
@@ -355,12 +364,13 @@ class BackupService {
     }
     final favoritesMerged = await favorites.mergeImported(mappedFavs);
 
-    final rawHist = history.decodeList(json['history']);
+    final rawHist = history.decodeList(_stripUnsafeRawEntries(json['history']));
     final mappedHist = <WatchHistoryEntry>[];
     for (final h in rawHist) {
       if (_isLocalEntry(h.sourceId, h.vodId)) continue;
       if (excludedSourceIds.contains(h.sourceId)) continue;
       final mappedId = sourceIdRemap[h.sourceId] ?? h.sourceId;
+      if (_isLocalEntry(mappedId, h.vodId)) continue;
       if (mappedId == h.sourceId) {
         mappedHist.add(h);
       } else {
@@ -396,12 +406,13 @@ class BackupService {
     var followsMerged = 0;
     final followRepo = follows;
     if (followRepo != null) {
-      final rawFollows = followRepo.decodeList(json['follows']);
+      final rawFollows = followRepo.decodeList(_stripUnsafeRawEntries(json['follows']));
       final mappedFollows = <FollowEntry>[];
       for (final item in rawFollows) {
         if (_isLocalEntry(item.sourceId, item.vodId)) continue;
         if (excludedSourceIds.contains(item.sourceId)) continue;
         final mappedId = sourceIdRemap[item.sourceId] ?? item.sourceId;
+        if (_isLocalEntry(mappedId, item.vodId)) continue;
         if (mappedId == item.sourceId) {
           mappedFollows.add(item);
         } else {
@@ -432,13 +443,14 @@ class BackupService {
     var associationsMerged = 0;
     final assocRepo = associations;
     if (assocRepo != null) {
-      final rawAssoc = assocRepo.decodeList(json['associations']);
+      final rawAssoc = assocRepo.decodeList(_stripUnsafeRawAssociations(json['associations']));
       final mappedAssoc = <SourceAssociation>[];
       for (final assoc in _portableAssociations(rawAssoc)) {
         final links = <SourceAssociationLink>[];
         for (final link in assoc.links) {
           if (excludedSourceIds.contains(link.sourceId)) continue;
           final mappedId = sourceIdRemap[link.sourceId] ?? link.sourceId;
+          if (_isLocalEntry(mappedId, link.vodId)) continue;
           links.add(
             SourceAssociationLink(
               sourceId: mappedId,
@@ -528,14 +540,18 @@ class BackupService {
     }
   }
 
-  /// 铁律 C：本地播放路径与本地媒体记录绝不导出进 JSON 备份，导入时一律拒绝。
-  static bool _isLocalEntry(String sourceId, String vodId) {
-    final sid = sourceId.trim().toLowerCase();
-    if (sid == 'local' ||
+  static bool _isUnsafeSourceId(String raw) {
+    final sid = raw.trim().toLowerCase();
+    return sid == 'local' ||
         sid == 'local_media' ||
         sid.startsWith('local:') ||
         !_portableText(sid) ||
-        _looksLikeLocalPathId(sourceId)) {
+        _looksLikeLocalPathId(raw);
+  }
+
+  /// 铁律 C：本地播放路径与本地媒体记录绝不导出进 JSON 备份，导入时一律拒绝。
+  static bool _isLocalEntry(String sourceId, String vodId) {
+    if (_isUnsafeSourceId(sourceId)) {
       return true;
     }
     return _looksLikeLocalPathId(vodId);
@@ -599,12 +615,50 @@ class BackupService {
     return false;
   }
 
+  static Object? _stripUnsafeRawEntries(Object? raw) {
+    if (raw is! List) return raw;
+    return [
+      for (final item in raw)
+        if (item is Map &&
+            !_isUnsafeSourceId(item['sourceId']?.toString() ?? '') &&
+            !_looksLikeLocalPathId(item['vodId']?.toString() ?? ''))
+          item,
+    ];
+  }
+
+  static Object? _stripUnsafeRawAssociations(Object? raw) {
+    if (raw is! List) return raw;
+    final cleaned = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final copy = Map<String, dynamic>.from(item);
+      final rawLinks = copy['links'];
+      if (rawLinks is List) {
+        copy['links'] = [
+          for (final link in rawLinks)
+            if (link is Map &&
+                !_isUnsafeSourceId(link['sourceId']?.toString() ?? '') &&
+                !_looksLikeLocalPathId(link['vodId']?.toString() ?? ''))
+              link,
+        ];
+      }
+      cleaned.add(copy);
+    }
+    return cleaned;
+  }
+
   static VideoSource? _validateSource(Object? item) {
     if (item is! Map) return null;
     final map = Map<String, dynamic>.from(item);
+    final rawId = map['id']?.toString() ?? '';
+    if (_isUnsafeSourceId(rawId)) return null;
     final source = VideoSource.tryFromJson(map);
     if (source == null) return null;
-    if (source.id.trim().isEmpty || source.id.length > 128) return null;
+    if (source.id.trim().isEmpty ||
+        source.id.length > 128 ||
+        _isUnsafeSourceId(source.id)) {
+      return null;
+    }
     var name = source.name.trim();
     if (name.isEmpty) return null;
     if (name.characters.length > 100) {
