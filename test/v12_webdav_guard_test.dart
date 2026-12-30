@@ -1080,8 +1080,8 @@ void main() {
 
     await upstreamClosed.future.timeout(const Duration(seconds: 3));
     feeder.cancel();
-    // 等待 _sendWithRedirects finally 全部收尾后，验证 onClose 严格只被调用 1 次（零重复关闭）。
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    // 确定性等待 _serve 与 _sendWithRedirects finally 全部收尾后，验证 onClose 严格只被调用 1 次。
+    await relay.waitUntilIdleForTest().timeout(const Duration(seconds: 3));
     expect(closeCalls, 1);
   });
 
@@ -1157,6 +1157,38 @@ void main() {
     expect(player.hasPlaybackError, isTrue);
     expect(player.statusText, contains('transient error while playing'));
     expect(relay2.isClosed, isTrue);
+
+    // P1-05：第 3 次重连期间先 playing=true 再由 open() 自身抛异常，finally 同样交接，随后 playing=false 立刻释放转发器。
+    final relay3 = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay3.close);
+    expect(
+      await player.openRemoteStream(
+        target.uri.toString(),
+        allowLan: false,
+        webDavRelay: relay3,
+      ),
+      isTrue,
+    );
+    await player.debugTriggerReconnect('drop-x', onOpen: () async {});
+    await player.debugTriggerReconnect('drop-y', onOpen: () async {});
+    await player.debugTriggerReconnect(
+      'drop-z',
+      onOpen: () async {
+        player.debugEmitPlaying(true);
+        throw StateError('attempt 3 open failed');
+      },
+    );
+    expect(player.isPlaying, isTrue);
+    expect(relay3.isClosed, isFalse);
+    player.debugEmitPlaying(false);
+    await Future<void>.delayed(Duration.zero);
+    expect(player.hasPlaybackError, isTrue);
+    expect(player.statusText, contains('attempt 3 open failed'));
+    expect(relay3.isClosed, isTrue);
   });
 
   testWidgets('P1-02 / P2-B HTTPS 双栈 IPv6 TLS 握手卡死 3 秒后切 IPv4 并销毁迟到 SecureSocket', (tester) async {

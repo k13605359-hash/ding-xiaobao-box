@@ -505,4 +505,49 @@ void main() {
     expect(native.properties[_demuxer], contains('httpproxy'));
     expect(native.properties[_demuxer], isNot(contains('file')));
   });
+
+  test('P1-04 代理属性写入途中停播失败，立即中止剩余属性下发并在停播成功后可恢复', () async {
+    expect(await player.openRemoteStream(_remote, allowLan: false), isTrue);
+    native.writes.clear();
+
+    // 卡住第 1 项属性 http-proxy 的写入。
+    final firstWriteEntered = Completer<void>();
+    final releaseFirstWrite = Completer<void>();
+    native.beforeWrite = (name, value) async {
+      if (name == 'http-proxy' && !firstWriteEntered.isCompleted) {
+        firstWriteEntered.complete();
+        await releaseFirstWrite.future;
+      }
+    };
+
+    NetworkProxyRuntime.apply(_proxy);
+    final applying = player.applyNetworkProxy();
+    await firstWriteEntered.future;
+
+    // 写入途中触发 stop() 且原生停播抛错（_nativeStopRequired 置为 true）。
+    native.stopFails = true;
+    await player.stop();
+    expect(native.stops, 1);
+
+    // 放行第 1 项写入后，剩余 stream-lavf-o / demuxer-lavf-o / http-header-fields 必须零下发。
+    native.beforeWrite = null;
+    releaseFirstWrite.complete();
+    expect(await applying, isFalse);
+    expect(native.writes, hasLength(1));
+    expect(native.writes.single.$1, 'http-proxy');
+    expect(player.nativeWhitelistModeForTest, 'unknown');
+
+    // 重新停播成功后恢复正常代理写入。
+    native.stopFails = false;
+    await player.stop();
+    expect(native.stops, 2);
+    native.writes.clear();
+    expect(await player.applyNetworkProxy(), isTrue);
+    expect(native.writes.map((e) => e.$1), [
+      'http-proxy',
+      'stream-lavf-o',
+      'demuxer-lavf-o',
+      'http-header-fields',
+    ]);
+  });
 }

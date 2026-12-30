@@ -1594,6 +1594,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final lastPosition = player?.state.position ?? _position;
     final knownDuration = player?.state.duration ?? _duration;
     var openDispatched = false;
+    String? caughtError;
 
     try {
       _hasPlaybackError = true;
@@ -1757,14 +1758,18 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
     } catch (e) {
       if (!_disposed && generation == _openGeneration) {
+        final safe = LogSanitizer.sanitize(e.toString());
+        caughtError = safe;
         _hasPlaybackError = true;
-        _statusText = '重连失败：${LogSanitizer.sanitize(e.toString())}';
+        _statusText = '重连失败：$safe';
         notifyListeners();
       }
     } finally {
       String? retryErr;
+      var hadStreamErr = false;
       if (retryToken == _retryToken) {
-        retryErr = _pendingRetryError;
+        hadStreamErr = _pendingRetryError != null;
+        retryErr = _pendingRetryError ?? caughtError;
         _pendingRetryError = null;
         _retrying = false;
       }
@@ -1774,11 +1779,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           generation == _openGeneration &&
           _activeCleanUrl == activeUrl;
       if (sameStream && retryErr != null && _isPlaying) {
-        // 重连收尾瞬间若内核短暂处于 playing=true，交接给 _pendingPlayingError，
-        // 沿用首播机制：一旦紧接着 playing 翻转为 false 立刻结算（耗尽则释放转发器）。
+        // 重连收尾瞬间若内核短暂处于 playing=true（无论源自 stream.error 或 open() 抛错），
+        // 统一交接给 _pendingPlayingError，沿用首播机制：一旦 playing 翻转为 false 立刻结算并释放转发器。
         _pendingPlayingError = retryErr;
       } else if (sameStream && !_isPlaying) {
-        if (retryErr != null) {
+        if (hadStreamErr && retryErr != null) {
           _hasPlaybackError = true;
           _statusText = '播放异常：$retryErr';
           notifyListeners();
@@ -2413,6 +2418,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       } catch (_) {
         ok = false;
       }
+      if (_nativeStopRequired) {
+        _nativeWhitelistMode = _NativeWhitelistMode.unknown;
+        return unstoppedBlocked(liveRes);
+      }
       final postStreamExpired = isPostWriteExpired(liveRes);
       if (isProxyStale() || postStreamExpired) {
         return staleResult(liveRes, streamExpired: postStreamExpired);
@@ -2515,6 +2524,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           targetUri: targetUri,
           resolution: liveRes,
         );
+      }
+      if (_nativeStopRequired) {
+        _nativeWhitelistMode = _NativeWhitelistMode.unknown;
+        return unstoppedBlocked(liveRes);
       }
       final postStreamExpired = isPostWriteExpired(liveRes);
       if (isProxyStale() || postStreamExpired) {
@@ -3210,11 +3223,17 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     };
     var ok = true;
     for (final entry in options.entries) {
+      // P1-04：四项属性异步写入之间逐项复核停播状态与本地态，停播失败立即中止剩余写入。
+      if (_nativeStopRequired || (!localOnly && _isLocalPlayback)) {
+        return false;
+      }
       if (!await _writeNativeProperty(entry.key, entry.value, platform: platform)) {
         ok = false;
       }
     }
-    if (!ok) return false;
+    if (!ok || _nativeStopRequired || (!localOnly && _isLocalPlayback)) {
+      return false;
+    }
     final read = platform != null
         ? (String name) => platform.getProperty(name)
         : nativePropertyReadHookForTest;

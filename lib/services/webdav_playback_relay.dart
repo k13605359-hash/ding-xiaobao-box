@@ -32,9 +32,18 @@ final class WebDavPlaybackRelay {
   final _routes = <String, _MediaRoute>{};
   final _registered = <_MediaRoute, Uri>{};
   final _clients = <HttpClient>{};
+  final _idleWaiters = <Completer<void>>[];
   int _activeRequests = 0;
   bool _closed = false;
   bool get isClosed => _closed;
+
+  /// 测试辅助：等待当前所有在途转发请求（含 `_sendWithRedirects` finally）彻底收尾。
+  Future<void> waitUntilIdleForTest() {
+    if (_activeRequests == 0) return Future<void>.value();
+    final waiter = Completer<void>();
+    _idleWaiters.add(waiter);
+    return waiter.future;
+  }
 
   void close() {
     if (_closed) return;
@@ -436,6 +445,13 @@ final class WebDavPlaybackRelay {
     } finally {
       if (counted) {
         _activeRequests -= 1;
+        if (_activeRequests == 0 && _idleWaiters.isNotEmpty) {
+          final waiters = List<Completer<void>>.of(_idleWaiters);
+          _idleWaiters.clear();
+          for (final w in waiters) {
+            if (!w.isCompleted) w.complete();
+          }
+        }
       }
       try {
         await response.close();

@@ -486,13 +486,16 @@ void main() {
     expect(cleanReceiver.exportJson(now: now), isNot(contains('leak')));
     expect(cleanReceiver.exportJson(now: now), isNot(contains('remote_ctrl')));
 
-    // 3) R3-P2-02：非 List（JSON 字符串）集合在 decodeList/trim 前同样执行原始控制字符拦截；
-    //    接收端已有同 URL 脏源 ID 时拒绝将导入记录重映射到脏源。
+    // 3) R3-P2-02 + P2-03：JSON 字符串集合混入合法/脏记录、非 List 的 links、
+    //    接收端已有同 URL 脏源 ID 拒绝重映射，以及数组/Map 畸形 ID 拦截且保留合法字符串与数字 ID。
     final stringEncodedPayload = jsonEncode({
       'format': BackupService.formatId,
       'schemaVersion': BackupService.schemaVersion,
       'sources': [
         {'id': 'clean_import', 'name': '正常导入源', 'url': validApi},
+        {'id': ['/storage/emulated/0/private.mp4'], 'name': '数组ID源', 'url': 'https://arr.example.org/vod'},
+        {'id': {'path': '/etc/passwd'}, 'name': '对象ID源', 'url': 'https://map.example.org/vod'},
+        {'id': 202601, 'name': '数字ID合法源', 'url': 'https://num.example.org/vod'},
       ],
       'favorites': jsonEncode([
         {
@@ -509,6 +512,47 @@ void main() {
           'vodName': '同URL脏源重映射测试',
           'addedAt': now.toIso8601String(),
         },
+        {
+          'sourceId': '202601',
+          'sourceName': '数字ID合法源',
+          'vodId': ['/storage/emulated/0/secret.mp4'],
+          'vodName': '数组vodId绕过',
+          'addedAt': now.toIso8601String(),
+        },
+        {
+          'sourceId': 202601,
+          'sourceName': '数字ID合法源',
+          'vodId': 9001,
+          'vodName': '合法标量数字ID',
+          'addedAt': now.toIso8601String(),
+        },
+      ]),
+      'associations': jsonEncode([
+        {
+          'titleKey': 'nonlist',
+          'displayName': '非数组links',
+          'updatedAt': now.toIso8601String(),
+          'links': 'not-a-list',
+        },
+        {
+          'titleKey': 'mixed',
+          'displayName': '混合标量与畸形关联',
+          'updatedAt': now.toIso8601String(),
+          'links': [
+            {
+              'sourceId': [r'C:\Users\me\secret.mp4'],
+              'sourceName': '坏链接',
+              'vodId': '88',
+              'vodName': '坏链接',
+            },
+            {
+              'sourceId': '202601',
+              'sourceName': '数字ID合法源',
+              'vodId': '9001',
+              'vodName': '合法链接',
+            },
+          ],
+        },
       ]),
     });
     SharedPreferences.setMockInitialValues({});
@@ -522,9 +566,19 @@ void main() {
       ),
     );
     final r3Report = await dirtyHost.importJson(stringEncodedPayload);
-    expect(r3Report.sourcesAdded, 0);
-    expect(r3Report.sourcesSkipped, 1);
-    expect(r3Report.favoritesMerged, 0);
-    expect(dirtyHost.favorites.items, isEmpty);
+    expect(r3Report.sourcesAdded, 1);
+    expect(r3Report.sourcesSkipped, 3);
+    expect(r3Report.favoritesMerged, 1);
+    expect(dirtyHost.favorites.items.single.vodId, '9001');
+    expect(dirtyHost.favorites.items.single.sourceId, '202601');
+    expect(dirtyHost.associations!.items, hasLength(1));
+    expect(dirtyHost.associations!.items.single.links.single.vodId, '9001');
+    final exportedMixed = dirtyHost.exportJson(now: now);
+    expect(exportedMixed, contains('202601'));
+    expect(exportedMixed, contains('9001'));
+    expect(exportedMixed, isNot(contains('private.mp4')));
+    expect(exportedMixed, isNot(contains('passwd')));
+    expect(exportedMixed, isNot(contains('secret.mp4')));
+    expect(exportedMixed, isNot(contains('existing-dirty-id')));
   });
 }

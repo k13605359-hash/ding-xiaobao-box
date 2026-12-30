@@ -260,10 +260,12 @@ class BackupService {
         final source = _validateSource(item);
         if (source == null) {
           if (item is Map) {
-            final rejectedId = item['id']?.toString().trim() ?? '';
-            if (rejectedId.isNotEmpty &&
+            final rejectedRaw = _rawScalarId(item['id']);
+            final rejectedId = rejectedRaw?.trim() ?? '';
+            if (rejectedRaw != null &&
+                rejectedId.isNotEmpty &&
                 (item['type'] == 'm3uPlaylist' ||
-                    _isUnsafeSourceId(item['id']?.toString() ?? ''))) {
+                    _isUnsafeSourceId(rejectedRaw))) {
               excludedSourceIds.add(rejectedId);
             }
           }
@@ -628,13 +630,32 @@ class BackupService {
     return decoded is List ? decoded : const [];
   }
 
+  /// P2-03：仅接受字符串或数字形态的标量 ID，在 toString() 前直接拒绝 List / Map / bool 等非标量类型，
+  /// 防止 `["/storage/emulated/0/private.mp4"]` 变成 `[/storage/...]` 绕过路径前缀过滤。
+  static String? _rawScalarId(Object? value) {
+    if (value is String) return value;
+    if (value is num) return value.toString();
+    return null;
+  }
+
+  static bool _isOptionalString(Object? value) =>
+      value == null || value is String;
+
+  static bool _isSafeRawEntryIds(Object? rawSourceId, Object? rawVodId) {
+    final sid = _rawScalarId(rawSourceId);
+    final vid = _rawScalarId(rawVodId);
+    if (sid == null || vid == null) return false;
+    return !_isUnsafeSourceId(sid) && !_looksLikeLocalPathId(vid);
+  }
+
   static List<Object?> _stripUnsafeRawEntries(Object? raw) {
     final list = _decodeRawList(raw);
     return [
       for (final item in list)
         if (item is Map &&
-            !_isUnsafeSourceId(item['sourceId']?.toString() ?? '') &&
-            !_looksLikeLocalPathId(item['vodId']?.toString() ?? ''))
+            _isSafeRawEntryIds(item['sourceId'], item['vodId']) &&
+            _isOptionalString(item['sourceName']) &&
+            _isOptionalString(item['vodName']))
           item,
     ];
   }
@@ -644,14 +665,19 @@ class BackupService {
     final cleaned = <Map<String, dynamic>>[];
     for (final item in list) {
       if (item is! Map) continue;
+      if (!_isOptionalString(item['titleKey']) ||
+          !_isOptionalString(item['displayName'])) {
+        continue;
+      }
       final copy = Map<String, dynamic>.from(item);
       final rawLinks = copy['links'];
       copy['links'] = [
         if (rawLinks is List)
           for (final link in rawLinks)
             if (link is Map &&
-                !_isUnsafeSourceId(link['sourceId']?.toString() ?? '') &&
-                !_looksLikeLocalPathId(link['vodId']?.toString() ?? ''))
+                _isSafeRawEntryIds(link['sourceId'], link['vodId']) &&
+                _isOptionalString(link['sourceName']) &&
+                _isOptionalString(link['vodName']))
               link,
       ];
       cleaned.add(copy);
@@ -662,8 +688,9 @@ class BackupService {
   static VideoSource? _validateSource(Object? item) {
     if (item is! Map) return null;
     final map = Map<String, dynamic>.from(item);
-    final rawId = map['id']?.toString() ?? '';
-    if (_isUnsafeSourceId(rawId)) return null;
+    final rawId = _rawScalarId(map['id']);
+    if (rawId == null || _isUnsafeSourceId(rawId)) return null;
+    if (map['url'] is! String || !_isOptionalString(map['name'])) return null;
     final source = VideoSource.tryFromJson(map);
     if (source == null) return null;
     if (source.id.trim().isEmpty ||
