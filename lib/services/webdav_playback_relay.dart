@@ -234,14 +234,16 @@ final class WebDavPlaybackRelay {
         final close = upstream.onClose;
         if (close == null) return;
         unawaited(
-          response.done.then(
-            (_) {
-              if (!isFinished()) return Future<void>.sync(close);
-            },
-            onError: (_) {
-              if (!isFinished()) return Future<void>.sync(close);
-            },
-          ),
+          response.done
+              .then(
+                (_) {
+                  if (!isFinished()) return Future<void>.sync(close);
+                },
+                onError: (_) {
+                  if (!isFinished()) return Future<void>.sync(close);
+                },
+              )
+              .catchError((_) {}),
         );
       }
 

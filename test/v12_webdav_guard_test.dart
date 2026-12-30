@@ -834,7 +834,7 @@ void main() {
     expect(res.statusCode, HttpStatus.badGateway);
   });
 
-  testWidgets('P1-B 双栈 IPv6 黑洞在 3 秒单地址超时后立即切往 IPv4 并成功连接', (tester) async {
+  testWidgets('P1-B 双栈 IPv6 黑洞在 3 秒单地址超时后立即切往 IPv4 优先尝试', (tester) async {
     final dialed = <String>[];
     var ipv6Cancelled = false;
     final ipv6Pending = <Completer<Socket>>[];

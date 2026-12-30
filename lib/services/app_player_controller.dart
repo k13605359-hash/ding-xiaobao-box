@@ -1757,9 +1757,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
       }
     } finally {
-      final retryErr = _pendingRetryError;
-      _pendingRetryError = null;
+      String? retryErr;
       if (retryToken == _retryToken) {
+        retryErr = _pendingRetryError;
+        _pendingRetryError = null;
         _retrying = false;
       }
       final sameStream =
