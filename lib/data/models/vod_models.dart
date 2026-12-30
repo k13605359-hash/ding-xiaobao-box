@@ -62,6 +62,10 @@ class VodSummary {
     this.time = '',
     this.playFrom = '',
     this.vodEn = '',
+    this.vodHits = 0,
+    this.vodScore = 0.0,
+    this.vodYear = '',
+    this.vodArea = '',
   });
 
   final String id;
@@ -73,6 +77,10 @@ class VodSummary {
   final String time;
   final String playFrom;
   final String vodEn;
+  final int vodHits;
+  final double vodScore;
+  final String vodYear;
+  final String vodArea;
 }
 
 /// 影片详情与多线路选集模型。

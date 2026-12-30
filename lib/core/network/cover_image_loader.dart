@@ -5,7 +5,7 @@ import 'dart:typed_data';
 import '../security/security_guard.dart';
 import 'safe_http_client.dart';
 
-/// 封面图安全加载器（M2 二审 P1 + M3 二审 P2 加固：彻底替代 Image.network）：
+/// 封面图安全加载器（M2 二审 P1 + M3 二审 P2 加固）：
 /// - 全部请求经 SafeHttpClient（逐跳 302 校验 + DNS IP 校验 + 超时）
 /// - 单张封面硬上限 3 MB，拒绝 text/* 响应，且入缓存前强制校验常见光栅图片魔数（JPEG/PNG/WEBP/GIF/BMP/ICO）
 /// - LRU 内存缓存（总量 48 MB）+ 同 URL 并发请求合并 + 90 秒 TTL 失败负缓存
@@ -129,32 +129,54 @@ class CoverImageLoader {
       _isCurrentlyFailed(_key(url, allowLan));
 
   /// 加载封面字节；不安全、超限或失败时返回 null（绝不抛出到 UI）。
-  Future<Uint8List?> load(String url, {required bool allowLan}) {
+  /// 传入 [allowLanProvider] 后，重定向与 DNS 解析阶段实时核验最新局域网权限（P0-B）。
+  Future<Uint8List?> load(
+    String url, {
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+  }) {
+    final liveAllowLan = allowLanProvider?.call() ?? allowLan;
     final trimmed = url.trim();
     if (trimmed.isEmpty ||
-        !SecurityGuard.checkUrl(trimmed, allowLan: allowLan).allowed) {
+        !SecurityGuard.checkUrl(trimmed, allowLan: liveAllowLan).allowed) {
       return Future.value(null);
     }
-    final key = _key(trimmed, allowLan);
-    final cached = peek(trimmed, allowLan: allowLan);
+    final key = _key(trimmed, liveAllowLan);
+    final cached = peek(trimmed, allowLan: liveAllowLan);
     if (cached != null) {
       return Future.value(cached);
     }
     if (_isCurrentlyFailed(key)) {
       return Future.value(null);
     }
-    return _inflight.putIfAbsent(key, () => _fetch(key, trimmed, allowLan));
+    return _inflight.putIfAbsent(
+      key,
+      () => _fetch(key, trimmed, liveAllowLan, allowLanProvider),
+    );
   }
 
-  Future<Uint8List?> _fetch(String key, String url, bool allowLan) async {
+  Future<Uint8List?> _fetch(
+    String key,
+    String url,
+    bool allowLan,
+    bool Function()? allowLanProvider,
+  ) async {
     try {
       final res = await _httpClient.getBytes(
         url,
         allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
         timeout: coverTimeout,
         maxBytes: maxCoverBytes,
         accept: 'image/*',
       );
+      if (allowLanProvider != null && !allowLanProvider()) {
+        final recheck =
+            SecurityGuard.checkUrl(res.finalUri.toString(), allowLan: false);
+        if (!recheck.allowed) {
+          return null;
+        }
+      }
       final contentType = (res.headers['content-type'] ?? '').toLowerCase();
       if (res.bytes.isEmpty ||
           contentType.startsWith('text/') ||
@@ -164,6 +186,11 @@ class CoverImageLoader {
       }
       _store(key, res.bytes);
       return res.bytes;
+    } on SafeHttpException catch (e) {
+      if (e.blockReason != SecurityBlockReason.lanAddressBlocked) {
+        _markFailed(key);
+      }
+      return null;
     } catch (_) {
       _markFailed(key);
       return null;

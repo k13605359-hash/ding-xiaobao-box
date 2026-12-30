@@ -5,6 +5,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/network/friendly_error.dart';
 import '../../core/security/log_sanitizer.dart';
 import '../../core/security/security_guard.dart';
 import '../../data/models/video_source.dart';
@@ -26,12 +27,14 @@ class SourcesPage extends StatefulWidget {
     required this.settingsController,
     required this.vodService,
     this.openBatchImportSignal,
+    this.openSingleAddSignal,
   });
 
   final SourceRepository sourceRepository;
   final AppSettingsController settingsController;
   final VodService vodService;
   final ValueNotifier<int>? openBatchImportSignal;
+  final ValueNotifier<int>? openSingleAddSignal;
 
   @override
   State<SourcesPage> createState() => _SourcesPageState();
@@ -40,16 +43,19 @@ class SourcesPage extends StatefulWidget {
 class _SourcesPageState extends State<SourcesPage> {
   final Map<String, String> _quickTestMessages = {};
   final Set<String> _testingIds = {};
+  String? _tagFilter;
 
   @override
   void initState() {
     super.initState();
     widget.openBatchImportSignal?.addListener(_handleExternalBatchImport);
+    widget.openSingleAddSignal?.addListener(_handleExternalSingleAdd);
   }
 
   @override
   void dispose() {
     widget.openBatchImportSignal?.removeListener(_handleExternalBatchImport);
+    widget.openSingleAddSignal?.removeListener(_handleExternalSingleAdd);
     super.dispose();
   }
 
@@ -62,6 +68,15 @@ class _SourcesPageState extends State<SourcesPage> {
     });
   }
 
+  void _handleExternalSingleAdd() {
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_openEditor());
+      }
+    });
+  }
+
   Future<void> _openEditor({VideoSource? existing}) async {
     final result = await showDialog<VideoSource>(
       context: context,
@@ -69,6 +84,7 @@ class _SourcesPageState extends State<SourcesPage> {
       builder: (context) => _SourceEditorDialog(
         existing: existing,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
         vodService: widget.vodService,
       ),
     );
@@ -112,6 +128,7 @@ class _SourcesPageState extends State<SourcesPage> {
       barrierDismissible: false,
       builder: (context) => _BatchSubscriptionDialog(
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
         existingUrlKeys: widget.sourceRepository.existingUrlKeys,
         vodService: widget.vodService,
       ),
@@ -148,6 +165,7 @@ class _SourcesPageState extends State<SourcesPage> {
       final msg = await widget.vodService.testSource(
         source,
         allowLan: widget.settingsController.allowLanSources,
+        allowLanProvider: () => widget.settingsController.allowLanSources,
       );
       if (!mounted) return;
       setState(() {
@@ -158,9 +176,40 @@ class _SourcesPageState extends State<SourcesPage> {
       if (!mounted) return;
       setState(() {
         _testingIds.remove(source.id);
-        _quickTestMessages[source.id] = '检测失败：$e';
+        _quickTestMessages[source.id] = FriendlyErrorFormatter.format(e);
       });
     }
+  }
+
+  Future<void> _editTags(VideoSource source) async {
+    final controller = TextEditingController(text: source.tags.join('，'));
+    final saved = await showDialog<List<String>>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('编辑「${source.name}」标签'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: '标签（用逗号分隔，如 主力，4K，动漫）',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(
+              VideoSource.normalizeTags(controller.text.split(RegExp(r'[,，]'))),
+            ),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (saved == null) return;
+    await widget.sourceRepository.setSourceTags(source.id, saved);
   }
 
   Future<void> _confirmDelete(VideoSource source) async {
@@ -184,6 +233,11 @@ class _SourcesPageState extends State<SourcesPage> {
     if (confirmed != true) return;
     widget.vodService.clearCache(source.id);
     await widget.sourceRepository.deleteSource(source.id);
+    if (_tagFilter != null &&
+        !widget.sourceRepository.allTags.contains(_tagFilter) &&
+        mounted) {
+      setState(() => _tagFilter = null);
+    }
     if (widget.settingsController.activeSourceId == source.id) {
       final next = widget.sourceRepository.sources.isNotEmpty
           ? widget.sourceRepository.sources.first.id
@@ -201,7 +255,17 @@ class _SourcesPageState extends State<SourcesPage> {
       listenable:
           Listenable.merge([widget.sourceRepository, widget.settingsController]),
       builder: (context, _) {
-        final sources = widget.sourceRepository.sources;
+        final tags = widget.sourceRepository.allTags;
+        final activeTagFilter =
+            (_tagFilter != null && tags.contains(_tagFilter))
+                ? _tagFilter
+                : null;
+        if (_tagFilter != null && activeTagFilter == null) {
+          _tagFilter = null;
+        }
+        final sources = activeTagFilter == null
+            ? widget.sourceRepository.sources
+            : widget.sourceRepository.sourcesWithTag(activeTagFilter);
         final activeId = widget.settingsController.activeSourceId;
         final allowLan = widget.settingsController.allowLanSources;
 
@@ -260,8 +324,28 @@ class _SourcesPageState extends State<SourcesPage> {
                       ),
                     ),
                   ),
+                  if (tags.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        FilterChip(
+                          label: const Text('全部标签'),
+                          selected: _tagFilter == null,
+                          onSelected: (_) => setState(() => _tagFilter = null),
+                        ),
+                        for (final tag in tags)
+                          FilterChip(
+                            label: Text(tag),
+                            selected: _tagFilter == tag,
+                            onSelected: (_) => setState(() => _tagFilter = tag),
+                          ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 16),
-                  if (sources.isEmpty)
+                  if (widget.sourceRepository.sources.isEmpty)
                     Card(
                       child: Padding(
                         padding: const EdgeInsets.all(30),
@@ -304,6 +388,7 @@ class _SourcesPageState extends State<SourcesPage> {
                             .setActiveSourceId(source.id),
                         onTest: () => _quickTest(source),
                         onEdit: () => _openEditor(existing: source),
+                        onEditTags: () => _editTags(source),
                         onDelete: () => _confirmDelete(source),
                       ),
                       const SizedBox(height: 10),
@@ -327,6 +412,7 @@ class _SourceCard extends StatelessWidget {
     required this.onSetActive,
     required this.onTest,
     required this.onEdit,
+    required this.onEditTags,
     required this.onDelete,
   });
 
@@ -337,6 +423,7 @@ class _SourceCard extends StatelessWidget {
   final VoidCallback onSetActive;
   final VoidCallback onTest;
   final VoidCallback onEdit;
+  final VoidCallback onEditTags;
   final VoidCallback onDelete;
 
   @override
@@ -389,6 +476,12 @@ class _SourceCard extends StatelessWidget {
                     visualDensity: VisualDensity.compact,
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
+                for (final tag in source.tags)
+                  Chip(
+                    label: Text(tag),
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
               ],
             ),
             const SizedBox(height: 8),
@@ -431,6 +524,11 @@ class _SourceCard extends StatelessWidget {
                   label: const Text('编辑'),
                 ),
                 OutlinedButton.icon(
+                  onPressed: onEditTags,
+                  icon: const Icon(Icons.sell_outlined, size: 16),
+                  label: const Text('标签'),
+                ),
+                OutlinedButton.icon(
                   onPressed: onDelete,
                   icon: const Icon(Icons.delete_outline_rounded, size: 16),
                   label: const Text('删除'),
@@ -449,11 +547,13 @@ class _SourceEditorDialog extends StatefulWidget {
   const _SourceEditorDialog({
     this.existing,
     required this.allowLan,
+    required this.allowLanProvider,
     required this.vodService,
   });
 
   final VideoSource? existing;
   final bool allowLan;
+  final bool Function() allowLanProvider;
   final VodService vodService;
 
   @override
@@ -465,7 +565,11 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       TextEditingController(text: widget.existing?.name ?? '');
   late final TextEditingController _urlController =
       TextEditingController(text: widget.existing?.url ?? '');
+  final TextEditingController _jsonPasteController = TextEditingController();
 
+  bool _showJsonPasteBox = false;
+  String? _quickImportMessage;
+  bool _quickImportIsWarning = false;
   String? _validationError;
   String? _testMessage;
   bool _testing = false;
@@ -474,7 +578,68 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
   void dispose() {
     _nameController.dispose();
     _urlController.dispose();
+    _jsonPasteController.dispose();
     super.dispose();
+  }
+
+  void _applyParsedJsonText(String rawText) {
+    final trimmed = rawText.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _validationError = '请先粘贴 JSON 文本或选择本地 .json 文件。';
+        _quickImportMessage = null;
+      });
+      return;
+    }
+    try {
+      final result = SubscriptionParser.parse(
+        trimmed,
+        allowLan: widget.allowLanProvider(),
+      );
+      final first = result.candidates.first;
+      _nameController.text = first.name;
+      _urlController.text = first.url;
+      setState(() {
+        _validationError = null;
+        if (result.candidates.length == 1) {
+          _quickImportIsWarning = false;
+          _quickImportMessage = '已自动识别并填入标准源「${first.name}」。';
+        } else {
+          _quickImportIsWarning = true;
+          _quickImportMessage =
+              '检测到共 ${result.candidates.length} 个源，已填入第 1 个；如需全部导入请使用批量导入订阅。';
+        }
+      });
+    } catch (e) {
+      setState(() {
+        _quickImportMessage = null;
+        _validationError = FriendlyErrorFormatter.format(e);
+      });
+    }
+  }
+
+  Future<void> _pickLocalJsonFile() async {
+    try {
+      const group = XTypeGroup(
+        label: 'JSON / 订阅文本文件',
+        extensions: ['json', 'txt'],
+      );
+      final file = await openFile(acceptedTypeGroups: const [group]);
+      if (file == null) return;
+      final bytes = await readPickedFile(file, maxBytes: 5 * 1024 * 1024);
+      if (bytes == null) {
+        if (!mounted) return;
+        setState(() => _validationError = '所选文件超过 5 MB 安全上限。');
+        return;
+      }
+      final text = utf8.decode(bytes, allowMalformed: true);
+      if (!mounted) return;
+      _jsonPasteController.text = text;
+      _applyParsedJsonText(text);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _validationError = FriendlyErrorFormatter.format(e));
+    }
   }
 
   VideoSource? _buildDraft() {
@@ -491,7 +656,8 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       return null;
     }
     final url = _urlController.text.trim();
-    final check = SecurityGuard.checkUrl(url, allowLan: widget.allowLan);
+    final check =
+        SecurityGuard.checkUrl(url, allowLan: widget.allowLanProvider());
     if (!check.allowed) {
       setState(() => _validationError = check.message);
       return null;
@@ -504,6 +670,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       type: VideoSourceType.standardJson,
       url: url,
       createdAt: widget.existing?.createdAt ?? DateTime.now(),
+      tags: widget.existing?.tags ?? const [],
     );
   }
 
@@ -517,7 +684,8 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
     try {
       final summary = await widget.vodService.testSource(
         draft,
-        allowLan: widget.allowLan,
+        allowLan: widget.allowLanProvider(),
+        allowLanProvider: widget.allowLanProvider,
       );
       if (!mounted) return;
       setState(() {
@@ -528,7 +696,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
       if (!mounted) return;
       setState(() {
         _testing = false;
-        _testMessage = '检测失败：$e';
+        _testMessage = FriendlyErrorFormatter.format(e);
       });
     }
   }
@@ -547,6 +715,68 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _testing
+                        ? null
+                        : () => setState(
+                              () => _showJsonPasteBox = !_showJsonPasteBox,
+                            ),
+                    icon: const Icon(Icons.content_paste_go_rounded, size: 17),
+                    label: Text(_showJsonPasteBox ? '收起 JSON 粘贴框' : '粘贴 JSON 识别'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _testing ? null : _pickLocalJsonFile,
+                    icon: const Icon(Icons.folder_open_rounded, size: 17),
+                    label: const Text('选择本地 JSON 文件'),
+                  ),
+                ],
+              ),
+              if (_showJsonPasteBox) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _jsonPasteController,
+                  minLines: 3,
+                  maxLines: 6,
+                  decoration: const InputDecoration(
+                    labelText: '粘贴单源或订阅 JSON 文本',
+                    hintText:
+                        '支持 {"name":"测试源","url":"https://.../api.php/provide/vod"}、MoonTV 或 TVBox JSON',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _testing
+                        ? null
+                        : () => _applyParsedJsonText(_jsonPasteController.text),
+                    icon: const Icon(Icons.auto_fix_high_rounded, size: 17),
+                    label: const Text('识别并填入'),
+                  ),
+                ),
+              ],
+              if (_quickImportMessage != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: (_quickImportIsWarning
+                            ? const Color(0xFFF59E0B)
+                            : const Color(0xFF22C55E))
+                        .withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    _quickImportMessage!,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
               TextField(
                 controller: _nameController,
                 maxLength: VideoSource.maxNameLength,
@@ -621,11 +851,13 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
 class _BatchSubscriptionDialog extends StatefulWidget {
   const _BatchSubscriptionDialog({
     required this.allowLan,
+    required this.allowLanProvider,
     required this.existingUrlKeys,
     required this.vodService,
   });
 
   final bool allowLan;
+  final bool Function() allowLanProvider;
   final Set<String> existingUrlKeys;
   final VodService vodService;
 
@@ -666,7 +898,8 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
     try {
       final text = await widget.vodService.fetchSubscriptionText(
         url,
-        allowLan: widget.allowLan,
+        allowLan: widget.allowLanProvider(),
+        allowLanProvider: widget.allowLanProvider,
       );
       if (!mounted) return;
       _contentController.text = text;
@@ -676,7 +909,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
       if (!mounted) return;
       setState(() {
         _fetchingUrl = false;
-        _errorText = '拉取订阅链接失败：$e';
+        _errorText = FriendlyErrorFormatter.format(e);
       });
     }
   }
@@ -710,7 +943,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
     try {
       final result = SubscriptionParser.parse(
         _contentController.text,
-        allowLan: widget.allowLan,
+        allowLan: widget.allowLanProvider(),
         existingUrlKeys: widget.existingUrlKeys,
       );
       _selectedIndices
@@ -723,7 +956,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
       _probeMessages.clear();
       setState(() => _parsed = result);
     } catch (e) {
-      setState(() => _errorText = e.toString());
+      setState(() => _errorText = FriendlyErrorFormatter.format(e));
     }
   }
 
@@ -750,7 +983,8 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
         final candidate = parsed.candidates[idx];
         final res = await widget.vodService.probeSourceLatency(
           candidate.url,
-          allowLan: widget.allowLan,
+          allowLan: widget.allowLanProvider(),
+          allowLanProvider: widget.allowLanProvider,
         );
         if (!mounted) return;
         setState(() {

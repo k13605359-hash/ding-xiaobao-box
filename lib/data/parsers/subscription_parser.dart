@@ -253,9 +253,25 @@ abstract final class SubscriptionParser {
             originFormat: 'MoonTV',
           );
         });
+      } else if (_looksLikeSingleSourceObject(map)) {
+        schemaLabel = '单条 JSON 源';
+        final api = (map['url'] ?? map['api'] ?? '').toString().trim();
+        final name = (map['name'] ?? map['key'] ?? '').toString().trim();
+        final hasTvBoxType = map.containsKey('type');
+        final isStandard = hasTvBoxType
+            ? _isStandardTvBoxSite(map, api) ||
+                map['type']?.toString().trim() ==
+                    VideoSourceType.standardJson.name
+            : true;
+        consider(
+          rawName: name,
+          rawUrl: api,
+          originFormat: '单条 JSON',
+          isStandard: isStandard,
+        );
       } else {
         throw const SubscriptionParseException(
-          '未识别到受支持的批量订阅结构（支持 MoonTV api_site、TVBox sites 或标准 JSON 源数组）。',
+          '未识别到受支持的批量订阅结构（支持 MoonTV api_site、TVBox sites、标准 JSON 源数组或单条源对象）。',
         );
       }
     } else if (decoded is List) {
@@ -311,8 +327,17 @@ abstract final class SubscriptionParser {
     );
   }
 
+  static bool _looksLikeSingleSourceObject(Map<String, dynamic> map) {
+    final url = map['url'];
+    if (url is String && url.trim().isNotEmpty) return true;
+    final api = map['api'];
+    if (api is String && api.trim().isNotEmpty) return true;
+    return false;
+  }
+
   static bool _looksLikeDirectApiSiteMap(Map<String, dynamic> map) {
-    if (map.isEmpty) return false;
+    // 明确指定的单源地址优先，避免把 meta.url 等附属字段当成站点。
+    if (map.isEmpty || _looksLikeSingleSourceObject(map)) return false;
     var matches = 0;
     for (final value in map.values) {
       if (value is Map &&

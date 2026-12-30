@@ -173,6 +173,16 @@ abstract final class SecurityGuard {
     '.m4a',
   };
 
+  /// 常见资源站无后缀网页播放器路径段（如非凡资源 `https://.../share/<hash>` 返回 HTML 页面）。
+  /// 仅在 URL 路径本身不带已知媒体后缀时生效，绝不误伤真正指向 `.m3u8`/`.mp4` 的地址。
+  static const Set<String> _nonDirectWebPathSegments = {
+    'share',
+    'embed',
+    'player',
+    'vodplay',
+    'voddetail',
+  };
+
   /// 校验 URL 是否符合协议白名单及默认内网隔离规则。
   static SecurityCheckResult checkUrl(
     String rawUrl, {
@@ -365,26 +375,107 @@ abstract final class SecurityGuard {
   ///
   /// Windows Win32 路径规范化会将任意两个前导斜杠（`\\`、`//`、`\/`、`/\`）识别为 UNC/设备路径
   /// （如 `\\attacker\share\a.m3u`、`\\?\UNC\...`、`\\.\...`），直接读取可触发 SMB 外连泄漏 Net-NTLMv2 哈希。
+  static const Set<String> _windowsReservedDeviceNames = {
+    'CON',
+    'PRN',
+    'AUX',
+    'NUL',
+    'COM1',
+    'COM2',
+    'COM3',
+    'COM4',
+    'COM5',
+    'COM6',
+    'COM7',
+    'COM8',
+    'COM9',
+    'LPT1',
+    'LPT2',
+    'LPT3',
+    'LPT4',
+    'LPT5',
+    'LPT6',
+    'LPT7',
+    'LPT8',
+    'LPT9',
+    'COM¹',
+    'COM²',
+    'COM³',
+    'LPT¹',
+    'LPT²',
+    'LPT³',
+    r'CONIN$',
+    r'CONOUT$',
+  };
+
   static bool isUncOrDevicePath(String rawPath) {
     final trimmed = rawPath.trim();
     if (trimmed.isEmpty) {
       return false;
     }
-    if (_controlCharsRegex.hasMatch(trimmed)) {
+    // 拒绝 NUL 字节与任意 ASCII 控制字符。
+    if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(trimmed)) {
       return true;
     }
-    if (RegExp(r'^[\\/]{2}').hasMatch(trimmed)) {
+    // 拦截任意两个前导斜杠（\\、//、\/、/\）及反斜杠+空白伪装（\ server）。
+    if (RegExp(r'^[\\/]{2}').hasMatch(trimmed) ||
+        RegExp(r'^\\\s').hasMatch(trimmed)) {
       return true;
     }
     final lower = trimmed.toLowerCase();
-    if (lower.startsWith('file:')) {
+    if (lower.startsWith('file:') ||
+        RegExp(r'^(?:%5c|%2f|[\\/]){2}').hasMatch(lower) ||
+        lower.contains('file:%2f%2f')) {
       return true;
     }
-    // 拦截形如 scheme:// 的远程协议伪装为本地路径（单字母盘符如 C:\ 不受影响）。
+    // 拦截形如 scheme:// 或 scheme: 的远程/设备协议伪装（单字母盘符如 C:\ 不受影响）。
     if (RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]+:').hasMatch(trimmed)) {
       return true;
     }
+    // 拦截 Windows 盘符相对路径（如 C:foo.mp4、C:）。
+    if (RegExp(r'^[a-zA-Z]:(?![\\/])').hasMatch(trimmed)) {
+      return true;
+    }
+    // Windows 根相对路径也能指定 ADS。仅跳过盘符冒号，保留 Android 文件名中的冒号。
+    final hasDrive = RegExp(r'^[a-zA-Z]:').hasMatch(trimmed);
+    if (!(Platform.isAndroid && trimmed.startsWith('/')) &&
+        trimmed.indexOf(':', hasDrive ? 2 : 0) != -1) {
+      return true;
+    }
+    // 逐段校验：拦截未规范化 .. 路径穿越及 Windows 保留设备名（含带后缀如 NUL.mp4）。
+    final segments = trimmed.split(RegExp(r'[\\/]'));
+    for (var i = 0; i < segments.length; i++) {
+      final seg = segments[i];
+      if (seg.isEmpty) continue;
+      if (i == 0 && RegExp(r'^[a-zA-Z]:$').hasMatch(seg)) continue;
+      if (seg.trimRight() == '..') {
+        return true;
+      }
+      final dotIdx = seg.indexOf('.');
+      final base = (dotIdx >= 0 ? seg.substring(0, dotIdx) : seg)
+          .trim()
+          .toUpperCase();
+      if (_windowsReservedDeviceNames.contains(base)) {
+        return true;
+      }
+    }
     return false;
+  }
+
+  /// 判断是否为安全的本机绝对媒体路径：
+  /// 严格拒绝 UNC/设备路径/伪装协议/ADS/保留设备名/..，仅放行 Windows 绝对盘符路径或 POSIX 单斜杠绝对路径。
+  static bool isSafeLocalMediaPath(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) {
+      return false;
+    }
+    if (isUncOrDevicePath(trimmed)) {
+      return false;
+    }
+    final isWindowsAbsolute = RegExp(r'^[a-zA-Z]:[\\/].+').hasMatch(trimmed);
+    final isPosixAbsolute =
+        trimmed.startsWith('/') && !trimmed.startsWith('//') && trimmed.length > 1;
+    return isWindowsAbsolute || isPosixAbsolute;
   }
 
   /// 清洗封面/台标地址：仅保留格式合法且含主机名的 `http://` 或 `https://` URL，其余一律置空。
@@ -488,8 +579,47 @@ abstract final class SecurityGuard {
       }
     }
 
+    // 拦截常见无后缀网页播放器分享页（如 `/share/<id>`、`/embed/<id>`、`/vodplay/<id>`），
+    // 防止播放器误把 HTML 网页当视频流打开而黑屏转圈。
+    for (final seg in uri.pathSegments) {
+      if (_nonDirectWebPathSegments.contains(seg.trim().toLowerCase())) {
+        return false;
+      }
+    }
+
     // 无扩展名或未知后缀的流接口路径（如 /live/ch1）按直链放行。
     return true;
+  }
+
+  /// 为可播放直链线路打分：优先自动选中明确的 HLS（.m3u8）/ DASH（.mpd）直链，
+  /// 其次明确的视频文件后缀（.mp4/.mkv 等），最后才是无后缀兜底流，避免误选网页分享线。
+  static int directStreamPriorityScore(
+    String rawUrl, {
+    String lineName = '',
+  }) {
+    if (!isDirectPlayableStreamUrl(rawUrl)) {
+      return -1;
+    }
+    final extracted = StreamUrlExtractor.extract(rawUrl);
+    final uri = Uri.tryParse(extracted.url);
+    final path = uri?.path.toLowerCase() ?? '';
+    final lowerLine = lineName.trim().toLowerCase();
+
+    if (path.endsWith('.m3u8') || path.endsWith('.mpd')) {
+      return lowerLine.contains('m3u8') ? 120 : 100;
+    }
+    if (lowerLine.contains('m3u8')) {
+      return 90;
+    }
+    final dotIdx = path.lastIndexOf('.');
+    final slashIdx = path.lastIndexOf('/');
+    if (dotIdx > slashIdx) {
+      final ext = path.substring(dotIdx);
+      if (_knownMediaExtensions.contains(ext)) {
+        return 60;
+      }
+    }
+    return 10;
   }
 
   static SecurityCheckResult _checkIpv4Bytes(

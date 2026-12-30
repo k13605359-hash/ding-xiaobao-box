@@ -3,27 +3,38 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../data/models/video_source.dart';
+import '../../data/parsers/category_channel_grouper.dart';
+import '../../data/repositories/association_repository.dart';
 import '../../data/repositories/library_repository.dart';
+import '../../data/repositories/search_history_repository.dart';
 import '../../data/repositories/source_repository.dart';
+import '../../data/repositories/webdav_repository.dart';
+import '../../services/aggregate_search_service.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/backup_service.dart';
+import '../../services/follow_update_service.dart';
 import '../../services/settings_service.dart';
+import '../../services/subtitle_service.dart';
 import '../../services/update_service.dart';
 import '../../services/vod_service.dart';
+import '../../services/webdav_service.dart';
 import '../pages/browse_page.dart';
 import '../pages/library_page.dart';
+import '../pages/local_media_page.dart';
+import '../pages/ranking_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
 import '../pages/sources_page.dart';
+import '../pages/webdav_page.dart';
 import '../widgets/app_brand_logo.dart';
 import '../widgets/brand_customize_dialog.dart';
 import '../widgets/update_dialog.dart';
 
-/// 亚马逊 Prime Video 风格跨端外壳（零左侧栏、零废键、零重复导航）：
-/// - 桌面宽屏（>= 720px）：顶部通栏固定导航，左侧 [Logo+名称] + 2 个主导航（首页 / 视频源），
-///   右侧 3 个实功能控制（搜索 / 快捷切源 MenuAnchor / 个人中心「我」MenuAnchor）。
-/// - 移动窄屏（< 720px）：顶部精简栏（品牌 + 快捷切源 BottomSheet +「我」BottomSheet）+ 底部导航栏，
-///   所有 BottomSheet 带安全区底部内边距。
+/// 影院级跨端主框架：
+/// - 桌面宽屏（>= 720px）：左侧常驻频道侧边栏（首页 / 电影 / 剧集 / 综艺 / 动漫 / 片库追更 / 视频源）
+///   + 右侧顶部快捷工具栏（宽幅搜索入口 / 快捷切源 MenuAnchor / 个人中心「我」MenuAnchor）+ 大海报画布；
+/// - 移动窄屏（< 720px）：顶部精简栏（品牌 + 快捷切源 +「我」）+ 底部导航栏（首页 / 片库 / 视频源 / 搜索）
+///   + 首页顶部横向频道条，跨断点缩放通过 GlobalKey 锚定 IndexedStack 保持页面状态不重置。
 class AdaptiveHomeShell extends StatefulWidget {
   const AdaptiveHomeShell({
     super.key,
@@ -33,9 +44,19 @@ class AdaptiveHomeShell extends StatefulWidget {
     required this.playerController,
     required this.historyRepository,
     required this.favoritesRepository,
+    required this.followRepository,
+    required this.searchHistoryRepository,
+    required this.associationRepository,
+    required this.aggregateSearchService,
+    required this.followUpdateService,
+    required this.subtitleService,
     required this.backupService,
     required this.updateService,
     this.enableAutoUpdateCheck = true,
+    this.webDavRepository,
+    this.webDavService,
+    this.onOpenLocalMedia,
+    this.onOpenWebDav,
   });
 
   final SourceRepository sourceRepository;
@@ -44,9 +65,19 @@ class AdaptiveHomeShell extends StatefulWidget {
   final AppPlayerController playerController;
   final WatchHistoryRepository historyRepository;
   final FavoritesRepository favoritesRepository;
+  final FollowRepository followRepository;
+  final SearchHistoryRepository searchHistoryRepository;
+  final AssociationRepository associationRepository;
+  final AggregateSearchService aggregateSearchService;
+  final FollowUpdateService followUpdateService;
+  final SubtitleService subtitleService;
   final BackupService backupService;
   final UpdateService updateService;
   final bool enableAutoUpdateCheck;
+  final WebDavRepository? webDavRepository;
+  final WebDavService? webDavService;
+  final VoidCallback? onOpenLocalMedia;
+  final VoidCallback? onOpenWebDav;
 
   @override
   State<AdaptiveHomeShell> createState() => _AdaptiveHomeShellState();
@@ -56,17 +87,76 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   static const double _desktopBreakpoint = 720;
 
   static const int _homeIndex = 0;
-  static const int _sourcesIndex = 1;
-  static const int _searchIndex = 2;
+  static const int _libraryIndex = 1;
+  static const int _sourcesIndex = 2;
+  static const int _searchIndex = 3;
+  static const int _rankingIndex = 4;
+  static const int _localMediaIndex = 5;
+  static const int _webDavIndex = 6;
+
+  WebDavRepository? _fallbackWebDavRepo;
+  WebDavService? _fallbackWebDavService;
+
+  WebDavRepository get _effectiveWebDavRepo {
+    if (widget.webDavRepository != null) return widget.webDavRepository!;
+    return _fallbackWebDavRepo ??= WebDavRepository()..load();
+  }
+
+  WebDavService get _effectiveWebDavService =>
+      widget.webDavService ?? (_fallbackWebDavService ??= WebDavService());
 
   final GlobalKey _indexedStackKey = GlobalKey(debugLabel: 'main_indexed_stack');
+  final GlobalKey _browsePageKey = GlobalKey(debugLabel: 'browse_page');
+  final GlobalKey _rankingPageKey = GlobalKey(debugLabel: 'ranking_page');
   final ValueNotifier<int> _browseRefreshSignal = ValueNotifier<int>(0);
   final ValueNotifier<int> _openBatchImportSignal = ValueNotifier<int>(0);
+  final ValueNotifier<int> _openSingleAddSignal = ValueNotifier<int>(0);
   final MenuController _sourceMenuController = MenuController();
   final MenuController _profileMenuController = MenuController();
 
   int _selectedIndex = _homeIndex;
+  final Set<int> _visitedTabs = <int>{_homeIndex};
+  BrowseChannel _activeChannel = BrowseChannel.home;
   bool _autoUpdateTriggered = false;
+
+  late final Widget _libraryEmbeddedPage = LibraryPage(
+    sourceRepository: widget.sourceRepository,
+    settingsController: widget.settingsController,
+    vodService: widget.vodService,
+    playerController: widget.playerController,
+    historyRepository: widget.historyRepository,
+    favoritesRepository: widget.favoritesRepository,
+    followRepository: widget.followRepository,
+    followUpdateService: widget.followUpdateService,
+    associationRepository: widget.associationRepository,
+    aggregateSearchService: widget.aggregateSearchService,
+    subtitleService: widget.subtitleService,
+    initialTab: LibraryTab.follows,
+    embedded: true,
+  );
+
+  late final Widget _sourcesPage = SourcesPage(
+    sourceRepository: widget.sourceRepository,
+    settingsController: widget.settingsController,
+    vodService: widget.vodService,
+    openBatchImportSignal: _openBatchImportSignal,
+    openSingleAddSignal: _openSingleAddSignal,
+  );
+
+  late final Widget _searchPage = SearchPage(
+    sourceRepository: widget.sourceRepository,
+    settingsController: widget.settingsController,
+    vodService: widget.vodService,
+    playerController: widget.playerController,
+    historyRepository: widget.historyRepository,
+    favoritesRepository: widget.favoritesRepository,
+    searchHistoryRepository: widget.searchHistoryRepository,
+    followRepository: widget.followRepository,
+    associationRepository: widget.associationRepository,
+    aggregateSearchService: widget.aggregateSearchService,
+    subtitleService: widget.subtitleService,
+    onOpenSources: () => _selectTab(_sourcesIndex),
+  );
 
   @override
   void initState() {
@@ -127,50 +217,21 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
     }
   }
 
-  late final List<Widget> _pages = [
-    BrowsePage(
-      sourceRepository: widget.sourceRepository,
-      settingsController: widget.settingsController,
-      vodService: widget.vodService,
-      playerController: widget.playerController,
-      historyRepository: widget.historyRepository,
-      favoritesRepository: widget.favoritesRepository,
-      refreshSignal: _browseRefreshSignal,
-      onOpenSources: () => _selectTab(_sourcesIndex),
-      onOpenBatchImport: () {
-        _selectTab(_sourcesIndex);
-        _openBatchImportSignal.value += 1;
-      },
-      onOpenHistory: () => _openLibrary(LibraryTab.history),
-    ),
-    SourcesPage(
-      sourceRepository: widget.sourceRepository,
-      settingsController: widget.settingsController,
-      vodService: widget.vodService,
-      openBatchImportSignal: _openBatchImportSignal,
-    ),
-    SearchPage(
-      sourceRepository: widget.sourceRepository,
-      settingsController: widget.settingsController,
-      vodService: widget.vodService,
-      playerController: widget.playerController,
-      historyRepository: widget.historyRepository,
-      favoritesRepository: widget.favoritesRepository,
-      onOpenSources: () => _selectTab(_sourcesIndex),
-    ),
-  ];
-
   @override
   void dispose() {
+    _fallbackWebDavRepo?.dispose();
     widget.settingsController.removeListener(_maybeTriggerAutoUpdate);
     _browseRefreshSignal.dispose();
     _openBatchImportSignal.dispose();
+    _openSingleAddSignal.dispose();
     super.dispose();
   }
 
   VideoSource? get _activeSource {
     final sources = widget.sourceRepository.sources;
-    if (sources.isEmpty) return null;
+    if (sources.isEmpty) {
+      return null;
+    }
     return widget.sourceRepository
             .findById(widget.settingsController.activeSourceId) ??
         sources.first;
@@ -178,7 +239,17 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
 
   void _selectTab(int index) {
     if (index == _selectedIndex) return;
-    setState(() => _selectedIndex = index);
+    setState(() {
+      _visitedTabs.add(index);
+      _selectedIndex = index;
+    });
+  }
+
+  void _selectChannel(BrowseChannel channel) {
+    setState(() {
+      _activeChannel = channel;
+      _selectedIndex = _homeIndex;
+    });
   }
 
   void _refreshActiveSource() {
@@ -201,6 +272,11 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           playerController: widget.playerController,
           historyRepository: widget.historyRepository,
           favoritesRepository: widget.favoritesRepository,
+          followRepository: widget.followRepository,
+          followUpdateService: widget.followUpdateService,
+          associationRepository: widget.associationRepository,
+          aggregateSearchService: widget.aggregateSearchService,
+          subtitleService: widget.subtitleService,
           initialTab: initialTab,
         ),
       ),
@@ -218,6 +294,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           backupService: widget.backupService,
           playerController: widget.playerController,
           updateService: widget.updateService,
+          webDavRepository: _effectiveWebDavRepo,
+          webDavService: _effectiveWebDavService,
+          onOpenWebDav: () {
+            Navigator.of(context).pop();
+            _selectTab(_webDavIndex);
+          },
         ),
       ),
     );
@@ -378,6 +460,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               widget.settingsController,
               widget.historyRepository,
               widget.favoritesRepository,
+              widget.followRepository,
               widget.sourceRepository,
               widget.updateService,
             ]),
@@ -447,6 +530,22 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                       onTap: () {
                         Navigator.of(sheetContext).pop();
                         _openLibrary(LibraryTab.favorites);
+                      },
+                    ),
+                    ListTile(
+                      leading: Badge(
+                        isLabelVisible:
+                            widget.followRepository.updateCount > 0,
+                        smallSize: 8,
+                        child: const Icon(Icons.notifications_outlined),
+                      ),
+                      title: Text(
+                        '追更 (${widget.followRepository.items.length})',
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () {
+                        Navigator.of(sheetContext).pop();
+                        _openLibrary(LibraryTab.follows);
                       },
                     ),
                     ListTile(
@@ -730,6 +829,15 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           child: Text('我的收藏 (${widget.favoritesRepository.items.length})'),
         ),
         MenuItemButton(
+          leadingIcon: Badge(
+            isLabelVisible: widget.followRepository.updateCount > 0,
+            smallSize: 8,
+            child: const Icon(Icons.notifications_outlined, size: 18),
+          ),
+          onPressed: () => _openLibrary(LibraryTab.follows),
+          child: Text('追更 (${widget.followRepository.items.length})'),
+        ),
+        MenuItemButton(
           leadingIcon: const Icon(Icons.subscriptions_outlined, size: 18),
           onPressed: () => _selectTab(_sourcesIndex),
           child: const Text('导入与管理视频源'),
@@ -836,6 +944,170 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
     );
   }
 
+  Widget _buildDesktopSidebar(
+    BuildContext context, {
+    required bool compact,
+    required int sourceCount,
+    required int followUpdateCount,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final sidebarBg = isDark ? const Color(0xFF070D17) : Colors.white;
+    final width = compact ? 168.0 : 206.0;
+
+    return Container(
+      key: const ValueKey('desktop_sidebar'),
+      width: width,
+      decoration: BoxDecoration(
+        color: sidebarBg,
+        border: Border(
+          right: BorderSide(color: colorScheme.outlineVariant),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 品牌标识区
+          InkWell(
+            onTap: () => _selectChannel(BrowseChannel.home),
+            child: Container(
+              height: 60,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              alignment: Alignment.centerLeft,
+              child: Row(
+                children: [
+                  AppBrandLogo(
+                    settingsController: widget.settingsController,
+                    size: 32,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      widget.settingsController.displayAppName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Divider(height: 1, color: colorScheme.outlineVariant),
+          Expanded(
+            child: SingleChildScrollView(
+              primary: false,
+              padding: const EdgeInsets.fromLTRB(10, 12, 10, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _SidebarSectionLabel(label: '探索频道'),
+                  _SidebarNavItem(
+                    icon: Icons.home_outlined,
+                    selectedIcon: Icons.home_rounded,
+                    label: '首页',
+                    selected: _selectedIndex == _homeIndex &&
+                        _activeChannel == BrowseChannel.home,
+                    onTap: () => _selectChannel(BrowseChannel.home),
+                  ),
+                  _SidebarNavItem(
+                    key: const ValueKey('sidebar_ranking'),
+                    icon: Icons.local_fire_department_outlined,
+                    selectedIcon: Icons.local_fire_department_rounded,
+                    label: '排行榜',
+                    selected: _selectedIndex == _rankingIndex,
+                    onTap: () => _selectTab(_rankingIndex),
+                  ),
+                  _SidebarNavItem(
+                    icon: Icons.tv_outlined,
+                    selectedIcon: Icons.tv_rounded,
+                    label: '剧集',
+                    selected: _selectedIndex == _homeIndex &&
+                        _activeChannel == BrowseChannel.series,
+                    onTap: () => _selectChannel(BrowseChannel.series),
+                  ),
+                  _SidebarNavItem(
+                    icon: Icons.movie_outlined,
+                    selectedIcon: Icons.movie_filter_rounded,
+                    label: '电影',
+                    selected: _selectedIndex == _homeIndex &&
+                        _activeChannel == BrowseChannel.movies,
+                    onTap: () => _selectChannel(BrowseChannel.movies),
+                  ),
+                  _SidebarNavItem(
+                    icon: Icons.animation_outlined,
+                    selectedIcon: Icons.animation_rounded,
+                    label: '动漫',
+                    selected: _selectedIndex == _homeIndex &&
+                        _activeChannel == BrowseChannel.anime,
+                    onTap: () => _selectChannel(BrowseChannel.anime),
+                  ),
+                  _SidebarNavItem(
+                    icon: Icons.auto_awesome_outlined,
+                    selectedIcon: Icons.auto_awesome_rounded,
+                    label: '综艺',
+                    selected: _selectedIndex == _homeIndex &&
+                        _activeChannel == BrowseChannel.variety,
+                    onTap: () => _selectChannel(BrowseChannel.variety),
+                  ),
+                  const SizedBox(height: 12),
+                  _SidebarSectionLabel(label: '我的空间'),
+                  _SidebarNavItem(
+                    icon: Icons.collections_bookmark_outlined,
+                    selectedIcon: Icons.collections_bookmark_rounded,
+                    label: '片库追更',
+                    badgeCount: followUpdateCount,
+                    selected: _selectedIndex == _libraryIndex,
+                    onTap: () => _selectTab(_libraryIndex),
+                  ),
+                  _SidebarNavItem(
+                    key: const ValueKey('sidebar_local_media'),
+                    icon: Icons.folder_outlined,
+                    selectedIcon: Icons.folder_rounded,
+                    label: '本地播放',
+                    selected: _selectedIndex == _localMediaIndex,
+                    onTap: () => _selectTab(_localMediaIndex),
+                  ),
+                  _SidebarNavItem(
+                    key: const ValueKey('sidebar_webdav'),
+                    icon: Icons.cloud_outlined,
+                    selectedIcon: Icons.cloud_rounded,
+                    label: '☁️ 网盘/NAS',
+                    selected: _selectedIndex == _webDavIndex,
+                    onTap: () => _selectTab(_webDavIndex),
+                  ),
+                  _SidebarNavItem(
+                    icon: Icons.subscriptions_outlined,
+                    selectedIcon: Icons.subscriptions_rounded,
+                    label: '视频源',
+                    trailingText: sourceCount > 0 ? '$sourceCount' : null,
+                    selected: _selectedIndex == _sourcesIndex,
+                    onTap: () => _selectTab(_sourcesIndex),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Divider(height: 1, color: colorScheme.outlineVariant),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: _SidebarNavItem(
+              icon: Icons.tune_rounded,
+              selectedIcon: Icons.tune_rounded,
+              label: '设置与备份',
+              selected: false,
+              onTap: _openSettings,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildDesktopTopBar(
     BuildContext context,
     VideoSource? active,
@@ -848,11 +1120,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
     final barColor = isDark
         ? const Color(0xF200050D)
         : const Color(0xF5FFFFFF);
-    final isCompactDesktop = availableWidth < 840;
+    final isCompactDesktop = availableWidth < 880;
+    final isSearchActive = _selectedIndex == _searchIndex;
 
     return Container(
-      height: 64,
-      padding: EdgeInsets.symmetric(horizontal: isCompactDesktop ? 16 : 24),
+      height: 60,
+      padding: EdgeInsets.symmetric(horizontal: isCompactDesktop ? 14 : 22),
       decoration: BoxDecoration(
         color: barColor,
         border: Border(
@@ -862,36 +1135,54 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       child: Row(
         children: [
           Expanded(
-            child: Row(
-              children: [
-                Flexible(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: isCompactDesktop ? 240 : 380,
+                ),
+                child: Tooltip(
+                  message: '搜索影片（支持多源聚合搜索）',
                   child: InkWell(
-                    borderRadius: BorderRadius.circular(10),
-                    onTap: () => _selectTab(_homeIndex),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 6,
+                    key: const ValueKey('top_search_button'),
+                    borderRadius: BorderRadius.circular(22),
+                    onTap: () => _selectTab(_searchIndex),
+                    child: Container(
+                      height: 38,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      decoration: BoxDecoration(
+                        color: isSearchActive
+                            ? colorScheme.primary.withValues(alpha: 0.14)
+                            : colorScheme.surfaceContainerHigh,
+                        borderRadius: BorderRadius.circular(22),
+                        border: Border.all(
+                          color: isSearchActive
+                              ? colorScheme.primary
+                              : colorScheme.outlineVariant,
+                        ),
                       ),
                       child: Row(
-                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          AppBrandLogo(
-                            settingsController: widget.settingsController,
-                            size: 32,
+                          Icon(
+                            Icons.search_rounded,
+                            size: 18,
+                            color: isSearchActive
+                                ? colorScheme.primary
+                                : colorScheme.onSurfaceVariant,
                           ),
-                          const SizedBox(width: 10),
-                          Flexible(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 180),
-                              child: Text(
-                                widget.settingsController.displayAppName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.titleMedium?.copyWith(
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 0.2,
-                                ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              isSearchActive ? '多源聚合搜索' : '搜索影片、剧集、动漫…',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: isSearchActive
+                                    ? colorScheme.primary
+                                    : colorScheme.onSurfaceVariant,
+                                fontWeight: isSearchActive
+                                    ? FontWeight.w600
+                                    : FontWeight.normal,
                               ),
                             ),
                           ),
@@ -900,44 +1191,15 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                     ),
                   ),
                 ),
-                SizedBox(width: isCompactDesktop ? 12 : 24),
-                _TopNavTab(
-                  label: '首页',
-                  selected: _selectedIndex == _homeIndex,
-                  onTap: () => _selectTab(_homeIndex),
-                ),
-                const SizedBox(width: 6),
-                _TopNavTab(
-                  label: '视频源',
-                  selected: _selectedIndex == _sourcesIndex,
-                  onTap: () => _selectTab(_sourcesIndex),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Tooltip(
-            message: '搜索影片',
-            child: IconButton(
-              key: const ValueKey('top_search_button'),
-              onPressed: () => _selectTab(_searchIndex),
-              style: IconButton.styleFrom(
-                backgroundColor: _selectedIndex == _searchIndex
-                    ? colorScheme.primary.withValues(alpha: 0.16)
-                    : Colors.transparent,
-                foregroundColor: _selectedIndex == _searchIndex
-                    ? colorScheme.primary
-                    : colorScheme.onSurface,
               ),
-              icon: const Icon(Icons.search_rounded),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 10),
           _buildDesktopSourceSwitcher(
             context,
             active,
             sources,
-            maxWidth: isCompactDesktop ? 148 : 190,
+            maxWidth: isCompactDesktop ? 148 : 200,
           ),
           const SizedBox(width: 10),
           _buildDesktopProfileMenu(context),
@@ -954,6 +1216,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
         widget.settingsController,
         widget.historyRepository,
         widget.favoritesRepository,
+        widget.followRepository,
         widget.updateService,
       ]),
       builder: (context, _) {
@@ -963,8 +1226,86 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
         return LayoutBuilder(
           builder: (context, constraints) {
             final isWide = constraints.maxWidth >= _desktopBreakpoint;
+            final isCompactDesktop = constraints.maxWidth < 880;
             final theme = Theme.of(context);
             final colorScheme = theme.colorScheme;
+
+            final pages = <Widget>[
+              BrowsePage(
+                key: _browsePageKey,
+                sourceRepository: widget.sourceRepository,
+                settingsController: widget.settingsController,
+                vodService: widget.vodService,
+                playerController: widget.playerController,
+                historyRepository: widget.historyRepository,
+                favoritesRepository: widget.favoritesRepository,
+                followRepository: widget.followRepository,
+                associationRepository: widget.associationRepository,
+                aggregateSearchService: widget.aggregateSearchService,
+                subtitleService: widget.subtitleService,
+                refreshSignal: _browseRefreshSignal,
+                activeChannel: _activeChannel,
+                onSelectChannel: _selectChannel,
+                showMobileChannelStrip: !isWide,
+                onOpenSources: () => _selectTab(_sourcesIndex),
+                onOpenBatchImport: () {
+                  _selectTab(_sourcesIndex);
+                  _openBatchImportSignal.value += 1;
+                },
+                onOpenSingleAdd: () {
+                  _selectTab(_sourcesIndex);
+                  _openSingleAddSignal.value += 1;
+                },
+                onOpenRanking: () => _selectTab(_rankingIndex),
+                onOpenLocalMedia:
+                    widget.onOpenLocalMedia ?? () => _selectTab(_localMediaIndex),
+                onOpenWebDav:
+                    widget.onOpenWebDav ?? () => _selectTab(_webDavIndex),
+                onOpenHistory: () => _openLibrary(LibraryTab.history),
+              ),
+              _libraryEmbeddedPage,
+              _sourcesPage,
+              _searchPage,
+              if (_visitedTabs.contains(_rankingIndex))
+                RankingPage(
+                  key: _rankingPageKey,
+                  sourceRepository: widget.sourceRepository,
+                  settingsController: widget.settingsController,
+                  vodService: widget.vodService,
+                  playerController: widget.playerController,
+                  historyRepository: widget.historyRepository,
+                  favoritesRepository: widget.favoritesRepository,
+                  followRepository: widget.followRepository,
+                  associationRepository: widget.associationRepository,
+                  aggregateSearchService: widget.aggregateSearchService,
+                  subtitleService: widget.subtitleService,
+                  onOpenSources: () => _selectTab(_sourcesIndex),
+                  showMobileChannelStrip: !isWide,
+                  onSelectChannel: _selectChannel,
+                )
+              else
+                const SizedBox.shrink(),
+              if (_visitedTabs.contains(_localMediaIndex))
+                LocalMediaPage(
+                  playerController: widget.playerController,
+                  settingsController: widget.settingsController,
+                  subtitleService: widget.subtitleService,
+                )
+              else
+                const SizedBox.shrink(),
+              if (_visitedTabs.contains(_webDavIndex))
+                WebDavPage(
+                  isActive: _selectedIndex == _webDavIndex,
+                  webDavRepository: _effectiveWebDavRepo,
+                  webDavService: _effectiveWebDavService,
+                  backupService: widget.backupService,
+                  settingsController: widget.settingsController,
+                  playerController: widget.playerController,
+                  subtitleService: widget.subtitleService,
+                )
+              else
+                const SizedBox.shrink(),
+            ];
 
             return Scaffold(
               appBar: isWide
@@ -1005,7 +1346,10 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             borderRadius: BorderRadius.circular(18),
                             onTap: _showMobileSourceSheet,
                             child: Container(
-                              constraints: const BoxConstraints(maxWidth: 132),
+                              constraints: BoxConstraints(
+                                maxWidth:
+                                    constraints.maxWidth < 400 ? 104 : 132,
+                              ),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 10,
                                 vertical: 5,
@@ -1052,8 +1396,35 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                           ),
                         ),
                         IconButton(
+                          key: const ValueKey('mobile_local_media_button'),
+                          tooltip: '本地播放',
+                          visualDensity: VisualDensity.compact,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
+                          onPressed: () => _selectTab(_localMediaIndex),
+                          icon: const Icon(Icons.folder_outlined),
+                        ),
+                        IconButton(
+                          key: const ValueKey('mobile_webdav_button'),
+                          tooltip: '网盘/NAS',
+                          visualDensity: VisualDensity.compact,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
+                          onPressed: () => _selectTab(_webDavIndex),
+                          icon: const Icon(Icons.cloud_outlined),
+                        ),
+                        IconButton(
                           key: const ValueKey('mobile_profile_button'),
                           tooltip: '我',
+                          visualDensity: VisualDensity.compact,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
                           onPressed: _showMobileProfileSheet,
                           icon: Badge(
                             isLabelVisible:
@@ -1065,21 +1436,35 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         const SizedBox(width: 4),
                       ],
                     ),
-              body: Column(
+              body: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (isWide)
-                    _buildDesktopTopBar(
+                    _buildDesktopSidebar(
                       context,
-                      active,
-                      sources,
-                      availableWidth: constraints.maxWidth,
+                      compact: isCompactDesktop,
+                      sourceCount: sources.length,
+                      followUpdateCount: widget.followRepository.updateCount,
                     ),
                   Expanded(
-                    child: IndexedStack(
-                      key: _indexedStackKey,
-                      index: _selectedIndex,
-                      children: _pages,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (isWide)
+                          _buildDesktopTopBar(
+                            context,
+                            active,
+                            sources,
+                            availableWidth: constraints.maxWidth,
+                          ),
+                        Expanded(
+                          child: IndexedStack(
+                            key: _indexedStackKey,
+                            index: _selectedIndex,
+                            children: pages,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -1093,20 +1478,40 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         ),
                       ),
                       child: NavigationBar(
-                        selectedIndex: _selectedIndex,
+                        selectedIndex:
+                            _selectedIndex < 4 ? _selectedIndex : _homeIndex,
                         onDestinationSelected: _selectTab,
-                        destinations: const [
-                          NavigationDestination(
+                        destinations: [
+                          const NavigationDestination(
                             icon: Icon(Icons.home_outlined),
                             selectedIcon: Icon(Icons.home_rounded),
                             label: '首页',
                           ),
                           NavigationDestination(
+                            icon: Badge(
+                              isLabelVisible:
+                                  widget.followRepository.updateCount > 0,
+                              smallSize: 8,
+                              child: const Icon(
+                                Icons.collections_bookmark_outlined,
+                              ),
+                            ),
+                            selectedIcon: Badge(
+                              isLabelVisible:
+                                  widget.followRepository.updateCount > 0,
+                              smallSize: 8,
+                              child: const Icon(
+                                Icons.collections_bookmark_rounded,
+                              ),
+                            ),
+                            label: '片库',
+                          ),
+                          const NavigationDestination(
                             icon: Icon(Icons.subscriptions_outlined),
                             selectedIcon: Icon(Icons.subscriptions_rounded),
                             label: '视频源',
                           ),
-                          NavigationDestination(
+                          const NavigationDestination(
                             icon: Icon(Icons.search_outlined),
                             selectedIcon: Icon(Icons.search_rounded),
                             label: '搜索',
@@ -1122,42 +1527,117 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   }
 }
 
-class _TopNavTab extends StatelessWidget {
-  const _TopNavTab({
+class _SidebarSectionLabel extends StatelessWidget {
+  const _SidebarSectionLabel({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      child: Text(
+        label,
+        style: theme.textTheme.labelSmall?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.4,
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarNavItem extends StatelessWidget {
+  const _SidebarNavItem({
+    super.key,
+    required this.icon,
+    required this.selectedIcon,
     required this.label,
     required this.selected,
     required this.onTap,
+    this.badgeCount = 0,
+    this.trailingText,
   });
 
+  final IconData icon;
+  final IconData selectedIcon;
   final String label;
   final bool selected;
   final VoidCallback onTap;
+  final int badgeCount;
+  final String? trailingText;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: onTap,
-      child: Container(
-        height: 40,
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: selected
-              ? colorScheme.primary.withValues(alpha: 0.14)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Text(
-          label,
-          style: theme.textTheme.titleSmall?.copyWith(
-            fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-            color: selected
-                ? colorScheme.onSurface
-                : colorScheme.onSurfaceVariant,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: Material(
+        color: selected
+            ? colorScheme.primary.withValues(alpha: 0.14)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Container(
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                Icon(
+                  selected ? selectedIcon : icon,
+                  size: 19,
+                  color: selected
+                      ? colorScheme.primary
+                      : colorScheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected
+                          ? colorScheme.primary
+                          : colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (badgeCount > 0)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colorScheme.error,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      badgeCount > 99 ? '99+' : '$badgeCount',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  )
+                else if (trailingText != null)
+                  Text(
+                    trailingText!,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),

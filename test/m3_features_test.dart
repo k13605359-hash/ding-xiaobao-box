@@ -1051,6 +1051,7 @@ class _FakeVodService extends VodService {
     VideoSource source,
     VodSummary summary, {
     required bool allowLan,
+    bool Function()? allowLanProvider,
   }) async =>
       _detail;
 }

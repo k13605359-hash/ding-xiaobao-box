@@ -2,14 +2,58 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart' show ThemeMode;
+import 'package:flutter/material.dart' show Color, ThemeMode;
 import 'package:flutter/widgets.dart' show StringCharacters;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/constants/app_meta.dart';
 import '../core/network/cover_image_loader.dart';
+import '../core/network/proxy_config.dart';
 import '../core/security/security_guard.dart';
+
+/// 字幕字体颜色预设（高对比护眼配色）。
+enum SubtitleColorPreset {
+  white('纯白', 0xFFFFFFFF),
+  yellow('暖黄', 0xFFFFE066),
+  iceBlue('冰蓝', 0xFF9BE7FF),
+  mint('柔绿', 0xFFB7F7C8);
+
+  const SubtitleColorPreset(this.label, this.colorValue);
+
+  final String label;
+  final int colorValue;
+
+  Color get color => Color(colorValue);
+
+  static SubtitleColorPreset parse(String? raw) {
+    return SubtitleColorPreset.values.firstWhere(
+      (e) => e.name == raw,
+      orElse: () => SubtitleColorPreset.white,
+    );
+  }
+}
+
+/// 字幕底条背景透明度预设。
+enum SubtitleBgOpacityPreset {
+  none('无底', 0x00000000),
+  light('轻底', 0x99000000),
+  dark('深底', 0xDD000000);
+
+  const SubtitleBgOpacityPreset(this.label, this.bgColorValue);
+
+  final String label;
+  final int bgColorValue;
+
+  Color get backgroundColor => Color(bgColorValue);
+
+  static SubtitleBgOpacityPreset parse(String? raw) {
+    return SubtitleBgOpacityPreset.values.firstWhere(
+      (e) => e.name == raw,
+      orElse: () => SubtitleBgOpacityPreset.light,
+    );
+  }
+}
 
 /// 应用级设置控制器：安全开关、激活源、主题（默认跟随系统）、播放偏好及软件自身名称/图标自定义。
 class AppSettingsController extends ChangeNotifier {
@@ -34,6 +78,14 @@ class AppSettingsController extends ChangeNotifier {
   bool _autoCheckUpdate = true;
   String _ignoredUpdateVersion = '';
   int _lastUpdateCheckMs = 0;
+  NetworkProxySettings _proxy = NetworkProxySettings.defaults;
+  double _subtitleFontSize = 22;
+  SubtitleColorPreset _subtitleColorPreset = SubtitleColorPreset.white;
+  bool _subtitleShadowEnabled = true;
+  SubtitleBgOpacityPreset _subtitleBgOpacityPreset =
+      SubtitleBgOpacityPreset.light;
+  bool _compatibleDecodeMode = false;
+  bool _touchGesturesEnabled = true;
   bool _loaded = false;
 
   bool get allowLanSources => _allowLanSources;
@@ -62,6 +114,14 @@ class AppSettingsController extends ChangeNotifier {
   bool get autoCheckUpdate => _autoCheckUpdate;
   String get ignoredUpdateVersion => _ignoredUpdateVersion;
   int get lastUpdateCheckMs => _lastUpdateCheckMs;
+  NetworkProxySettings get proxy => _proxy;
+  double get subtitleFontSize => _subtitleFontSize;
+  SubtitleColorPreset get subtitleColorPreset => _subtitleColorPreset;
+  bool get subtitleShadowEnabled => _subtitleShadowEnabled;
+  SubtitleBgOpacityPreset get subtitleBgOpacityPreset =>
+      _subtitleBgOpacityPreset;
+  bool get compatibleDecodeMode => _compatibleDecodeMode;
+  bool get touchGesturesEnabled => _touchGesturesEnabled;
 
   bool get loaded => _loaded;
 
@@ -82,6 +142,33 @@ class AppSettingsController extends ChangeNotifier {
     _ignoredUpdateVersion =
         (prefs.getString(AppMeta.ignoredUpdateVersionPrefsKey) ?? '').trim();
     _lastUpdateCheckMs = prefs.getInt(AppMeta.lastUpdateCheckMsPrefsKey) ?? 0;
+    _proxy = NetworkProxySettings(
+      mode: NetworkProxySettings.parseMode(
+        prefs.getString(AppMeta.proxyModePrefsKey),
+      ),
+      host: NetworkProxySettings.sanitizeHost(
+        prefs.getString(AppMeta.proxyHostPrefsKey) ?? '',
+      ),
+      port: NetworkProxySettings.sanitizePort(
+        prefs.getInt(AppMeta.proxyPortPrefsKey) ?? 0,
+      ),
+    );
+    NetworkProxyRuntime.apply(_proxy);
+    _subtitleFontSize = _normalizeSubtitleFont(
+      prefs.getDouble(AppMeta.subtitleFontSizePrefsKey) ?? 22,
+    );
+    _subtitleColorPreset = SubtitleColorPreset.parse(
+      prefs.getString(AppMeta.subtitleColorPresetPrefsKey),
+    );
+    _subtitleShadowEnabled =
+        prefs.getBool(AppMeta.subtitleShadowEnabledPrefsKey) ?? true;
+    _subtitleBgOpacityPreset = SubtitleBgOpacityPreset.parse(
+      prefs.getString(AppMeta.subtitleBgOpacityPresetPrefsKey),
+    );
+    _compatibleDecodeMode =
+        prefs.getBool(AppMeta.compatibleDecodeModePrefsKey) ?? false;
+    _touchGesturesEnabled =
+        prefs.getBool(AppMeta.touchGesturesEnabledPrefsKey) ?? true;
 
     final savedIconPath = prefs.getString(AppMeta.customAppIconPathPrefsKey);
     _customAppIconPath = null;
@@ -331,6 +418,45 @@ class AppSettingsController extends ChangeNotifier {
     await prefs.setInt(AppMeta.lastUpdateCheckMsPrefsKey, epochMs);
   }
 
+  Future<void> setProxy(NetworkProxySettings settings) async {
+    final sanitized = NetworkProxySettings(
+      mode: settings.mode,
+      host: NetworkProxySettings.sanitizeHost(settings.host),
+      port: NetworkProxySettings.sanitizePort(settings.port),
+    );
+    _proxy = sanitized;
+    NetworkProxyRuntime.apply(sanitized);
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(AppMeta.proxyModePrefsKey, sanitized.mode.name);
+    if (sanitized.host.isEmpty) {
+      await prefs.remove(AppMeta.proxyHostPrefsKey);
+    } else {
+      await prefs.setString(AppMeta.proxyHostPrefsKey, sanitized.host);
+    }
+    if (sanitized.port <= 0) {
+      await prefs.remove(AppMeta.proxyPortPrefsKey);
+    } else {
+      await prefs.setInt(AppMeta.proxyPortPrefsKey, sanitized.port);
+    }
+  }
+
+  Future<void> setSubtitleFontSize(double size) async {
+    final normalized = _normalizeSubtitleFont(size);
+    if ((_subtitleFontSize - normalized).abs() < 0.1) return;
+    _subtitleFontSize = normalized;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(AppMeta.subtitleFontSizePrefsKey, normalized);
+  }
+
+  static double _normalizeSubtitleFont(double raw) {
+    if (raw.isNaN) return 22;
+    if (raw <= 18) return 16;
+    if (raw >= 26) return 28;
+    return 22;
+  }
+
   static String _detectImageExtension(Uint8List bytes, {String? fileName}) {
     if (bytes.length >= 8 &&
         bytes[0] == 0x89 &&
@@ -373,12 +499,63 @@ class AppSettingsController extends ChangeNotifier {
     return 'png';
   }
 
+  Future<void> setSubtitleColorPreset(SubtitleColorPreset preset) async {
+    if (_subtitleColorPreset == preset) return;
+    _subtitleColorPreset = preset;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(AppMeta.subtitleColorPresetPrefsKey, preset.name);
+  }
+
+  Future<void> setSubtitleShadowEnabled(bool enabled) async {
+    if (_subtitleShadowEnabled == enabled) return;
+    _subtitleShadowEnabled = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppMeta.subtitleShadowEnabledPrefsKey, enabled);
+  }
+
+  Future<void> setSubtitleBgOpacityPreset(
+    SubtitleBgOpacityPreset preset,
+  ) async {
+    if (_subtitleBgOpacityPreset == preset) return;
+    _subtitleBgOpacityPreset = preset;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      AppMeta.subtitleBgOpacityPresetPrefsKey,
+      preset.name,
+    );
+  }
+
+  Future<void> setCompatibleDecodeMode(bool enabled) async {
+    if (_compatibleDecodeMode == enabled) return;
+    _compatibleDecodeMode = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppMeta.compatibleDecodeModePrefsKey, enabled);
+  }
+
+  Future<void> setTouchGesturesEnabled(bool enabled) async {
+    if (_touchGesturesEnabled == enabled) return;
+    _touchGesturesEnabled = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppMeta.touchGesturesEnabledPrefsKey, enabled);
+  }
+
   /// 备份导出：包含体验偏好与自定义软件名；安全开关与本机图标路径刻意不导出。
   Map<String, dynamic> toBackupJson() => {
         'themeMode': _themeMode.name,
         'autoPlayNext': _autoPlayNext,
         'resumePlayback': _resumePlayback,
         'playbackSpeed': _playbackSpeed,
+        'subtitleFontSize': _subtitleFontSize,
+        'subtitleColorPreset': _subtitleColorPreset.name,
+        'subtitleShadowEnabled': _subtitleShadowEnabled,
+        'subtitleBgOpacityPreset': _subtitleBgOpacityPreset.name,
+        'compatibleDecodeMode': _compatibleDecodeMode,
+        'touchGesturesEnabled': _touchGesturesEnabled,
         'autoCheckUpdate': _autoCheckUpdate,
         if (_customAppName.isNotEmpty) 'customAppName': _customAppName,
       };
@@ -399,6 +576,30 @@ class AppSettingsController extends ChangeNotifier {
     final speed = json['playbackSpeed'];
     if (speed is num) {
       await setPlaybackSpeed(speed.toDouble());
+    }
+    final subFontSize = json['subtitleFontSize'];
+    if (subFontSize is num) {
+      await setSubtitleFontSize(subFontSize.toDouble());
+    }
+    final subColor = json['subtitleColorPreset'];
+    if (subColor is String) {
+      await setSubtitleColorPreset(SubtitleColorPreset.parse(subColor));
+    }
+    final subShadow = json['subtitleShadowEnabled'];
+    if (subShadow is bool) {
+      await setSubtitleShadowEnabled(subShadow);
+    }
+    final subBg = json['subtitleBgOpacityPreset'];
+    if (subBg is String) {
+      await setSubtitleBgOpacityPreset(SubtitleBgOpacityPreset.parse(subBg));
+    }
+    final compatDecode = json['compatibleDecodeMode'];
+    if (compatDecode is bool) {
+      await setCompatibleDecodeMode(compatDecode);
+    }
+    final touchGestures = json['touchGesturesEnabled'];
+    if (touchGestures is bool) {
+      await setTouchGesturesEnabled(touchGestures);
     }
     final autoUpdate = json['autoCheckUpdate'];
     if (autoUpdate is bool) {

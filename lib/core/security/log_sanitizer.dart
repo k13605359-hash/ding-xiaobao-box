@@ -4,6 +4,17 @@ abstract final class LogSanitizer {
     r'''https?://[^\s"'<>]+''',
     caseSensitive: false,
   );
+  static final RegExp _authHeaderRegex = RegExp(
+    r'''(authorization\s*[:=]\s*)(basic|bearer|digest)\s+[^\s,;"'<>]+''',
+    caseSensitive: false,
+  );
+  static final RegExp _standaloneBasicAuthRegex = RegExp(
+    r'\bBasic\s+[A-Za-z0-9+/=]{8,}',
+  );
+  static final RegExp _inlineSecretPairRegex = RegExp(
+    r'''\b(password|passwd|pwd|secret|token)\s*[:=]\s*[^\s,;"'<>&#|]+''',
+    caseSensitive: false,
+  );
 
   static const Set<String> _exactSensitiveKeys = {
     'token',
@@ -53,11 +64,37 @@ abstract final class LogSanitizer {
     if (input.isEmpty) {
       return input;
     }
-    final sanitizedUrls = input.replaceAllMapped(
+    var text = input.replaceAllMapped(
       _embeddedUrlRegex,
       (match) => sanitizeUrl(match.group(0)!),
     );
-    return _sanitizePipeSegments(sanitizedUrls);
+    text = text.replaceAllMapped(
+      _authHeaderRegex,
+      (match) => '${match.group(1)}${match.group(2)} ***',
+    );
+    text = text.replaceAll(_standaloneBasicAuthRegex, 'Basic ***');
+    text = text.replaceAllMapped(
+      _inlineSecretPairRegex,
+      (match) => '${match.group(1)}=***',
+    );
+    return _sanitizePipeSegments(text);
+  }
+
+  /// 对文本执行常规脱敏，并额外抹除指定的敏感明文（如 WebDAV 密码或 Base64 令牌）。
+  static String sanitizeWithSecrets(
+    String input,
+    Iterable<String> secrets,
+  ) {
+    if (input.isEmpty) {
+      return input;
+    }
+    var text = input;
+    for (final secret in secrets) {
+      if (secret.isNotEmpty) {
+        text = text.replaceAll(secret, '***');
+      }
+    }
+    return sanitize(text);
   }
 
   /// 对单个 URL 执行脱敏：隐藏 userinfo 与敏感查询参数值，保留明文 `***`。

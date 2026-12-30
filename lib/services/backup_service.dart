@@ -8,7 +8,9 @@ import '../core/constants/app_meta.dart';
 import '../core/security/security_guard.dart';
 import '../data/models/library_models.dart';
 import '../data/models/video_source.dart';
+import '../data/repositories/association_repository.dart';
 import '../data/repositories/library_repository.dart';
+import '../data/repositories/search_history_repository.dart';
 import '../data/repositories/source_repository.dart';
 import 'settings_service.dart';
 
@@ -29,6 +31,9 @@ class BackupImportReport {
     required this.favoritesMerged,
     required this.historyMerged,
     required this.settingsApplied,
+    this.followsMerged = 0,
+    this.associationsMerged = 0,
+    this.searchHistoryMerged = 0,
   });
 
   final int sourcesAdded;
@@ -36,6 +41,9 @@ class BackupImportReport {
   final int favoritesMerged;
   final int historyMerged;
   final bool settingsApplied;
+  final int followsMerged;
+  final int associationsMerged;
+  final int searchHistoryMerged;
 
   String get summary {
     final parts = <String>[
@@ -43,6 +51,9 @@ class BackupImportReport {
       if (sourcesSkipped > 0) '跳过 $sourcesSkipped 个（已存在、旧格式或不安全）',
       '收藏合并 $favoritesMerged 条',
       '历史合并 $historyMerged 条',
+      if (followsMerged > 0) '追更合并 $followsMerged 条',
+      if (associationsMerged > 0) '来源关联 $associationsMerged 条',
+      if (searchHistoryMerged > 0) '搜索历史 $searchHistoryMerged 条',
       if (settingsApplied) '已恢复偏好设置',
     ];
     return '导入完成：${parts.join('，')}。';
@@ -62,6 +73,9 @@ class BackupService {
     required this.favorites,
     required this.history,
     required this.settings,
+    this.follows,
+    this.associations,
+    this.searchHistory,
   });
 
   static const String formatId = 'dingxiaobao-box-backup';
@@ -73,6 +87,9 @@ class BackupService {
   final FavoritesRepository favorites;
   final WatchHistoryRepository history;
   final AppSettingsController settings;
+  final FollowRepository? follows;
+  final AssociationRepository? associations;
+  final SearchHistoryRepository? searchHistory;
 
   Map<String, dynamic> buildBackup({DateTime? now}) => {
         'format': formatId,
@@ -80,10 +97,28 @@ class BackupService {
         'appVersion': AppMeta.appVersion,
         'exportedAt': (now ?? DateTime.now()).toIso8601String(),
         'sources': sourceRepository.sources
+            .where((s) => !_isUnsafeSourceId(s.id))
             .map((s) => s.toBackupJson())
             .toList(),
-        'favorites': favorites.toJsonList(),
-        'history': history.toJsonList(),
+        'favorites': favorites.items
+            .where((f) => !_isLocalEntry(f.sourceId, f.vodId))
+            .map((f) => f.toJson())
+            .toList(),
+        'history': history.items
+            .where((h) => !_isLocalEntry(h.sourceId, h.vodId))
+            .map((h) => h.toJson())
+            .toList(),
+        if (follows != null)
+          'follows': follows!.items
+              .where((f) => !_isLocalEntry(f.sourceId, f.vodId))
+              .map((f) => f.toJson())
+              .toList(),
+        if (associations != null)
+          'associations': _portableAssociations(associations!.items)
+              .map((item) => item.toJson())
+              .toList(),
+        if (searchHistory != null)
+          'searchHistory': searchHistory!.items.where(_portableText).toList(),
         'settings': settings.toBackupJson(),
       };
 
@@ -224,10 +259,14 @@ class BackupService {
       for (final item in rawSources) {
         final source = _validateSource(item);
         if (source == null) {
-          if (item is Map && item['type'] == 'm3uPlaylist') {
-            final obsoleteId = item['id']?.toString().trim() ?? '';
-            if (obsoleteId.isNotEmpty) {
-              excludedSourceIds.add(obsoleteId);
+          if (item is Map) {
+            final rejectedRaw = _rawScalarId(item['id']);
+            final rejectedId = rejectedRaw?.trim() ?? '';
+            if (rejectedRaw != null &&
+                rejectedId.isNotEmpty &&
+                (item['type'] == 'm3uPlaylist' ||
+                    _isUnsafeSourceId(rejectedRaw))) {
+              excludedSourceIds.add(rejectedId);
             }
           }
           skipped += 1;
@@ -238,18 +277,35 @@ class BackupService {
         // 若本地已有相同规范化地址的源，则复用本地源并重映射该源的历史/收藏，避免跨设备重复导入。
         final existingByUrl = sourceRepository.findByNormalizedUrl(source.url);
         if (existingByUrl != null) {
+          if (_isUnsafeSourceId(existingByUrl.id)) {
+            excludedSourceIds.add(source.id);
+            skipped += 1;
+            continue;
+          }
           if (existingByUrl.id != source.id) {
             sourceIdRemap[source.id] = existingByUrl.id;
           }
+          await sourceRepository.mergeSourceTags(existingByUrl.id, source.tags);
           skipped += 1;
           continue;
         }
 
-        // 若同批内已有相同地址，同样合并映射。
+        // 若同批内已有相同地址，合并双方标签并重映射 ID。
         final batchId = batchUrlToId[urlKey];
         if (batchId != null) {
           if (batchId != source.id) {
             sourceIdRemap[source.id] = batchId;
+          }
+          if (source.tags.isNotEmpty) {
+            final idx = toInsert.indexWhere((s) => s.id == batchId);
+            if (idx != -1) {
+              toInsert[idx] = toInsert[idx].copyWith(
+                tags: VideoSource.normalizeTags([
+                  ...toInsert[idx].tags,
+                  ...source.tags,
+                ]),
+              );
+            }
           }
           skipped += 1;
           continue;
@@ -281,12 +337,14 @@ class BackupService {
       await settings.setActiveSourceId(sourceRepository.sources.first.id);
     }
 
-    // 2) 收藏 / 历史：隔离冲突源与淘汰旧源，并应用源 ID 重映射后合并。
-    final rawFavs = favorites.decodeList(json['favorites']);
+    // 2) 收藏 / 历史：隔离冲突源与淘汰旧源，并在模型 trim 前先过滤原始控制字符与本机路径，再应用源 ID 重映射合并。
+    final rawFavs = favorites.decodeList(_stripUnsafeRawEntries(json['favorites']));
     final mappedFavs = <FavoriteEntry>[];
     for (final fav in rawFavs) {
+      if (_isLocalEntry(fav.sourceId, fav.vodId)) continue;
       if (excludedSourceIds.contains(fav.sourceId)) continue;
       final mappedId = sourceIdRemap[fav.sourceId] ?? fav.sourceId;
+      if (_isLocalEntry(mappedId, fav.vodId)) continue;
       if (mappedId == fav.sourceId) {
         mappedFavs.add(fav);
       } else {
@@ -308,11 +366,13 @@ class BackupService {
     }
     final favoritesMerged = await favorites.mergeImported(mappedFavs);
 
-    final rawHist = history.decodeList(json['history']);
+    final rawHist = history.decodeList(_stripUnsafeRawEntries(json['history']));
     final mappedHist = <WatchHistoryEntry>[];
     for (final h in rawHist) {
+      if (_isLocalEntry(h.sourceId, h.vodId)) continue;
       if (excludedSourceIds.contains(h.sourceId)) continue;
       final mappedId = sourceIdRemap[h.sourceId] ?? h.sourceId;
+      if (_isLocalEntry(mappedId, h.vodId)) continue;
       if (mappedId == h.sourceId) {
         mappedHist.add(h);
       } else {
@@ -334,13 +394,102 @@ class BackupService {
             positionMs: h.positionMs,
             durationMs: h.durationMs,
             updatedAt: h.updatedAt,
+            watchedEpisodeIds: h.watchedEpisodeIds,
+            completedCurrentEpisode: h.completedCurrentEpisode,
+            nextEpisodeTitle: h.nextEpisodeTitle,
+            nextEpisodeId: h.nextEpisodeId,
+            nextEpisodeIndex: h.nextEpisodeIndex,
           ),
         );
       }
     }
     final historyMerged = await history.mergeImported(mappedHist);
 
-    // 3) 偏好设置（不含安全开关）。
+    var followsMerged = 0;
+    final followRepo = follows;
+    if (followRepo != null) {
+      final rawFollows = followRepo.decodeList(_stripUnsafeRawEntries(json['follows']));
+      final mappedFollows = <FollowEntry>[];
+      for (final item in rawFollows) {
+        if (_isLocalEntry(item.sourceId, item.vodId)) continue;
+        if (excludedSourceIds.contains(item.sourceId)) continue;
+        final mappedId = sourceIdRemap[item.sourceId] ?? item.sourceId;
+        if (_isLocalEntry(mappedId, item.vodId)) continue;
+        if (mappedId == item.sourceId) {
+          mappedFollows.add(item);
+        } else {
+          mappedFollows.add(
+            FollowEntry(
+              sourceId: mappedId,
+              sourceName:
+                  sourceRepository.findById(mappedId)?.name ?? item.sourceName,
+              vodId: item.vodId,
+              vodName: item.vodName,
+              pic: item.pic,
+              typeId: item.typeId,
+              typeName: item.typeName,
+              remarks: item.remarks,
+              knownEpisodeCount: item.knownEpisodeCount,
+              latestEpisodeTitle: item.latestEpisodeTitle,
+              latestEpisodeId: item.latestEpisodeId,
+              hasUpdate: item.hasUpdate,
+              lastCheckedAt: item.lastCheckedAt,
+              addedAt: item.addedAt,
+            ),
+          );
+        }
+      }
+      followsMerged = await followRepo.mergeImported(mappedFollows);
+    }
+
+    var associationsMerged = 0;
+    final assocRepo = associations;
+    if (assocRepo != null) {
+      final rawAssoc = assocRepo.decodeList(_stripUnsafeRawAssociations(json['associations']));
+      final mappedAssoc = <SourceAssociation>[];
+      for (final assoc in _portableAssociations(rawAssoc)) {
+        final links = <SourceAssociationLink>[];
+        for (final link in assoc.links) {
+          if (excludedSourceIds.contains(link.sourceId)) continue;
+          final mappedId = sourceIdRemap[link.sourceId] ?? link.sourceId;
+          if (_isLocalEntry(mappedId, link.vodId)) continue;
+          links.add(
+            SourceAssociationLink(
+              sourceId: mappedId,
+              sourceName:
+                  sourceRepository.findById(mappedId)?.name ?? link.sourceName,
+              vodId: link.vodId,
+              vodName: link.vodName,
+            ),
+          );
+        }
+        if (links.isEmpty) continue;
+        mappedAssoc.add(
+          SourceAssociation(
+            titleKey: assoc.titleKey,
+            displayName: assoc.displayName,
+            links: links,
+            updatedAt: assoc.updatedAt,
+          ),
+        );
+      }
+      associationsMerged = await assocRepo.mergeImported(mappedAssoc);
+    }
+
+    var searchHistoryMerged = 0;
+    final historyRepo = searchHistory;
+    if (historyRepo != null) {
+      final rawSearch = json['searchHistory'];
+      final keywords = <String>[];
+      if (rawSearch is List) {
+        for (final item in rawSearch) {
+          if (item is String && _portableText(item)) keywords.add(item);
+        }
+      }
+      searchHistoryMerged = await historyRepo.mergeImported(keywords);
+    }
+
+    // 3) 偏好设置（不含安全开关与代理）。
     var settingsApplied = false;
     final rawSettings = json['settings'];
     if (rawSettings is Map) {
@@ -354,15 +503,201 @@ class BackupService {
       favoritesMerged: favoritesMerged,
       historyMerged: historyMerged,
       settingsApplied: settingsApplied,
+      followsMerged: followsMerged,
+      associationsMerged: associationsMerged,
+      searchHistoryMerged: searchHistoryMerged,
     );
+  }
+
+  // 搜索词和片名不是文件名，不能以保留设备名或冒号为由误删正常文本、网址。
+  static final _localPathPrefix = RegExp(
+    r'^(?:[a-z]:[\\/]|[\\/]|file:|content://|%5c|%2f)',
+    caseSensitive: false,
+  );
+
+  static bool _portableText(String value) =>
+      !_localPathPrefix.hasMatch(value.trimLeft());
+
+  // 备份和 WebDAV 双向共用：混合关联只保留远程链接，过滤后为空则整条跳过。
+  static Iterable<SourceAssociation> _portableAssociations(
+    Iterable<SourceAssociation> items,
+  ) sync* {
+    for (final item in items) {
+      if (!_portableText(item.titleKey) || !_portableText(item.displayName)) {
+        continue;
+      }
+      final links = item.links
+          .where((link) =>
+              !_isLocalEntry(link.sourceId, link.vodId) &&
+              _portableText(link.sourceName) &&
+              _portableText(link.vodName))
+          .toList();
+      if (links.isEmpty) continue;
+      yield SourceAssociation(
+        titleKey: item.titleKey,
+        displayName: item.displayName,
+        links: links,
+        updatedAt: item.updatedAt,
+      );
+    }
+  }
+
+  static bool _isUnsafeSourceId(String raw) {
+    final sid = raw.trim().toLowerCase();
+    return sid == 'local' ||
+        sid == 'local_media' ||
+        sid.startsWith('local:') ||
+        !_portableText(sid) ||
+        _looksLikeLocalPathId(raw);
+  }
+
+  /// 铁律 C：本地播放路径与本地媒体记录绝不导出进 JSON 备份，导入时一律拒绝。
+  static bool _isLocalEntry(String sourceId, String vodId) {
+    if (_isUnsafeSourceId(sourceId)) {
+      return true;
+    }
+    return _looksLikeLocalPathId(vodId);
+  }
+
+  static final _localIdPattern = RegExp(
+    r'^(?:[a-z]:|[\\/]|file:|content:|smb:|%5c|%2f)',
+    caseSensitive: false,
+  );
+  static final _relativeTraversalPattern = RegExp(r'(?:^|/)\.\.(?:/|$)');
+
+  /// 仅拦截本机文件路径/UNC/设备路径/本地 URI、相对路径穿越与控制字符（含百分号变形）；
+  /// 不以普通冒号、保留设备名或合法 http(s):// 网址误伤远程 vodId。
+  static bool _looksLikeLocalPathId(String raw) {
+    if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(raw)) return true;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+
+    bool matchesLocal(String candidate) {
+      final lower = candidate.toLowerCase();
+      return _localIdPattern.hasMatch(candidate) ||
+          lower.contains('file:%2f%2f') ||
+          candidate.contains(r'\') ||
+          candidate == '.' ||
+          candidate.startsWith('./') ||
+          _relativeTraversalPattern.hasMatch(candidate) ||
+          SecurityGuard.isSafeLocalMediaPath(candidate);
+    }
+
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      if (trimmed.contains(r'\')) return true;
+      final uri = Uri.tryParse(trimmed);
+      if (uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https') ||
+          uri.host.isEmpty) {
+        return true;
+      }
+      return false;
+    }
+
+    if (matchesLocal(trimmed)) return true;
+    // 最多解码两轮百分号编码，拦住 file%3a///、c%3a/、%2e%2e/ 与二次编码绕过。
+    var decoded = trimmed;
+    for (var i = 0; i < 2; i++) {
+      String next;
+      try {
+        next = Uri.decodeComponent(decoded);
+      } catch (_) {
+        try {
+          next = Uri.decodeFull(decoded);
+        } catch (_) {
+          break;
+        }
+      }
+      if (next == decoded) break;
+      decoded = next;
+      if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(decoded)) return true;
+      if (matchesLocal(decoded.trim())) return true;
+    }
+    return false;
+  }
+
+  static List<Object?> _decodeRawList(Object? raw) {
+    Object? decoded = raw;
+    if (raw is String) {
+      if (raw.trim().isEmpty) return const [];
+      try {
+        decoded = jsonDecode(raw);
+      } catch (_) {
+        return const [];
+      }
+    }
+    return decoded is List ? decoded : const [];
+  }
+
+  /// P2-03：仅接受字符串或数字形态的标量 ID，在 toString() 前直接拒绝 List / Map / bool 等非标量类型，
+  /// 防止 `["/storage/emulated/0/private.mp4"]` 变成 `[/storage/...]` 绕过路径前缀过滤。
+  static String? _rawScalarId(Object? value) {
+    if (value is String) return value;
+    if (value is num) return value.toString();
+    return null;
+  }
+
+  static bool _isOptionalString(Object? value) =>
+      value == null || value is String;
+
+  static bool _isSafeRawEntryIds(Object? rawSourceId, Object? rawVodId) {
+    final sid = _rawScalarId(rawSourceId);
+    final vid = _rawScalarId(rawVodId);
+    if (sid == null || vid == null) return false;
+    return !_isUnsafeSourceId(sid) && !_looksLikeLocalPathId(vid);
+  }
+
+  static List<Object?> _stripUnsafeRawEntries(Object? raw) {
+    final list = _decodeRawList(raw);
+    return [
+      for (final item in list)
+        if (item is Map &&
+            _isSafeRawEntryIds(item['sourceId'], item['vodId']) &&
+            _isOptionalString(item['sourceName']) &&
+            _isOptionalString(item['vodName']))
+          item,
+    ];
+  }
+
+  static List<Object?> _stripUnsafeRawAssociations(Object? raw) {
+    final list = _decodeRawList(raw);
+    final cleaned = <Map<String, dynamic>>[];
+    for (final item in list) {
+      if (item is! Map) continue;
+      if (!_isOptionalString(item['titleKey']) ||
+          !_isOptionalString(item['displayName'])) {
+        continue;
+      }
+      final copy = Map<String, dynamic>.from(item);
+      final rawLinks = copy['links'];
+      copy['links'] = [
+        if (rawLinks is List)
+          for (final link in rawLinks)
+            if (link is Map &&
+                _isSafeRawEntryIds(link['sourceId'], link['vodId']) &&
+                _isOptionalString(link['sourceName']) &&
+                _isOptionalString(link['vodName']))
+              link,
+      ];
+      cleaned.add(copy);
+    }
+    return cleaned;
   }
 
   static VideoSource? _validateSource(Object? item) {
     if (item is! Map) return null;
     final map = Map<String, dynamic>.from(item);
+    final rawId = _rawScalarId(map['id']);
+    if (rawId == null || _isUnsafeSourceId(rawId)) return null;
+    if (map['url'] is! String || !_isOptionalString(map['name'])) return null;
     final source = VideoSource.tryFromJson(map);
     if (source == null) return null;
-    if (source.id.trim().isEmpty || source.id.length > 128) return null;
+    if (source.id.trim().isEmpty ||
+        source.id.length > 128 ||
+        _isUnsafeSourceId(source.id)) {
+      return null;
+    }
     var name = source.name.trim();
     if (name.isEmpty) return null;
     if (name.characters.length > 100) {
@@ -379,6 +714,7 @@ class BackupService {
       type: VideoSourceType.standardJson,
       url: url,
       createdAt: source.createdAt,
+      tags: source.tags,
     );
   }
 }

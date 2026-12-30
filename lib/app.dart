@@ -8,13 +8,21 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/constants/app_meta.dart';
+import 'core/network/proxy_config.dart';
+import 'data/repositories/association_repository.dart';
 import 'data/repositories/library_repository.dart';
+import 'data/repositories/search_history_repository.dart';
 import 'data/repositories/source_repository.dart';
+import 'data/repositories/webdav_repository.dart';
+import 'services/aggregate_search_service.dart';
 import 'services/app_player_controller.dart';
 import 'services/backup_service.dart';
+import 'services/follow_update_service.dart';
 import 'services/settings_service.dart';
+import 'services/subtitle_service.dart';
 import 'services/update_service.dart';
 import 'services/vod_service.dart';
+import 'services/webdav_service.dart';
 import 'ui/shell/adaptive_home_shell.dart';
 import 'ui/theme/app_theme.dart';
 import 'ui/widgets/app_brand_logo.dart';
@@ -47,18 +55,39 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
   late final WatchHistoryRepository _historyRepository =
       WatchHistoryRepository();
   late final FavoritesRepository _favoritesRepository = FavoritesRepository();
+  late final FollowRepository _followRepository = FollowRepository();
+  late final SearchHistoryRepository _searchHistoryRepository =
+      SearchHistoryRepository();
+  late final AssociationRepository _associationRepository =
+      AssociationRepository();
+  late final WebDavRepository _webDavRepository = WebDavRepository();
+  late final WebDavService _webDavService = WebDavService();
   late final VodService _vodService = widget.vodService ?? VodService();
+  late final AggregateSearchService _aggregateSearchService =
+      AggregateSearchService(vodService: _vodService);
+  late final FollowUpdateService _followUpdateService = FollowUpdateService(
+    vodService: _vodService,
+    follows: _followRepository,
+    sources: _sourceRepository,
+  );
+  late final SubtitleService _subtitleService = SubtitleService();
   late final bool _ownsUpdateService = widget.updateService == null;
   late final UpdateService _updateService =
       widget.updateService ?? UpdateService();
   late final AppPlayerController _playerController = AppPlayerController(
     enableNativePlayer: widget.enableNativePlayer,
   );
+  NetworkProxySettings? _lastObservedProxy;
+  bool? _lastObservedCompatibleDecode;
+
   late final BackupService _backupService = BackupService(
     sourceRepository: _sourceRepository,
     favorites: _favoritesRepository,
     history: _historyRepository,
     settings: _settingsController,
+    follows: _followRepository,
+    associations: _associationRepository,
+    searchHistory: _searchHistoryRepository,
   );
 
   @override
@@ -73,7 +102,12 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
       _sourceRepository.load(),
       _historyRepository.load(),
       _favoritesRepository.load(),
+      _followRepository.load(),
+      _searchHistoryRepository.load(),
+      _associationRepository.load(),
+      _webDavRepository.load(),
     ]);
+    if (!mounted) return;
     final activeId = _settingsController.activeSourceId;
     if (_sourceRepository.sources.isEmpty) {
       if (activeId != null) {
@@ -84,16 +118,50 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
         _sourceRepository.sources.first.id,
       );
     }
+    if (!mounted) return;
     await _playerController.setRate(_settingsController.playbackSpeed);
+    if (!mounted) return;
+    final initProxy = _settingsController.proxy;
+    final initCompatDecode = _settingsController.compatibleDecodeMode;
+    _lastObservedProxy = initProxy;
+    _lastObservedCompatibleDecode = initCompatDecode;
+    await _playerController.setCompatibleDecodeMode(initCompatDecode);
+    if (!mounted) return;
+    await _playerController.applyNetworkProxy();
+    if (!mounted) return;
+    _settingsController.addListener(_onSettingsChanged);
+    if (_settingsController.proxy != initProxy ||
+        _settingsController.compatibleDecodeMode != initCompatDecode) {
+      _onSettingsChanged();
+    }
+  }
+
+  void _onSettingsChanged() {
+    final nextProxy = _settingsController.proxy;
+    if (nextProxy != _lastObservedProxy) {
+      // 立即记录已派发的最新目标配置，确保 A→B→A 快速切回时必触发新一轮 applyNetworkProxy（P1-A）。
+      _lastObservedProxy = nextProxy;
+      unawaited(_playerController.applyNetworkProxy());
+    }
+    final nextCompatDecode = _settingsController.compatibleDecodeMode;
+    if (nextCompatDecode != _lastObservedCompatibleDecode) {
+      _lastObservedCompatibleDecode = nextCompatDecode;
+      unawaited(_playerController.setCompatibleDecodeMode(nextCompatDecode));
+    }
   }
 
   @override
   void dispose() {
+    _settingsController.removeListener(_onSettingsChanged);
     unawaited(_playerController.disposeOnce());
     _settingsController.dispose();
     _sourceRepository.dispose();
     _historyRepository.dispose();
     _favoritesRepository.dispose();
+    _followRepository.dispose();
+    _searchHistoryRepository.dispose();
+    _associationRepository.dispose();
+    _webDavRepository.dispose();
     if (_ownsUpdateService) {
       _updateService.dispose();
     }
@@ -130,8 +198,16 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
                   playerController: _playerController,
                   historyRepository: _historyRepository,
                   favoritesRepository: _favoritesRepository,
+                  followRepository: _followRepository,
+                  searchHistoryRepository: _searchHistoryRepository,
+                  associationRepository: _associationRepository,
+                  aggregateSearchService: _aggregateSearchService,
+                  followUpdateService: _followUpdateService,
+                  subtitleService: _subtitleService,
                   backupService: _backupService,
                   updateService: _updateService,
+                  webDavRepository: _webDavRepository,
+                  webDavService: _webDavService,
                   enableAutoUpdateCheck: widget.enableAutoUpdateCheck ??
                       (widget.updateService != null ||
                           widget.enableNativePlayer),

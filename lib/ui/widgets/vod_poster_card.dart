@@ -10,11 +10,17 @@ class VodPosterCard extends StatefulWidget {
     required this.item,
     required this.allowLan,
     required this.onTap,
+    this.allowLanProvider,
+    this.showTypeBadge = true,
   });
 
   final VodSummary item;
   final bool allowLan;
+  final bool Function()? allowLanProvider;
   final VoidCallback onTap;
+
+  /// 二级分类页传 false，避免每张封面左上角重复贴相同分类标签；首页与跨源搜索保持 true。
+  final bool showTypeBadge;
 
   @override
   State<VodPosterCard> createState() => _VodPosterCardState();
@@ -60,8 +66,12 @@ class _VodPosterCardState extends State<VodPosterCard> {
                       SafeCoverImage(
                         url: widget.item.pic,
                         allowLan: widget.allowLan,
+                        allowLanProvider: widget.allowLanProvider,
                         fit: BoxFit.cover,
-                        fallback: _CoverFallback(colorScheme: colorScheme),
+                        fallback: _CoverFallback(
+                          title: widget.item.name,
+                          typeName: widget.item.typeName,
+                        ),
                       ),
                       if (widget.item.remarks.isNotEmpty)
                         Positioned(
@@ -89,7 +99,8 @@ class _VodPosterCardState extends State<VodPosterCard> {
                             ),
                           ),
                         ),
-                      if (widget.item.typeName.isNotEmpty)
+                      if (widget.showTypeBadge &&
+                          widget.item.typeName.isNotEmpty)
                         Positioned(
                           left: 6,
                           top: 6,
@@ -137,20 +148,81 @@ class _VodPosterCardState extends State<VodPosterCard> {
   }
 }
 
+/// 无封面或封面加载失败时的深海渐变片名排版卡。
 class _CoverFallback extends StatelessWidget {
-  const _CoverFallback({required this.colorScheme});
+  const _CoverFallback({
+    required this.title,
+    this.typeName = '',
+  });
 
-  final ColorScheme colorScheme;
+  final String title;
+  final String typeName;
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: colorScheme.surfaceContainerHigh,
-      child: Center(
-        child: Icon(
-          Icons.movie_outlined,
-          size: 36,
-          color: colorScheme.onSurfaceVariant.withValues(alpha: 0.55),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final colors = isDark
+        ? const [Color(0xFF0C1E33), Color(0xFF14314F), Color(0xFF091321)]
+        : const [Color(0xFF1C3B5A), Color(0xFF274D73), Color(0xFF132942)];
+
+    return ExcludeSemantics(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: colors,
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              RichText(
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                text: TextSpan(
+                  text: title,
+                  style: const TextStyle(
+                    color: Color(0xFFF3F6FA),
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    height: 1.35,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+              ),
+              if (typeName.trim().isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.22),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: RichText(
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    text: TextSpan(
+                      text: typeName.trim(),
+                      style: const TextStyle(
+                        color: Color(0xFFD6E9F8),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );

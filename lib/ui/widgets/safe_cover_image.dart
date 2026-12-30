@@ -12,6 +12,7 @@ class SafeCoverImage extends StatefulWidget {
     required this.url,
     required this.allowLan,
     required this.fallback,
+    this.allowLanProvider,
     this.fit = BoxFit.cover,
     this.width,
     this.height,
@@ -21,6 +22,7 @@ class SafeCoverImage extends StatefulWidget {
 
   final String url;
   final bool allowLan;
+  final bool Function()? allowLanProvider;
   final Widget fallback;
   final BoxFit fit;
   final double? width;
@@ -57,18 +59,25 @@ class _SafeCoverImageState extends State<SafeCoverImage> {
   void _resolve() {
     final requestId = ++_requestId;
     final url = widget.url.trim();
+    final liveAllowLan = widget.allowLanProvider?.call() ?? widget.allowLan;
     if (url.isEmpty ||
-        !SecurityGuard.checkUrl(url, allowLan: widget.allowLan).allowed) {
+        !SecurityGuard.checkUrl(url, allowLan: liveAllowLan).allowed) {
       _bytes = null;
       return;
     }
-    final cached = _loader.peek(url, allowLan: widget.allowLan);
+    final cached = _loader.peek(url, allowLan: liveAllowLan);
     if (cached != null) {
       _bytes = cached;
       return;
     }
     _bytes = null;
-    _loader.load(url, allowLan: widget.allowLan).then((bytes) {
+    _loader
+        .load(
+      url,
+      allowLan: liveAllowLan,
+      allowLanProvider: widget.allowLanProvider ?? () => widget.allowLan,
+    )
+        .then((bytes) {
       if (!mounted || requestId != _requestId || bytes == null) {
         return;
       }

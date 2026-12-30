@@ -87,6 +87,19 @@ abstract class _JsonListStore<T> extends ChangeNotifier {
     await _persist();
   }
 
+  /// 批量删除指定 key；返回实际删除条数。
+  Future<int> removeMany(Iterable<String> keys) async {
+    final target = keys.where((k) => k.trim().isNotEmpty).toSet();
+    if (target.isEmpty) return 0;
+    final before = _items.length;
+    _items.removeWhere((e) => target.contains(keyOf(e)));
+    final removed = before - _items.length;
+    if (removed == 0) return 0;
+    notifyListeners();
+    await _persist();
+    return removed;
+  }
+
   Future<void> clear() async {
     if (_items.isEmpty) return;
     _items.clear();
@@ -188,7 +201,96 @@ class FavoritesRepository extends _JsonListStore<FavoriteEntry> {
 
   Future<int> mergeImported(List<FavoriteEntry> incoming) => mergeAll(
         incoming,
-        preferIncoming: (a, b) => false,
+        preferIncoming: (a, b) => b.addedAt.isAfter(a.addedAt),
+        sortNewestFirst: (a, b) => b.addedAt.compareTo(a.addedAt),
+      );
+}
+
+/// 追更仓库（最多 300 条，最近加入在前）。
+class FollowRepository extends _JsonListStore<FollowEntry> {
+  FollowRepository()
+      : super(prefsKey: AppMeta.followsPrefsKey, maxEntries: 300);
+
+  @override
+  String keyOf(FollowEntry item) => item.key;
+
+  @override
+  FollowEntry? decode(Map<String, dynamic> json) => FollowEntry.tryFromJson(json);
+
+  @override
+  Map<String, dynamic> encode(FollowEntry item) => item.toJson();
+
+  bool isFollowed(String sourceId, String vodId) =>
+      contains(LibraryKeys.of(sourceId, vodId));
+
+  FollowEntry? findFor(String sourceId, String vodId) =>
+      find(LibraryKeys.of(sourceId, vodId));
+
+  int get updateCount => items.where((e) => e.hasUpdate).length;
+
+  Future<bool> toggle(FollowEntry entry) async {
+    if (contains(entry.key)) {
+      await remove(entry.key);
+      return false;
+    }
+    await upsert(entry);
+    return true;
+  }
+
+  Future<void> markSeen(String key) async {
+    final idx = _items.indexWhere((e) => keyOf(e) == key);
+    if (idx == -1 || !_items[idx].hasUpdate) return;
+    _items[idx] = _items[idx].copyWith(
+      hasUpdate: false,
+      lastCheckedAt: DateTime.now(),
+    );
+    notifyListeners();
+    await _persist();
+  }
+
+  /// 详情加载成功后原地同步已读基线与红点（不打乱列表顺序）。
+  Future<void> syncSeenSnapshot(FollowEntry latest) async {
+    final idx = _items.indexWhere((e) => keyOf(e) == latest.key);
+    if (idx == -1) return;
+    final existing = _items[idx];
+    _items[idx] = existing.copyWith(
+      vodName: latest.vodName.isNotEmpty ? latest.vodName : existing.vodName,
+      pic: latest.pic.isNotEmpty ? latest.pic : existing.pic,
+      remarks: latest.remarks,
+      knownEpisodeCount: latest.knownEpisodeCount,
+      latestEpisodeTitle: latest.latestEpisodeTitle,
+      latestEpisodeId: latest.latestEpisodeId,
+      hasUpdate: false,
+      lastCheckedAt: DateTime.now(),
+    );
+    notifyListeners();
+    await _persist();
+  }
+
+  /// 追更批量检查一次性原子写回：原地更新保留顺序，仅落盘 1 次。
+  Future<int> applyCheckUpdates(
+    FollowEntry? Function(FollowEntry current) transform,
+  ) async {
+    var changed = 0;
+    for (var i = 0; i < _items.length; i++) {
+      final updated = transform(_items[i]);
+      if (updated != null) {
+        _items[i] = updated;
+        changed += 1;
+      }
+    }
+    if (changed > 0) {
+      notifyListeners();
+      await _persist();
+    }
+    return changed;
+  }
+
+  Future<int> mergeImported(List<FollowEntry> incoming) => mergeAll(
+        incoming,
+        // 同一次追更的已读基线、红点都会变化，旧版无检查时间才回退到加入时间。
+        preferIncoming: (a, b) =>
+            (b.lastCheckedAt ?? b.addedAt).isAfter(a.lastCheckedAt ?? a.addedAt),
         sortNewestFirst: (a, b) => b.addedAt.compareTo(a.addedAt),
       );
 }

@@ -8,6 +8,8 @@ enum VideoSourceType {
 /// 用户本地配置的单个标准 JSON 视频源。
 class VideoSource {
   static const int maxNameLength = 60;
+  static const int maxTagLength = 16;
+  static const int maxTagsPerSource = 8;
 
   const VideoSource({
     required this.id,
@@ -15,6 +17,7 @@ class VideoSource {
     this.type = VideoSourceType.standardJson,
     required this.url,
     required this.createdAt,
+    this.tags = const [],
   });
 
   final String id;
@@ -22,6 +25,7 @@ class VideoSource {
   final VideoSourceType type;
   final String url;
   final DateTime createdAt;
+  final List<String> tags;
 
   /// 供界面安全展示的脱敏地址。
   String get displayLocation => LogSanitizer.sanitize(url);
@@ -49,6 +53,7 @@ class VideoSource {
     VideoSourceType? type,
     String? url,
     DateTime? createdAt,
+    List<String>? tags,
   }) {
     return VideoSource(
       id: id ?? this.id,
@@ -56,6 +61,7 @@ class VideoSource {
       type: type ?? this.type,
       url: url ?? this.url,
       createdAt: createdAt ?? this.createdAt,
+      tags: tags ?? this.tags,
     );
   }
 
@@ -66,7 +72,37 @@ class VideoSource {
       'type': type.name,
       'url': url,
       'createdAt': createdAt.toIso8601String(),
+      if (tags.isNotEmpty) 'tags': tags,
     };
+  }
+
+  /// 规范化自定义标签：去空白、截断长度、大小写不敏感去重，最多 [maxTagsPerSource] 个。
+  static List<String> normalizeTags(Iterable<Object?> raw) {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final item in raw) {
+      var tag = item?.toString().replaceAll(RegExp(r'[\r\n\0,]'), ' ').trim() ??
+          '';
+      if (tag.isEmpty) continue;
+      if (tag.length > maxTagLength) {
+        tag = tag.substring(0, maxTagLength);
+      }
+      final key = tag.toLowerCase();
+      if (!seen.add(key)) continue;
+      result.add(tag);
+      if (result.length >= maxTagsPerSource) break;
+    }
+    return List<String>.unmodifiable(result);
+  }
+
+  static List<String> parseTags(Object? raw) {
+    if (raw is List) {
+      return normalizeTags(raw);
+    }
+    if (raw is String && raw.trim().isNotEmpty) {
+      return normalizeTags(raw.split(RegExp(r'[,，|/]')));
+    }
+    return const [];
   }
 
   /// 备份导出专用序列化（仅含标准 JSON 源字段，不含任何本机文件路径）。
@@ -91,6 +127,7 @@ class VideoSource {
       url: url,
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
           DateTime.now(),
+      tags: parseTags(json['tags']),
     );
   }
 
@@ -103,6 +140,7 @@ class VideoSource {
       url: json['url']?.toString().trim() ?? '',
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
           DateTime.now(),
+      tags: parseTags(json['tags']),
     );
   }
 }

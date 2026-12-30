@@ -6,12 +6,16 @@ import 'package:flutter/services.dart';
 
 import '../../core/constants/app_meta.dart';
 import '../../core/network/cover_image_loader.dart';
+import '../../core/network/friendly_error.dart';
+import '../../core/network/proxy_config.dart';
 import '../../data/repositories/library_repository.dart';
 import '../../data/repositories/source_repository.dart';
+import '../../data/repositories/webdav_repository.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/backup_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/update_service.dart';
+import '../../services/webdav_service.dart';
 import '../widgets/app_brand_logo.dart';
 import '../widgets/brand_customize_dialog.dart';
 import '../widgets/picked_file.dart';
@@ -34,6 +38,9 @@ class SettingsPage extends StatefulWidget {
     required this.backupService,
     required this.playerController,
     required this.updateService,
+    this.webDavRepository,
+    this.webDavService,
+    this.onOpenWebDav,
   });
 
   final AppSettingsController settingsController;
@@ -43,12 +50,59 @@ class SettingsPage extends StatefulWidget {
   final BackupService backupService;
   final AppPlayerController playerController;
   final UpdateService updateService;
+  final WebDavRepository? webDavRepository;
+  final WebDavService? webDavService;
+  final VoidCallback? onOpenWebDav;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  bool _webDavSyncing = false;
+
+  Future<void> _runWebDavSync({required bool upload}) async {
+    final repo = widget.webDavRepository;
+    final svc = widget.webDavService;
+    final active = repo?.activeConnection;
+    if (repo == null || svc == null || active == null) {
+      _showSnack('请先在「网盘/NAS」页面添加并启用 WebDAV 连接。');
+      return;
+    }
+    setState(() => _webDavSyncing = true);
+    try {
+      final report = upload
+          ? await svc.uploadSync(
+              connection: active,
+              backupService: widget.backupService,
+              allowLan: widget.settingsController.allowLanSources,
+              allowLanProvider: () => widget.settingsController.allowLanSources,
+            )
+          : await svc.downloadAndMergeSync(
+              connection: active,
+              backupService: widget.backupService,
+              allowLan: widget.settingsController.allowLanSources,
+              allowLanProvider: () => widget.settingsController.allowLanSources,
+            );
+      await repo.markSynced(active.id, report.syncedAt);
+      if (!mounted) return;
+      setState(() => _webDavSyncing = false);
+      _showSnack(report.summary);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _webDavSyncing = false);
+      _showSnack(FriendlyErrorFormatter.format(e, isWebDav: true));
+    }
+  }
+
+  static String _formatSyncTime(DateTime? dt) {
+    if (dt == null) return '尚未同步';
+    final local = dt.toLocal();
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${local.year}-${two(local.month)}-${two(local.day)} '
+        '${two(local.hour)}:${two(local.minute)}';
+  }
+
   void _showSnack(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -428,7 +482,90 @@ class _SettingsPageState extends State<SettingsPage> {
                               onChanged: settings.setAutoPlayNext,
                               title: const Text('自动连播下一集'),
                               subtitle: const Text(
-                                '当前剧集自然播放完毕后自动切换并播放下一集。',
+                                '当前剧集自然播放完毕后自动切换并播放下一集（片尾 15 秒可取消）。',
+                              ),
+                            ),
+                            SwitchListTile(
+                              key: const ValueKey('settings_compatible_decode'),
+                              value: settings.compatibleDecodeMode,
+                              onChanged: (v) async {
+                                final ok = await widget.playerController
+                                    .setCompatibleDecodeMode(v);
+                                if (!ok) {
+                                  _showSnack('切换解码模式失败，请重试。');
+                                  return;
+                                }
+                                await settings.setCompatibleDecodeMode(v);
+                              },
+                              title: const Text('兼容解码模式'),
+                              subtitle: const Text(
+                                '画面黑屏、花屏或卡顿时开启（切换为软件解码 hwdec=no）。',
+                              ),
+                            ),
+                            SwitchListTile(
+                              key: const ValueKey('settings_touch_gestures'),
+                              value: settings.touchGesturesEnabled,
+                              onChanged: settings.setTouchGesturesEnabled,
+                              title: const Text('触屏滑动与长按手势'),
+                              subtitle: const Text(
+                                '支持长按 2x 临时倍速、横滑进度与左亮右音；关闭可防躺看误触。',
+                              ),
+                            ),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '字幕外观',
+                                    style:
+                                        theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      for (final preset
+                                          in SubtitleColorPreset.values)
+                                        ChoiceChip(
+                                          label: Text(preset.label),
+                                          selected:
+                                              settings.subtitleColorPreset ==
+                                                  preset,
+                                          onSelected: (_) => settings
+                                              .setSubtitleColorPreset(preset),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      for (final bg
+                                          in SubtitleBgOpacityPreset.values)
+                                        ChoiceChip(
+                                          label: Text('底条：${bg.label}'),
+                                          selected:
+                                              settings.subtitleBgOpacityPreset ==
+                                                  bg,
+                                          onSelected: (_) => settings
+                                              .setSubtitleBgOpacityPreset(bg),
+                                        ),
+                                      FilterChip(
+                                        label: const Text('字幕描边阴影'),
+                                        selected:
+                                            settings.subtitleShadowEnabled,
+                                        onSelected:
+                                            settings.setSubtitleShadowEnabled,
+                                      ),
+                                    ],
+                                  ),
+                                ],
                               ),
                             ),
                             Padding(
@@ -471,6 +608,18 @@ class _SettingsPageState extends State<SettingsPage> {
                               ),
                             ),
                           ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // 3.5 网络代理
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: _ProxySettingsCard(
+                          settings: settings,
+                          playerController: widget.playerController,
                         ),
                       ),
                     ),
@@ -538,6 +687,87 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 14),
 
+                    // 4.5 WebDAV 双端手动同步
+                    if (widget.webDavRepository != null &&
+                        widget.webDavService != null) ...[
+                      ListenableBuilder(
+                        listenable: widget.webDavRepository!,
+                        builder: (context, _) {
+                          final activeDav =
+                              widget.webDavRepository!.activeConnection;
+                          return Card(
+                            key: const ValueKey('settings_webdav_sync_card'),
+                            child: Padding(
+                              padding: const EdgeInsets.all(18),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'WebDAV 双端手动同步',
+                                    style: theme.textTheme.titleMedium?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    activeDav == null
+                                        ? '尚未配置 WebDAV 连接。支持在电脑与手机间手动同步视频源、历史、收藏与追更（密码仅存本机，不随同步导出）。'
+                                        : '当前连接：${activeDav.name} · 同步文件：${activeDav.syncFilePath} · '
+                                            '上次同步：${_formatSyncTime(activeDav.lastSyncAt)}',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Wrap(
+                                    spacing: 10,
+                                    runSpacing: 10,
+                                    children: [
+                                      FilledButton.icon(
+                                        onPressed: activeDav == null ||
+                                                _webDavSyncing
+                                            ? null
+                                            : () =>
+                                                _runWebDavSync(upload: true),
+                                        icon: const Icon(
+                                          Icons.cloud_upload_outlined,
+                                          size: 18,
+                                        ),
+                                        label:
+                                            const Text('上传本地记录到 WebDAV'),
+                                      ),
+                                      FilledButton.tonalIcon(
+                                        onPressed: activeDav == null ||
+                                                _webDavSyncing
+                                            ? null
+                                            : () =>
+                                                _runWebDavSync(upload: false),
+                                        icon: const Icon(
+                                          Icons.cloud_download_outlined,
+                                          size: 18,
+                                        ),
+                                        label: const Text('从 WebDAV 下载合并'),
+                                      ),
+                                      if (widget.onOpenWebDav != null)
+                                        OutlinedButton.icon(
+                                          onPressed: widget.onOpenWebDav,
+                                          icon: const Icon(
+                                            Icons.cloud_outlined,
+                                            size: 18,
+                                          ),
+                                          label: const Text('管理 WebDAV 连接'),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 14),
+                    ],
+
                     // 5. 安全与缓存
                     Card(
                       child: Column(
@@ -600,7 +830,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             const _InfoRow(
                               label: '触屏手势',
                               value:
-                                  '左右滑动调进度 ｜ 双击左右 ±10 秒 ｜ 右侧上下调音量 ｜ 长按 2.0x 临时加速',
+                                  '左右滑动调进度 ｜ 双击左右 ±10 秒 ｜ 左侧上下调亮度 ｜ 右侧上下调音量 ｜ 长按 2.0x 临时加速',
                             ),
                           ],
                         ),
@@ -749,6 +979,185 @@ class _SettingsPageState extends State<SettingsPage> {
           );
         },
       ),
+    );
+  }
+}
+
+class _ProxySettingsCard extends StatefulWidget {
+  const _ProxySettingsCard({
+    required this.settings,
+    required this.playerController,
+  });
+
+  final AppSettingsController settings;
+  final AppPlayerController playerController;
+
+  @override
+  State<_ProxySettingsCard> createState() => _ProxySettingsCardState();
+}
+
+class _ProxySettingsCardState extends State<_ProxySettingsCard> {
+  late NetworkProxySettings _lastObservedProxy = widget.settings.proxy;
+  late NetworkProxyMode _draftMode = widget.settings.proxy.mode;
+  late final TextEditingController _hostController =
+      TextEditingController(text: widget.settings.proxy.host);
+  late final TextEditingController _portController = TextEditingController(
+    text: widget.settings.proxy.port > 0
+        ? widget.settings.proxy.port.toString()
+        : '',
+  );
+  int _applyOpSeq = 0;
+
+  @override
+  void didUpdateWidget(covariant _ProxySettingsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_lastObservedProxy != widget.settings.proxy) {
+      _lastObservedProxy = widget.settings.proxy;
+      _draftMode = widget.settings.proxy.mode;
+      if (widget.settings.proxy.host != _hostController.text) {
+        _hostController.text = widget.settings.proxy.host;
+      }
+      final nextPortText = widget.settings.proxy.port > 0
+          ? widget.settings.proxy.port.toString()
+          : '';
+      if (nextPortText != _portController.text) {
+        _portController.text = nextPortText;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _hostController.dispose();
+    _portController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _apply(NetworkProxyMode mode) async {
+    final safeHost = NetworkProxySettings.sanitizeHost(_hostController.text);
+    final safePort = NetworkProxySettings.sanitizePort(
+      int.tryParse(_portController.text.trim()) ?? 0,
+    );
+    if (mode == NetworkProxyMode.custom &&
+        (safeHost.isEmpty || safePort == 0)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请填写有效的代理主机与端口（1–65535）。')),
+      );
+      return;
+    }
+    final normalizedNext = NetworkProxySettings(
+      mode: mode,
+      host: safeHost,
+      port: safePort,
+    );
+    final opSeq = ++_applyOpSeq;
+    setState(() {
+      _draftMode = mode;
+    });
+    await widget.settings.setProxy(normalizedNext);
+    if (!mounted || opSeq != _applyOpSeq) return;
+    final applied = await widget.playerController.applyNetworkProxy();
+    if (!mounted ||
+        opSeq != _applyOpSeq ||
+        widget.settings.proxy != normalizedNext) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          applied
+              ? '代理设置已保存，将在新请求与下次起播时生效。'
+              : '代理设置已保存，但播放内核应用或回读失败，下次起播前将强制复核并拦截。',
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '网络代理',
+          style: theme.textTheme.titleMedium?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '接口、封面与播放拉流共用此配置。URL 与 IP 安全校验（协议白名单、回环/内网地址拦截、重定向逐跳复检）始终生效。'
+          '「跟随系统」读取 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 环境变量（不读取 Windows 系统注册表或 Android 系统代理，暂不支持 SOCKS5）。'
+          '直连时会在本机做 DNS 安全预检；实际走代理时目标域名由代理端解析。'
+          '「关闭代理」会强制直连，并通过播放内核写入 http_proxy=none 覆盖环境变量中的代理。',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            ChoiceChip(
+              label: const Text('跟随系统'),
+              selected: _draftMode == NetworkProxyMode.system,
+              onSelected: (_) => _apply(NetworkProxyMode.system),
+            ),
+            ChoiceChip(
+              label: const Text('自定义 HTTP(S)'),
+              selected: _draftMode == NetworkProxyMode.custom,
+              onSelected: (_) {
+                setState(() {
+                  _draftMode = NetworkProxyMode.custom;
+                });
+              },
+            ),
+            ChoiceChip(
+              label: const Text('关闭代理'),
+              selected: _draftMode == NetworkProxyMode.off,
+              onSelected: (_) => _apply(NetworkProxyMode.off),
+            ),
+          ],
+        ),
+        if (_draftMode == NetworkProxyMode.custom) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  controller: _hostController,
+                  decoration: const InputDecoration(
+                    labelText: '代理主机',
+                    hintText: '127.0.0.1 或 proxy.example.com',
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextField(
+                  controller: _portController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '端口',
+                    hintText: '7890',
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilledButton.tonal(
+              onPressed: () => _apply(NetworkProxyMode.custom),
+              child: const Text('保存自定义代理'),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }
