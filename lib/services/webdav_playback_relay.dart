@@ -1,6 +1,6 @@
 part of 'webdav_service.dart';
 
-typedef _MediaRoute = ({Uri url, bool credentials});
+typedef _MediaRoute = ({Uri url, bool credentials, bool manifest});
 
 final class WebDavPlaybackRelay {
   WebDavPlaybackRelay._(
@@ -46,7 +46,11 @@ final class WebDavPlaybackRelay {
   }
 
   Uri _register(Uri url, bool credentials, {bool manifest = false}) {
-    final route = (url: url.replace(userInfo: ''), credentials: credentials);
+    final route = (
+      url: url.replace(userInfo: ''),
+      credentials: credentials,
+      manifest: manifest,
+    );
     return _registered.putIfAbsent(route, () {
       if (_closed || _routes.length >= 50000) {
         throw WebDavException('播放会话已结束或分片过多。');
@@ -65,7 +69,7 @@ final class WebDavPlaybackRelay {
 
   // 仅注册播放列表实际引用的资源。跨源后的子列表、分片、密钥均不可取回凭据。
   String _rewrite(String playlist, Uri base, bool credentials) {
-    String child(String ref) {
+    String child(String ref, {bool manifest = false}) {
       final url = base.resolve(ref);
       if (!['https', 'http'].contains(url.scheme) || url.host.isEmpty) {
         throw WebDavException('播放列表包含不支持的资源。');
@@ -73,19 +77,31 @@ final class WebDavPlaybackRelay {
       return _register(
         url,
         credentials && WebDavService.isSameOrigin(base, url),
+        manifest: manifest,
       ).toString();
     }
 
     final attribute = RegExp(r'URI="([^"]+)"');
+    var nextLineIsVariantManifest = false;
     return const LineSplitter()
         .convert(playlist)
         .map((line) {
           final text = line.trim();
           if (text.isEmpty) return '';
-          if (!text.startsWith('#')) return child(text);
+          if (!text.startsWith('#')) {
+            final isVariant = nextLineIsVariantManifest;
+            nextLineIsVariantManifest = false;
+            return child(text, manifest: isVariant);
+          }
+          if (text.startsWith('#EXT-X-STREAM-INF:')) {
+            nextLineIsVariantManifest = true;
+          }
+          final tagIsPlaylistAttr =
+              text.startsWith('#EXT-X-I-FRAME-STREAM-INF:') ||
+              text.startsWith('#EXT-X-MEDIA:');
           return text.replaceAllMapped(
             attribute,
-            (m) => 'URI="${child(m[1]!)}"',
+            (m) => 'URI="${child(m[1]!, manifest: tagIsPlaylistAttr)}"',
           );
         })
         .join('\n');
@@ -122,12 +138,30 @@ final class WebDavPlaybackRelay {
         readBody: false,
         relay: this,
         onMedia: (upstream, finalUri, credentials, remaining) async {
-          final code = response.statusCode = upstream.statusCode;
-          if (code < 200 || code >= 300) return;
+          final code = upstream.statusCode;
+          if (code < 200 || code >= 300) {
+            response.statusCode = code;
+            return;
+          }
           final type = upstream.headers['content-type'] ?? '';
           if (playlist ||
               _isManifest(finalUri) ||
               type.toLowerCase().contains('mpegurl')) {
+            // 清单正文需要完整重写，禁止返回无 Content-Range 的 206 或截断清单。
+            if (code == HttpStatus.partialContent) {
+              final contentRange = upstream.headers['content-range'] ?? '';
+              final fullRangeMatch = RegExp(
+                r'^bytes\s+0-(\d+)/(\d+)$',
+                caseSensitive: false,
+              ).firstMatch(contentRange.trim());
+              final isFullContent = fullRangeMatch != null &&
+                  (int.tryParse(fullRangeMatch.group(1)!) ?? -1) + 1 ==
+                      (int.tryParse(fullRangeMatch.group(2)!) ?? -2);
+              if (!isFullContent && range != null) {
+                throw WebDavException('播放列表不支持分段读取。');
+              }
+            }
+            response.statusCode = HttpStatus.ok;
             response.headers.set(
               'content-type',
               'application/vnd.apple.mpegurl',
@@ -144,12 +178,17 @@ final class WebDavPlaybackRelay {
               secrets: WebDavService._secretsOf(_connection),
             );
             final body = utf8.encode(
-              _rewrite(utf8.decode(bytes), finalUri, credentials),
+              _rewrite(
+                utf8.decode(bytes, allowMalformed: true),
+                finalUri,
+                credentials,
+              ),
             );
             response.contentLength = body.length;
             response.add(body);
             return;
           }
+          response.statusCode = code;
           for (final key in [
             'content-type',
             'content-range',

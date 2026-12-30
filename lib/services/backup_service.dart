@@ -537,9 +537,30 @@ class BackupService {
         !_portableText(sid)) {
       return true;
     }
-    if (!_portableText(vodId) ||
-        SecurityGuard.isUncOrDevicePath(vodId) ||
-        SecurityGuard.isSafeLocalMediaPath(vodId)) {
+    return _looksLikeLocalPathId(vodId);
+  }
+
+  static final _localIdPattern = RegExp(
+    r'^(?:[a-z]:|[\\/]|file:|content:|smb:|%5c|%2f)',
+    caseSensitive: false,
+  );
+
+  /// 仅拦截本机文件路径/UNC/设备路径/本地 URI 与控制字符；
+  /// 不以普通冒号、保留设备名或 http(s):// 网址误伤合法远程 vodId。
+  static bool _looksLikeLocalPathId(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+    if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(trimmed)) return true;
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      return false;
+    }
+    if (_localIdPattern.hasMatch(trimmed) ||
+        lower.contains('file:%2f%2f') ||
+        trimmed.contains(r'\') ||
+        trimmed == '..' ||
+        trimmed.startsWith('../') ||
+        SecurityGuard.isSafeLocalMediaPath(trimmed)) {
       return true;
     }
     return false;

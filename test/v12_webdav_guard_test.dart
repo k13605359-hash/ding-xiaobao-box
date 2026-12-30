@@ -639,4 +639,197 @@ void main() {
     await player.leavePage(owner);
     expect(relay.isClosed, isTrue);
   });
+
+  test('P1-2 WebDAV 第 3 次异步重连不提前关转发器，耗尽后关闭；P2-3 未就绪完播释放转发器', () async {
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (req) async {
+        if (req.method == 'HEAD') return _reply(200);
+        return _reply(200, body: 'chunk');
+      },
+    );
+    final target = await service.resolvePlaybackTarget(_nas, _movie);
+    final relay = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay.close);
+    final player = AppPlayerController(
+      enableNativePlayer: false,
+      hostLookup: _public,
+    );
+    addTearDown(player.disposeOnce);
+    expect(
+      await player.openRemoteStream(
+        target.uri.toString(),
+        allowLan: false,
+        webDavRelay: relay,
+      ),
+      isTrue,
+    );
+
+    final client = _NativeIo().createHttpClient(null)
+      ..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      // 模拟真机 player.open() 刚派发完尚未收到 playing=true 的异步窗口。
+      await player.debugTriggerReconnect('lost-$attempt', onOpen: () async {});
+      expect(player.retryCountForTest, attempt);
+      expect(relay.isClosed, isFalse, reason: '第 $attempt 次重连期间不得提前关闭转发器');
+      final res = await (await client.getUrl(relay.uri)).close();
+      expect(res.statusCode, 200);
+      expect(await utf8.decoder.bind(res).join(), 'chunk');
+    }
+
+    // 第 3 次重连真正失败并再次触发错误（重试耗尽）后，转发器必须释放。
+    await player.debugTriggerReconnect('exhausted', onOpen: () async {});
+    expect(relay.isClosed, isTrue);
+
+    // P2-3: 未就绪 END_FILE 报错也应立即释放本机转发器。
+    final relay2 = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay2.close);
+    player.strictUnreadyCompletedForTest = true;
+    expect(
+      await player.openRemoteStream(
+        target.uri.toString(),
+        allowLan: false,
+        webDavRelay: relay2,
+      ),
+      isTrue,
+    );
+    player.debugEmitCompleted();
+    expect(player.hasPlaybackError, isTrue);
+    expect(relay2.isClosed, isTrue);
+  });
+
+  test('P1-3 / P2-2 主清单无后缀子清单带 Range 返回 200 且宽容解码非 UTF-8 注释', () async {
+    final calls = <WebDavTransportRequest>[];
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (req) async {
+        calls.add(req);
+        if (req.method == 'HEAD') return _reply(200);
+        if (req.uri.path == '/dav/master.m3u8') {
+          return _reply(
+            200,
+            body:
+                '#EXTM3U\n'
+                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="zh",URI="https://cdn.example.org/audio?sig=1"\n'
+                '#EXT-X-STREAM-INF:BANDWIDTH=800000\n'
+                'https://cdn.example.org/variant?token=xyz\n',
+          );
+        }
+        if (req.uri.path == '/variant') {
+          // 含非 UTF-8 字节（模拟 GBK 注释）检验 allowMalformed 宽容解码。
+          final raw = <int>[
+            ...utf8.encode('#EXTM3U\n#EXTINF:5,'),
+            0xB2,
+            0xE2,
+            0xCA,
+            0xD4,
+            ...utf8.encode('\nseg0.ts\n'),
+          ];
+          return WebDavTransportResponse(
+            statusCode: 200,
+            headers: const {'content-type': 'application/vnd.apple.mpegurl'},
+            contentLength: raw.length,
+            bodyStream: Stream.value(raw),
+          );
+        }
+        if (req.uri.path == '/audio') {
+          return _reply(
+            200,
+            body: '#EXTM3U\n#EXTINF:5,\na0.aac\n',
+            headers: const {'content-type': 'application/vnd.apple.mpegurl'},
+          );
+        }
+        return _reply(200, body: 'media-bytes');
+      },
+    );
+    const entry = WebDavEntry(
+      path: '/master.m3u8',
+      rawHref: '/dav/master.m3u8',
+      name: 'master.m3u8',
+      isDirectory: false,
+    );
+    final target = await service.resolvePlaybackTarget(_nas, entry);
+    final relay = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay.close);
+
+    final client = _NativeIo().createHttpClient(null)
+      ..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+
+    final masterRes = await (await client.getUrl(relay.uri)).close();
+    expect(masterRes.statusCode, 200);
+    final masterText = await utf8.decoder.bind(masterRes).join();
+    final uris = RegExp(
+      r'http://127\.0\.0\.1:\d+/[^\s"]+',
+    ).allMatches(masterText).map((m) => Uri.parse(m[0]!)).toList();
+    expect(uris, hasLength(2));
+    expect(uris[0].path, endsWith('.m3u8'));
+    expect(uris[1].path, endsWith('.m3u8'));
+
+    // 模拟 libmpv 对无后缀子清单发送 Range: bytes=0-，验证不向上游透传 Range 且返回 200。
+    final variantReq = await client.getUrl(uris[1]);
+    variantReq.headers.set('Range', 'bytes=0-');
+    final variantRes = await variantReq.close();
+    expect(variantRes.statusCode, 200);
+    final variantText = await utf8.decoder.bind(variantRes).join();
+    final segUri = Uri.parse(const LineSplitter().convert(variantText).last);
+    expect(segUri.origin, relay.uri.origin);
+    expect(segUri.path, endsWith('.ts'));
+
+    final variantUpstream = calls.firstWhere((r) => r.uri.path == '/variant');
+    expect(variantUpstream.headers, isNot(contains('Range')));
+    expect(variantUpstream.headers, isNot(contains('Authorization')));
+
+    final segRes = await (await client.getUrl(segUri)).close();
+    expect(segRes.statusCode, 200);
+    expect(await utf8.decoder.bind(segRes).join(), 'media-bytes');
+  });
+
+  test('P1-3 非 .m3u8 入口收到半截 206 清单拒绝重写，返回 502', () async {
+    final service = WebDavService(
+      dnsLookup: _public,
+      transport: (req) async {
+        if (req.method == 'HEAD') return _reply(200);
+        return _reply(
+          206,
+          body: '#EXTM3U\n#EXT',
+          headers: const {
+            'content-type': 'application/vnd.apple.mpegurl',
+            'content-range': 'bytes 0-11/100',
+          },
+        );
+      },
+    );
+    final target = await service.resolvePlaybackTarget(_nas, _movie);
+    final relay = await service.startPlaybackRelay(
+      _nas,
+      target,
+      allowLanProvider: () => false,
+    );
+    addTearDown(relay.close);
+
+    final client = _NativeIo().createHttpClient(null)
+      ..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+
+    final req = await client.getUrl(relay.uri);
+    req.headers.set('Range', 'bytes=0-11');
+    final res = await req.close();
+    await res.drain<void>();
+    expect(res.statusCode, HttpStatus.badGateway);
+  });
 }

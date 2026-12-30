@@ -926,7 +926,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
               _hasPlaybackError = true;
               _statusText = '播放异常：$openErr';
               notifyListeners();
-              unawaited(_maybeRetryAfterError(openErr));
+              // WebDAV 起播返回 false 时外层 finally 会立即关闭临时转发器，不再调度注定中止的假重连。
+              if (webDavRelay == null) {
+                unawaited(_maybeRetryAfterError(openErr));
+              }
             }
           } else {
             notifyListeners();
@@ -1345,6 +1348,14 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final stopped = (_player == null && nativeStopForTest == null) ||
         await _stopNativeSerialized(_player);
     if (stale()) return;
+    if (!stopped) {
+      // 停播失败意味着旧流（含本地沙盒流）仍可能存活，严禁在旧流上改写白名单或原生属性。
+      _nativeWhitelistMode = _NativeWhitelistMode.unknown;
+      _hasPlaybackError = true;
+      _statusText = '原生播放器停播失败，已阻止切换，请重试。';
+      notifyListeners();
+      return;
+    }
     await _writeNativeProperty('sub-delay', '0.0');
     if (stale()) return;
     var restored = !restoreWhitelist;
@@ -1368,12 +1379,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _writeNativeProperty('http-header-fields', '');
       if (stale()) return;
     }
-    if (!restored || !stopped) {
-      if (!restored) _nativeWhitelistMode = _NativeWhitelistMode.unknown;
+    if (!restored) {
+      _nativeWhitelistMode = _NativeWhitelistMode.unknown;
       _hasPlaybackError = true;
-      _statusText = !restored
-          ? '无法确认远程安全白名单已恢复，下次起播前将重新校验。'
-          : '原生播放器停播失败，已阻止切换，请重试。';
+      _statusText = '无法确认远程安全白名单已恢复，下次起播前将重新校验。';
       notifyListeners();
     }
   }
@@ -1410,6 +1419,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         !_mediaReady &&
         _duration == Duration.zero) {
       _completedGeneration = _openGeneration;
+      if (_webDavRelay != null) {
+        _releaseRelay();
+        _activeCleanUrl = null;
+      }
       _isPlaying = false;
       _isBuffering = false;
       _hasPlaybackError = true;
@@ -1544,8 +1557,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _retrying ||
         _opening ||
         activeUrl == null ||
-        (player == null && !allowWithoutNativePlayerForTest) ||
-        _retryCount >= 3) {
+        (player == null && !allowWithoutNativePlayerForTest)) {
+      return;
+    }
+    if (_retryCount >= 3) {
+      // 第 3 次重连真正失败并再次报错耗尽时，才关闭 WebDAV 临时转发器。
+      if (_webDavRelay != null && !_isPlaying) {
+        _releaseRelay();
+        _activeCleanUrl = null;
+        _manualStop = true;
+      }
       return;
     }
 
@@ -1556,6 +1577,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final generation = _openGeneration;
     final lastPosition = player?.state.position ?? _position;
     final knownDuration = player?.state.duration ?? _duration;
+    var openDispatched = false;
 
     try {
       _hasPlaybackError = true;
@@ -1698,6 +1720,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
       }
+      openDispatched = true;
       (onPostReconnectRestore ?? onPostReconnectRestoreForTest)
           ?.call(_rate, seekTarget);
       // 将「外挂字幕恢复」与「播放流重连」彻底解耦：同步写入 _pendingRollbackSnapshot 后立即返回释放 _retrying，
@@ -1722,8 +1745,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
       }
     } finally {
-      if (generation == _openGeneration && _retryCount >= 3 &&
-          _hasPlaybackError && _webDavRelay != null && !_isPlaying) {
+      if (!openDispatched &&
+          generation == _openGeneration &&
+          _retryCount >= 3 &&
+          _hasPlaybackError &&
+          _webDavRelay != null &&
+          !_isPlaying) {
         _releaseRelay();
         _activeCleanUrl = null;
         _manualStop = true;
@@ -2617,7 +2644,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     final player = _player;
     if (player != null) {
-      await _stopNativeSerialized(player);
+      final stopped = await _stopNativeSerialized(player);
+      if (!stopped) {
+        _nativeWhitelistMode = _NativeWhitelistMode.unknown;
+        return;
+      }
     }
     if (_disposed ||
         _openGeneration != stopOpenGen ||
@@ -2731,6 +2762,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_isLocalPlayback) {
       return _ProxyApplyOutcome.applied;
     }
+    // 原生停播失败时旧流仍可能存活（甚至处于 localOnly），严禁按空闲态向旧流写入远端代理或白名单。
+    if ((_manualStop && _hasNativeStream) ||
+        _nativeWhitelistMode == _NativeWhitelistMode.localOnly) {
+      _statusText = '旧视频尚未安全停播，已阻止切换代理，请先停止播放后重试。';
+      notifyListeners();
+      return _ProxyApplyOutcome.failed;
+    }
     final isActiveStream = activeUrlAtStart != null;
     bool isStreamExpired() => isActiveStream
         ? (_manualStop ||
@@ -2738,7 +2776,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             _activeCleanUrl != activeUrlAtStart)
         : (_openGeneration != openGenAtStart ||
             _activeCleanUrl != null ||
-            _isLocalPlayback);
+            _isLocalPlayback ||
+            _hasNativeStream ||
+            _nativeWhitelistMode == _NativeWhitelistMode.localOnly);
 
     // 若空闲期间发起的 apply 在写完瞬间恰遇新流起播，仅当新流所需代理通道与已写通道不一致时判过期，
     // 既杜绝 system+NO_PROXY 串写，又不误杀同代理代次的并发设置写入。
@@ -2746,7 +2786,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (isActiveStream) {
         return isStreamExpired();
       }
-      if (_isLocalPlayback) return true;
+      if (_isLocalPlayback ||
+          _nativeWhitelistMode == _NativeWhitelistMode.localOnly ||
+          (_manualStop && _hasNativeStream)) {
+        return true;
+      }
       if (_openGeneration == openGenAtStart && _activeCleanUrl == null) {
         return false;
       }

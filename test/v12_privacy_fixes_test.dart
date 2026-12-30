@@ -260,4 +260,77 @@ void main() {
     expect(follows.items.single.hasUpdate, isFalse);
     expect(follows.items.single.knownEpisodeCount, 2);
   });
+
+  test('P2-1 远程 http(s) 网址与冒号型 vodId 在导入导出和 WebDAV 同步中保留，本地路径继续拦截', () async {
+    final backup = _backup();
+    const urlVodId = 'https://site.example.org/detail/1001';
+    const colonVodId = 'tmdb:550';
+    const wordVodId = 'con';
+    final now = DateTime.utc(2026, 12, 30);
+
+    await backup.favorites.upsert(
+      FavoriteEntry(
+        sourceId: 'remote',
+        sourceName: '站点',
+        vodId: urlVodId,
+        vodName: '网址ID影片',
+        addedAt: now,
+      ),
+    );
+    await backup.favorites.upsert(
+      FavoriteEntry(
+        sourceId: 'remote',
+        sourceName: '站点',
+        vodId: r'\\server\share\private.mp4',
+        vodName: '非法UNC',
+        addedAt: now,
+      ),
+    );
+    await backup.history.upsert(
+      WatchHistoryEntry(
+        sourceId: 'remote',
+        sourceName: '站点',
+        vodId: colonVodId,
+        vodName: '冒号ID影片',
+        lineIndex: 0,
+        episodeIndex: 0,
+        updatedAt: now,
+      ),
+    );
+    await backup.follows!.upsert(
+      FollowEntry(
+        sourceId: 'remote',
+        sourceName: '站点',
+        vodId: wordVodId,
+        vodName: '短词ID剧集',
+        addedAt: now,
+      ),
+    );
+    await backup.associations!.rememberPair(
+      title: '跨源网址ID',
+      a: link(urlVodId),
+      b: link(colonVodId, 'remote2'),
+    );
+
+    final exported = backup.exportJson(now: now);
+    expect(exported, contains(urlVodId));
+    expect(exported, contains(colonVodId));
+    expect(exported, contains(wordVodId));
+    expect(exported, isNot(contains('private.mp4')));
+
+    SharedPreferences.setMockInitialValues({});
+    final receiver = _backup();
+    final report = await receiver.importJson(exported);
+    expect(report.favoritesMerged, 1);
+    expect(report.historyMerged, 1);
+    expect(report.followsMerged, 1);
+    expect(report.associationsMerged, 1);
+    expect(receiver.favorites.items.single.vodId, urlVodId);
+    expect(receiver.history.items.single.vodId, colonVodId);
+    expect(receiver.follows!.items.single.vodId, wordVodId);
+    expect(
+      receiver.associations!.items.single.links.map((e) => e.vodId),
+      containsAll([urlVodId, colonVodId]),
+    );
+  });
 }

@@ -297,4 +297,59 @@ void main() {
     expect(await player.setCompatibleDecodeMode(true), isTrue);
     expect(player.compatibleDecodeMode, isTrue);
   });
+
+  test('P1-1 本地播放 stop 抛错不得改写白名单，再切代理拒写，重停成功才恢复直连', () async {
+    expect(await player.openLocalFile(path), isTrue);
+    expect(native.properties[_demuxer], _local);
+    native.writes.clear();
+    native.stopFails = true;
+    await player.stop();
+    expect(native.stops, 1);
+    expect(native.writes, isEmpty);
+    expect(native.properties[_demuxer], _local);
+    expect(player.hasPlaybackError, isTrue);
+    expect(player.nativeWhitelistModeForTest, 'unknown');
+
+    NetworkProxyRuntime.apply(_proxy);
+    expect(await player.applyNetworkProxy(), isFalse);
+    expect(native.writes, isEmpty);
+    expect(native.properties[_demuxer], _local);
+
+    native.stopFails = false;
+    await player.stop();
+    expect(native.stops, 2);
+    expect(player.hasPlaybackError, isFalse);
+    native.expectStrict();
+    expect(await player.applyNetworkProxy(), isTrue);
+    expect(native.properties[_demuxer], contains('httpproxy'));
+  });
+
+  test('P1-1 切流停播抛错后切换代理拒绝向未停本地/远程旧流写入', () async {
+    expect(await player.openLocalFile(path), isTrue);
+    native.writes.clear();
+    native.stopFails = true;
+    expect(await player.openRemoteStream(_remote, allowLan: false), isFalse);
+    expect(native.writes, isEmpty);
+    expect(native.properties[_demuxer], _local);
+
+    NetworkProxyRuntime.apply(_proxy);
+    expect(await player.applyNetworkProxy(), isFalse);
+    expect(native.writes, isEmpty);
+    expect(native.properties[_demuxer], _local);
+
+    native.stopFails = false;
+    expect(await player.openRemoteStream(_remote, allowLan: false), isTrue);
+    expect(native.properties[_demuxer], contains('httpproxy'));
+    expect(native.properties[_demuxer], isNot(contains('file')));
+
+    native.writes.clear();
+    native.stopFails = true;
+    expect(await player.openLocalFile(path), isFalse);
+    expect(native.writes, isEmpty);
+    NetworkProxyRuntime.apply(
+      const NetworkProxySettings(mode: NetworkProxyMode.off),
+    );
+    expect(await player.applyNetworkProxy(), isFalse);
+    expect(native.writes, isEmpty);
+  });
 }
