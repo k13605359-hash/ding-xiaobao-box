@@ -5,7 +5,7 @@ import 'dart:typed_data';
 import '../security/security_guard.dart';
 import 'safe_http_client.dart';
 
-/// 封面图安全加载器（M2 二审 P1 + M3 二审 P2 加固：彻底替代 Image.network）：
+/// 封面图安全加载器（M2 二审 P1 + M3 二审 P2 加固）：
 /// - 全部请求经 SafeHttpClient（逐跳 302 校验 + DNS IP 校验 + 超时）
 /// - 单张封面硬上限 3 MB，拒绝 text/* 响应，且入缓存前强制校验常见光栅图片魔数（JPEG/PNG/WEBP/GIF/BMP/ICO）
 /// - LRU 内存缓存（总量 48 MB）+ 同 URL 并发请求合并 + 90 秒 TTL 失败负缓存

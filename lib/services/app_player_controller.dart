@@ -12,6 +12,7 @@ import '../core/network/safe_http_client.dart';
 import '../core/security/log_sanitizer.dart';
 import '../core/security/security_guard.dart';
 import '../data/parsers/subtitle_parser.dart';
+import 'webdav_service.dart';
 
 /// 播放进度回调（用于观看历史与断点续播，支持异步落盘等待）。
 typedef PlaybackProgressCallback = FutureOr<void> Function(
@@ -52,6 +53,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     this.proxyApplyOverrideForTest,
     this.nativeProxyWriteHookForTest,
     this.nativePropertyWriteHookForTest,
+    this.nativePropertyReadHookForTest,
+    this.nativeStopForTest,
+    this.localOpenForTest,
     this.setSubtitleTrackOverrideForTest,
     this.onPostReconnectRestoreForTest,
   })  : _hostLookup = hostLookup ?? InternetAddress.lookup,
@@ -84,6 +88,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   @visibleForTesting
   final Future<void> Function(String property, String value)?
       nativePropertyWriteHookForTest;
+
+  @visibleForTesting
+  final Future<String> Function(String property)? nativePropertyReadHookForTest;
+  @visibleForTesting
+  final Future<void> Function()? nativeStopForTest;
+  @visibleForTesting
+  final Future<bool> Function()? localOpenForTest;
 
   /// 测试辅助：可控异步字幕轨道写入回调，用于覆盖旧导入迟到抛错等异常并发链路（P1-C）。
   @visibleForTesting
@@ -124,8 +135,35 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool _hasNativeStream = false;
   bool _mediaReady = false;
   bool _hasPlaybackError = false;
-  Future<void>? _pendingStop;
-  ({Object? owner, Object token})? _pendingOpen;
+  Future<bool>? _pendingStop;
+  ({Object? owner, Object token})? _pendingRequest;
+  WebDavPlaybackRelay? _pendingRelay;
+  WebDavPlaybackRelay? _webDavRelay;
+
+  ({Object? owner, Object token})? get _pendingOpen => _pendingRequest;
+  set _pendingOpen(({Object? owner, Object token})? request) {
+    if (_pendingRelay != _webDavRelay) _pendingRelay?.close();
+    _pendingRelay = null;
+    _pendingRequest = request;
+  }
+
+  void _releaseRelay() {
+    _wasPlayingBeforePause = false;
+    _webDavRelay?.close();
+    _webDavRelay = null;
+  }
+
+  // 内核只看见临时回环地址，控制器的权限、DNS 与重连校验始终针对真实远端。
+  String? get _nativePlaybackUrl => _webDavRelay?.uri.toString() ?? _activeCleanUrl;
+  @visibleForTesting
+  String? get nativePlaybackUrlForTest => _nativePlaybackUrl;
+
+  @visibleForTesting
+  Map<String, String> get nativePlaybackHeadersForTest => _activeHeaders;
+
+  ProxyResolution _playbackResolution(Uri? targetUri) => _webDavRelay != null
+      ? const ProxyResolution.direct()
+      : NetworkProxyRuntime.resolveFor(targetUri);
   String? _pendingOpenError;
   String? _pendingPlayingError;
   int _retryCount = 0;
@@ -189,6 +227,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   _NativeWhitelistMode _nativeWhitelistMode = _NativeWhitelistMode.unknown;
   bool _isLocalPlayback = false;
   double _subtitleDelaySeconds = 0.0;
+  double? _requestedSubtitleDelay;
+  int _subtitleDelaySeq = 0;
+  bool _subtitleDelayWriteFailed = false;
   bool _compatibleDecodeMode = false;
   NetworkProxySettings? _lastAppliedProxySettings;
   ({
@@ -226,6 +267,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       !_hasPlaybackError &&
       (_currentUrlSanitized.isNotEmpty || _activeCleanUrl != null) &&
       (!enableNativePlayer || (_hasNativeStream && _mediaReady));
+  int _playbackRequestEpoch = 0;
+  int get playbackRequestEpoch => _playbackRequestEpoch;
   int get playbackGeneration => _openGeneration;
   List<SubtitleTrack> get subtitleTracks =>
       List<SubtitleTrack>.unmodifiable(_subtitleTracks);
@@ -235,6 +278,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   String get appliedProxyUrl => _appliedProxyUrl;
   bool get isLocalPlayback => _isLocalPlayback;
   double get subtitleDelaySeconds => _subtitleDelaySeconds;
+  bool get subtitleDelayWriteFailed => _subtitleDelayWriteFailed;
   bool get compatibleDecodeMode => _compatibleDecodeMode;
 
   @visibleForTesting
@@ -287,8 +331,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         final initActiveUrl = _activeCleanUrl;
         final initTarget =
             initActiveUrl != null ? Uri.tryParse(initActiveUrl) : null;
-        final initRes = NetworkProxyRuntime.resolveFor(initTarget);
+        if (_isLocalPlayback) return;
+        final initRes = _playbackResolution(initTarget);
         await _applyProxyGuarded(
+          forceDirect: _webDavRelay != null,
           platform: platform,
           targetUri: initTarget,
           expectedGen: initGen,
@@ -436,20 +482,25 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// 串行化原生 `player.stop()`，防止 `leavePage`/`stop` 与新页面 `openRemoteStream` 交错竞态。
-  Future<void> _stopNativeSerialized(Player player) {
+  Future<bool> _stopNativeSerialized(Player? player) {
     final prev = _pendingStop;
-    late final Future<void> task;
+    late final Future<bool> task;
     task = () async {
-      if (prev != null) {
-        try {
-          await prev;
-        } catch (_) {}
-      }
-      try {
-        await player.stop();
-      } catch (_) {}
-      _hasNativeStream = false;
+      if (prev != null) await prev;
       _mediaReady = false;
+      try {
+        if (player != null) {
+          await player.stop();
+        } else {
+          await nativeStopForTest!();
+        }
+        _hasNativeStream = false;
+        return true;
+      } catch (_) {
+        // 停播失败意味着旧流仍可能运行，禁止在它上面切换协议白名单。
+        _hasNativeStream = true;
+        return false;
+      }
     }();
     _pendingStop = task;
     task.whenComplete(() {
@@ -458,6 +509,23 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
     });
     return task;
+  }
+
+  Future<bool> _stopBeforeOpen(int generation) async {
+    final stopped = await (_pendingStop ?? _stopNativeSerialized(_player));
+    if (_disposed || generation != _openGeneration) return false;
+    if (!stopped) {
+      _manualStop = true;
+      _activeGeneration = 0;
+      _isLocalPlayback = false;
+      _activeCleanUrl = null;
+      _isPlaying = false;
+      _isBuffering = false;
+      _hasPlaybackError = true;
+      _statusText = '旧视频未能安全停播，已阻止切换，请重试。';
+      notifyListeners();
+    }
+    return stopped;
   }
 
   /// 校验并播放远程直链（所有播放入口统一走此方法，确保安全防线不被绕过）。
@@ -475,6 +543,53 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     PlaybackProgressCallback? onProgress,
     VoidCallback? onCompleted,
     Object? callbackOwner,
+    WebDavPlaybackRelay? webDavRelay,
+  }) async {
+    _playbackRequestEpoch++;
+    if (webDavRelay != null && identical(webDavRelay, _webDavRelay)) {
+      return false;
+    }
+    var started = false;
+    try {
+      started = await _openRemoteStream(
+        rawUrl,
+        title: title,
+        httpHeaders: httpHeaders,
+        allowLan: allowLan,
+        allowLanProvider: allowLanProvider,
+        startPosition: startPosition,
+        rate: rate,
+        onProgress: onProgress,
+        onCompleted: onCompleted,
+        callbackOwner: callbackOwner,
+        webDavRelay: webDavRelay,
+      );
+      return started;
+    } finally {
+      if (!started && webDavRelay != null) {
+        if (identical(webDavRelay, _webDavRelay)) {
+          _activeCleanUrl = null;
+          _manualStop = true;
+          _releaseRelay();
+        } else {
+          webDavRelay.close();
+        }
+      }
+    }
+  }
+
+  Future<bool> _openRemoteStream(
+    String rawUrl, {
+    String? title,
+    required Map<String, String> httpHeaders,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    Duration? startPosition,
+    double? rate,
+    PlaybackProgressCallback? onProgress,
+    VoidCallback? onCompleted,
+    Object? callbackOwner,
+    WebDavPlaybackRelay? webDavRelay,
   }) async {
     if (_disposed) {
       return false;
@@ -503,8 +618,16 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
 
+    if (webDavRelay != null &&
+        (webDavRelay.isClosed ||
+            webDavRelay.targetUri != securityCheck.normalizedUri)) {
+      _statusText = 'WebDAV 播放会话已过期或地址不匹配。';
+      notifyListeners();
+      return false;
+    }
     final request = (owner: callbackOwner, token: Object());
     _pendingOpen = request;
+    _pendingRelay = webDavRelay;
 
     // 使用唯一代理裁决源，保证 DNS 预检与 libmpv 实际通道 100% 一致（P0-A）。
     final targetUri = securityCheck.normalizedUri!;
@@ -570,10 +693,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       ...extracted.headers,
       ...httpHeaders,
     });
-    final effectiveHeaders = Map<String, String>.unmodifiable({
-      'User-Agent': AppMeta.defaultBrowserUserAgent,
-      ...mergedHeaders,
-    });
+    final effectiveHeaders = webDavRelay == null
+        ? Map<String, String>.unmodifiable({
+            'User-Agent': AppMeta.defaultBrowserUserAgent,
+            ...mergedHeaders,
+          })
+        : const <String, String>{};
     final sanitized = LogSanitizer.sanitize(cleanUrl);
 
     // 切换前先把上一段播放的进度落盘，再挂接新回调与活跃代次。
@@ -606,6 +731,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
     }
+    if (webDavRelay?.isClosed ?? false) {
+      _pendingOpen = null;
+      return false;
+    }
+    _releaseRelay();
+    _webDavRelay = webDavRelay;
     _pendingOpen = null;
     final generation = ++_openGeneration;
     _onProgress = onProgress;
@@ -630,7 +761,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _pendingOpenError = null;
     _pendingPlayingError = null;
     _isLocalPlayback = false;
-    _subtitleDelaySeconds = 0.0;
+    _resetSubtitleDelay();
     _position = startPosition ?? Duration.zero;
     _duration = Duration.zero;
     _resetSubtitleState();
@@ -639,9 +770,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     if (!enableNativePlayer) {
-      if (proxyApplyOverrideForTest != null ||
+      if ((_pendingStop != null || _hasNativeStream) &&
+          !await _stopBeforeOpen(generation)) {
+        return false;
+      }
+      if (webDavRelay != null ||
+          proxyApplyOverrideForTest != null ||
           nativeProxyWriteHookForTest != null ||
           nativePropertyWriteHookForTest != null ||
+          nativePropertyReadHookForTest != null ||
           _nativeWhitelistMode == _NativeWhitelistMode.localOnly ||
           _customHostLookup) {
         final reconcile = await _reconcileProxyAndSafetyForPlayback(
@@ -671,6 +808,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         'hwdec',
         _compatibleDecodeMode ? 'no' : 'auto-safe',
       );
+      if (_disposed || generation != _openGeneration) return false;
+      _hasNativeStream = nativeStopForTest != null;
       _isPlaying = true;
       _statusText = '当前为测试模式，已校验并接收直链：$sanitized';
       notifyListeners();
@@ -687,16 +826,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _nativeConfigured;
       if (_disposed || generation != _openGeneration) return false;
 
-      // 等待前一次 leavePage/stop 正在进行的原生停播完成，避免晚到 stop() 误停新流。
-      if (_pendingStop != null) {
-        await _pendingStop;
-        if (_disposed || generation != _openGeneration) return false;
-      }
-
-      // 顺序停止旧流再开新流，彻底避免并发 stop 竞态与上一片尾帧残留。
-      if (_hasNativeStream && _player != null) {
-        await _stopNativeSerialized(_player!);
-        if (_disposed || generation != _openGeneration) return false;
+      if ((_pendingStop != null || _hasNativeStream) &&
+          !await _stopBeforeOpen(generation)) {
+        return false;
       }
 
       // 显式写入有效默认浏览器 UA 并重置 referrer，防 CDN 403 与跨片请求头污染。
@@ -749,7 +881,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       _pendingOpenError = null;
       _hasNativeStream = true;
       await _player!.open(
-        Media(cleanUrl, httpHeaders: effectiveHeaders, start: start),
+        Media(_nativePlaybackUrl!, httpHeaders: effectiveHeaders, start: start),
       );
       if (_disposed || generation != _openGeneration) return false;
       // open 进行中若代理发生变更，按结构化结果收口（不误读旧 _hasPlaybackError，失败时 Fail-Closed 停播）。
@@ -774,7 +906,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     } catch (e) {
       if (_disposed || generation != _openGeneration) return false;
       _hasPlaybackError = true;
-      _hasNativeStream = false;
+      // open 抛错时仍可能持有原生流，下一次切源必须先确认停播。
       _mediaReady = false;
       _statusText = '启动播放失败：${LogSanitizer.sanitize(e.toString())}';
       notifyListeners();
@@ -816,6 +948,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     VoidCallback? onCompleted,
     Object? callbackOwner,
   }) async {
+    _playbackRequestEpoch++;
     if (_disposed) {
       return false;
     }
@@ -834,12 +967,15 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
 
+    final request = (owner: callbackOwner, token: Object());
+    _pendingOpen = request;
     await _reportProgress(force: true);
-    if (_disposed) {
+    if (_disposed || _pendingOpen != request) {
       return false;
     }
 
     _pendingOpen = null;
+    _releaseRelay();
     final generation = ++_openGeneration;
     _onProgress = null;
     _onCompleted = onCompleted;
@@ -863,7 +999,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _pendingPlayingError = null;
     _position = Duration.zero;
     _duration = Duration.zero;
-    _subtitleDelaySeconds = 0.0;
+    _resetSubtitleDelay();
     _resetSubtitleState();
     if (rate != null) {
       _rate = rate;
@@ -875,34 +1011,6 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _currentTitle = displayTitle;
     _currentUrlSanitized = displayTitle;
 
-    if (!enableNativePlayer) {
-      final applied = await _enqueueNativeProxyWrite<bool>(() async {
-        if (_disposed || generation != _openGeneration) return false;
-        await _writeNativeProperty('http-proxy', '');
-        await _writeNativeProperty('stream-lavf-o', 'http_proxy=none');
-        await _writeNativeProperty(
-          'demuxer-lavf-o',
-          'allowed_extensions=ALL,protocol_whitelist=[file,crypto],http_proxy=none',
-        );
-        await _writeNativeProperty('http-header-fields', '');
-        await _writeNativeProperty('sub-delay', '0.0');
-        await _writeNativeProperty(
-          'hwdec',
-          _compatibleDecodeMode ? 'no' : 'auto-safe',
-        );
-        _nativeWhitelistMode = _NativeWhitelistMode.localOnly;
-        _appliedProxyUrl = '';
-        return true;
-      });
-      if (!applied || _disposed || generation != _openGeneration) {
-        return false;
-      }
-      _isPlaying = true;
-      _statusText = '正在播放本地视频：$displayTitle';
-      notifyListeners();
-      return true;
-    }
-
     _opening = true;
     _isPlaying = false;
     _isBuffering = true;
@@ -913,84 +1021,78 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _nativeConfigured;
       if (_disposed || generation != _openGeneration) return false;
 
-      if (_pendingStop != null) {
-        await _pendingStop;
-        if (_disposed || generation != _openGeneration) return false;
+      if ((_pendingStop != null || _hasNativeStream) &&
+          !await _stopBeforeOpen(generation)) {
+        return false;
       }
 
-      if (_hasNativeStream && _player != null) {
-        await _stopNativeSerialized(_player!);
-        if (_disposed || generation != _openGeneration) return false;
-      }
-
-      final platform = _player!.platform;
-      final nativePlatform = platform is NativePlayer ? platform : null;
+      final platform = _player?.platform;
+      final native = platform is NativePlayer ? platform : null;
       final localConfigured = await _enqueueNativeProxyWrite<bool>(() async {
         if (_disposed || _manualStop || generation != _openGeneration) {
           return false;
         }
-        await _writeNativeProperty('http-proxy', '', platform: nativePlatform);
-        await _writeNativeProperty(
-          'stream-lavf-o',
-          'http_proxy=none',
-          platform: nativePlatform,
-        );
-        await _writeNativeProperty(
-          'demuxer-lavf-o',
-          'allowed_extensions=ALL,protocol_whitelist=[file,crypto],http_proxy=none',
-          platform: nativePlatform,
-        );
-        await _writeNativeProperty(
-          'http-header-fields',
-          '',
-          platform: nativePlatform,
-        );
-        await _writeNativeProperty(
-          'sub-delay',
-          '0.0',
-          platform: nativePlatform,
-        );
+        _nativeWhitelistMode = _NativeWhitelistMode.unknown;
+        final ok = await _applyNativeProxy(native, localOnly: true);
+        if (!ok || _disposed || generation != _openGeneration) return false;
+        _nativeWhitelistMode = _NativeWhitelistMode.localOnly;
+        _appliedProxyUrl = '';
+        await _writeNativeProperty('sub-delay', '0.0', platform: native);
         await _writeNativeProperty(
           'hwdec',
           _compatibleDecodeMode ? 'no' : 'auto-safe',
-          platform: nativePlatform,
+          platform: native,
         );
-        _nativeWhitelistMode = _NativeWhitelistMode.localOnly;
-        _appliedProxyUrl = '';
         return true;
       });
-      if (!localConfigured || _disposed || generation != _openGeneration) {
-        return false;
+      if (_disposed || generation != _openGeneration) return false;
+      if (!localConfigured) {
+        return await _failLocalOpen(generation, '本地播放安全白名单校验失败，已中止播放。');
       }
 
       _pendingOpenError = null;
-      _hasNativeStream = true;
-      await _player!.open(Media(trimmed));
-      if (_disposed || generation != _openGeneration) return false;
-      await _player!.setRate(_rate);
-      if (_disposed || generation != _openGeneration) return false;
-      _isPlaying = _player!.state.playing;
+      _hasNativeStream = enableNativePlayer || nativeStopForTest != null;
+      if (enableNativePlayer) {
+        await _player!.open(Media(trimmed));
+        if (_disposed || generation != _openGeneration) return false;
+        await _player!.setRate(_rate);
+        if (_disposed || generation != _openGeneration) return false;
+        _isPlaying = _player!.state.playing;
+      } else {
+        final playing = await localOpenForTest?.call() ?? true;
+        if (_disposed || generation != _openGeneration) return false;
+        _isPlaying = playing;
+        _isBuffering = false;
+      }
+      final error = _pendingOpenError;
+      _pendingOpenError = null;
       if (_isPlaying) {
+        _pendingPlayingError = error;
         _mediaReady = true;
         _statusText = '正在播放本地视频：$displayTitle';
+      } else if (error != null) {
+        return await _failLocalOpen(generation, '打开本地视频失败：$error');
       }
-      return _isPlaying || _pendingOpenError == null;
-    } catch (e) {
-      if (_disposed || generation != _openGeneration) return false;
-      _hasPlaybackError = true;
-      _hasNativeStream = false;
-      _mediaReady = false;
-      _statusText = '打开本地视频失败：${LogSanitizer.sanitize(e.toString())}';
-      notifyListeners();
-      return false;
+      return true;
+    } catch (_) {
+      return await _failLocalOpen(generation, '打开本地视频失败，请检查文件格式与访问权限。');
     } finally {
-      if (generation == _openGeneration) {
+      if (!_disposed && generation == _openGeneration) {
         _opening = false;
-        if (!_disposed) {
-          notifyListeners();
-        }
+        notifyListeners();
       }
     }
+  }
+
+  Future<bool> _failLocalOpen(int generation, String message) async {
+    if (_disposed || generation != _openGeneration) return false;
+    await stop();
+    if (!_disposed && _openGeneration == generation + 1 && !_hasPlaybackError) {
+      _hasPlaybackError = true;
+      _statusText = message;
+      notifyListeners();
+    }
+    return false;
   }
 
   static String _extractLocalFileName(String path) {
@@ -1001,7 +1103,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         : normalized;
   }
 
-  Future<void> _writeNativeProperty(
+  Future<bool> _writeNativeProperty(
     String property,
     String value, {
     NativePlayer? platform,
@@ -1010,41 +1112,59 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         (_player?.platform is NativePlayer
             ? _player!.platform as NativePlayer
             : null);
-    if (native != null) {
-      try {
-        await native.setProperty(property, value);
-      } catch (_) {}
+    try {
+      if (native != null) await native.setProperty(property, value);
+      await nativePropertyWriteHookForTest?.call(property, value);
+      return true;
+    } catch (_) {
+      return false;
     }
-    final hook = nativePropertyWriteHookForTest;
-    if (hook != null) {
-      await hook(property, value);
-    }
+  }
+
+  void _resetSubtitleDelay() {
+    _subtitleDelaySeq++;
+    _subtitleDelaySeconds = 0.0;
+    _requestedSubtitleDelay = null;
+    _subtitleDelayWriteFailed = false;
   }
 
   /// 设置字幕时间轴偏移（范围 -10.0s ～ +10.0s，步进 0.1s），实时写入 libmpv sub-delay。
-  Future<void> setSubtitleDelay(double seconds) async {
-    if (_disposed) return;
+  Future<bool> setSubtitleDelay(double seconds) async {
+    if (_disposed) return false;
+    final generation = _openGeneration;
     final clamped = (seconds.clamp(-10.0, 10.0) * 10).round() / 10.0;
     final normalized = clamped == -0.0 ? 0.0 : clamped;
-    _subtitleDelaySeconds = normalized;
-    await _writeNativeProperty('sub-delay', normalized.toStringAsFixed(1));
-    if (!_disposed) {
-      notifyListeners();
+    final seq = ++_subtitleDelaySeq;
+    _requestedSubtitleDelay = normalized;
+    final ok =
+        await _writeNativeProperty('sub-delay', normalized.toStringAsFixed(1));
+    if (_disposed || generation != _openGeneration || seq != _subtitleDelaySeq) {
+      return false;
     }
+    _requestedSubtitleDelay = null;
+    _subtitleDelayWriteFailed = !ok;
+    if (ok) _subtitleDelaySeconds = normalized;
+    notifyListeners();
+    return ok;
   }
 
   /// 按增量微调字幕时间轴偏移（如 ±0.1s / ±0.5s）。
-  Future<void> adjustSubtitleDelay(double delta) =>
-      setSubtitleDelay(_subtitleDelaySeconds + delta);
+  Future<bool> adjustSubtitleDelay(double delta) =>
+      setSubtitleDelay((_requestedSubtitleDelay ?? _subtitleDelaySeconds) + delta);
 
   /// 切换兼容解码模式（开启时写 hwdec=no 软解，关闭时写 hwdec=auto-safe 硬解）。
-  Future<void> setCompatibleDecodeMode(bool enabled) async {
-    if (_disposed) return;
-    _compatibleDecodeMode = enabled;
-    await _writeNativeProperty('hwdec', enabled ? 'no' : 'auto-safe');
-    if (!_disposed) {
-      notifyListeners();
+  Future<bool> setCompatibleDecodeMode(bool enabled) async {
+    if (_disposed) return false;
+    if (_compatibleDecodeMode == enabled) return true;
+    final ok = await _writeNativeProperty('hwdec', enabled ? 'no' : 'auto-safe');
+    if (_disposed) return false;
+    if (ok) {
+      _compatibleDecodeMode = enabled;
+    } else {
+      _statusText = '切换解码模式失败，请重试。';
     }
+    notifyListeners();
+    return ok;
   }
 
   /// DNS 前置与重连安全校验（Fail-Closed：超时、异常或空解析结果均拒绝放行）。
@@ -1167,6 +1287,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   /// - 否则立即落盘进度、解绑回调、清空状态并彻底 `stop()` 原生内核，杜绝跨片残影与僵尸转圈。
   Future<void> leavePage(Object owner) async {
     if (_disposed) return;
+    if (_pendingOpen?.owner == owner || _callbackOwner == owner) {
+      _playbackRequestEpoch++;
+    }
     if (_pendingOpen?.owner == owner) {
       _pendingOpen = null;
       if (_activeGeneration == 0) {
@@ -1178,6 +1301,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_callbackOwner != owner) {
       return;
     }
+    _releaseRelay();
     _manualStop = true;
     _retrying = false;
     _retryToken += 1;
@@ -1192,11 +1316,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
 
-    final wasLocalOnly =
-        _nativeWhitelistMode == _NativeWhitelistMode.localOnly ||
-            _isLocalPlayback;
+    final wasLocalOnly = _needsWhitelistReset;
     _isLocalPlayback = false;
-    _subtitleDelaySeconds = 0.0;
+    _resetSubtitleDelay();
     _activeCleanUrl = null;
     _currentTitle = '';
     _currentUrlSanitized = '';
@@ -1208,23 +1330,51 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _statusText = '就绪：请从片库选择影片剧集开始播放。';
     notifyListeners();
 
-    final player = _player;
-    if (player != null && _openGeneration == leaveGeneration) {
-      await _stopNativeSerialized(player);
-    }
-    if (!_disposed && _openGeneration == leaveGeneration) {
-      await _writeNativeProperty('sub-delay', '0.0');
-      await _writeNativeProperty('http-header-fields', '');
-      if (wasLocalOnly) {
-        await _applyProxyGuarded(
+    await _finishStop(leaveGeneration, wasLocalOnly);
+  }
+
+  bool get _needsWhitelistReset =>
+      _isLocalPlayback ||
+      _nativeWhitelistMode == _NativeWhitelistMode.localOnly ||
+      (_nativeWhitelistMode == _NativeWhitelistMode.unknown &&
+          (_player != null || nativePropertyWriteHookForTest != null));
+
+  Future<void> _finishStop(int generation, bool restoreWhitelist) async {
+    bool stale() => _disposed || generation != _openGeneration;
+    if (stale()) return;
+    final stopped = (_player == null && nativeStopForTest == null) ||
+        await _stopNativeSerialized(_player);
+    if (stale()) return;
+    await _writeNativeProperty('sub-delay', '0.0');
+    if (stale()) return;
+    var restored = !restoreWhitelist;
+    if (restoreWhitelist) {
+      // 等待 FIFO 外层返回后才允许重试，防止队内重入。任何一轮过期都不能确认恢复。
+      for (var i = 0; i < _maxProxyReconcileAttempts; i++) {
+        final result = await _applyProxyGuarded(
           targetUri: null,
           expectedGen: NetworkProxyRuntime.generation,
           expectedResolution: const ProxyResolution.direct(),
           forceDirect: true,
-          isStreamStale: () =>
-              _disposed || _openGeneration != leaveGeneration,
+          isStreamStale: stale,
         );
+        if (stale()) return;
+        if (result.ok && !result.stale) {
+          restored = true;
+          break;
+        }
       }
+    } else {
+      await _writeNativeProperty('http-header-fields', '');
+      if (stale()) return;
+    }
+    if (!restored || !stopped) {
+      if (!restored) _nativeWhitelistMode = _NativeWhitelistMode.unknown;
+      _hasPlaybackError = true;
+      _statusText = !restored
+          ? '无法确认远程安全白名单已恢复，下次起播前将重新校验。'
+          : '原生播放器停播失败，已阻止切换，请重试。';
+      notifyListeners();
     }
   }
 
@@ -1504,7 +1654,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (openOverrideForTest != null) {
         await openOverrideForTest();
       } else if (player != null) {
-        await player.open(Media(activeUrl, httpHeaders: _activeHeaders));
+        await player.open(Media(_nativePlaybackUrl!, httpHeaders: _activeHeaders));
       }
       if (_disposed ||
           _manualStop ||
@@ -1572,6 +1722,12 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
       }
     } finally {
+      if (generation == _openGeneration && _retryCount >= 3 &&
+          _hasPlaybackError && _webDavRelay != null && !_isPlaying) {
+        _releaseRelay();
+        _activeCleanUrl = null;
+        _manualStop = true;
+      }
       if (retryToken == _retryToken) {
         _retrying = false;
       }
@@ -1633,7 +1789,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> stop() async {
+    _playbackRequestEpoch++;
     _pendingOpen = null;
+    _releaseRelay();
     _manualStop = true;
     _retrying = false;
     _retryToken += 1;
@@ -1647,11 +1805,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed || _openGeneration != stopGeneration) {
       return;
     }
-    final wasLocalOnly =
-        _nativeWhitelistMode == _NativeWhitelistMode.localOnly ||
-            _isLocalPlayback;
+    final wasLocalOnly = _needsWhitelistReset;
     _isLocalPlayback = false;
-    _subtitleDelaySeconds = 0.0;
+    _resetSubtitleDelay();
     _isPlaying = false;
     _isBuffering = false;
     _activeCleanUrl = null;
@@ -1660,24 +1816,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _statusText = '已停止播放。';
     notifyListeners();
 
-    final player = _player;
-    if (player != null && _openGeneration == stopGeneration) {
-      await _stopNativeSerialized(player);
-    }
-    if (!_disposed && _openGeneration == stopGeneration) {
-      await _writeNativeProperty('sub-delay', '0.0');
-      await _writeNativeProperty('http-header-fields', '');
-      if (wasLocalOnly) {
-        await _applyProxyGuarded(
-          targetUri: null,
-          expectedGen: NetworkProxyRuntime.generation,
-          expectedResolution: const ProxyResolution.direct(),
-          forceDirect: true,
-          isStreamStale: () =>
-              _disposed || _openGeneration != stopGeneration,
-        );
-      }
-    }
+    await _finishStop(stopGeneration, wasLocalOnly);
   }
 
   @override
@@ -1694,7 +1833,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       _wasPlayingBeforePause = false;
       final duration = player.state.duration;
       final position = player.state.position;
-      if (duration > Duration.zero) {
+      if (_webDavRelay != null && duration == Duration.zero) {
+        unawaited(player.play());
+      } else if (duration > Duration.zero) {
         unawaited(player.play().then((_) => player.seek(position)));
       } else if (_activeCleanUrl != null) {
         unawaited(
@@ -1724,6 +1865,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed) {
       return;
     }
+    _pendingOpen = null;
+    _releaseRelay();
     final flushFuture = flushAndClearCallbacks();
     _disposed = true;
     _activeGeneration = 0;
@@ -1856,8 +1999,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (actualDemuxerLavf.trim().isEmpty) {
       return false;
     }
+    if (RegExp(r'(?:^|,)protocol_whitelist=', caseSensitive: false)
+            .allMatches(actualDemuxerLavf)
+            .length != 1) {
+      return false;
+    }
     final match = RegExp(
-      r'protocol_whitelist=([^=]+?)(?:,(?:seg_max_retry|strict|allowed_extensions|http_proxy)=|$)',
+      r'(?:^|,)protocol_whitelist=([^=]+?)(?:,(?:seg_max_retry|strict|allowed_extensions|http_proxy)=|$)',
       caseSensitive: false,
     ).firstMatch(actualDemuxerLavf);
     if (match == null) {
@@ -2027,8 +2175,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             ? _player!.platform as NativePlayer
             : null);
     final hook = nativeProxyWriteHookForTest;
-    final propHook = nativePropertyWriteHookForTest;
-    if (native == null && hook == null && propHook == null) {
+    if (native == null &&
+        (!enableNativePlayer || _player == null) &&
+        hook == null &&
+        nativePropertyWriteHookForTest == null &&
+        nativePropertyReadHookForTest == null) {
       if (isAnyStale()) {
         return staleResult(
           expectedResolution,
@@ -2089,37 +2240,17 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
       bool ok;
-      if (native != null) {
-        ok = await _applyNativeProxy(
-          native,
-          targetUri: targetUri,
-          resolution: liveRes,
-        );
-      } else if (hook != null) {
+      if (native == null && hook != null) {
         try {
           ok = await hook(liveRes, targetUri);
         } catch (_) {
           ok = false;
         }
       } else {
-        final proxy = liveRes.mediaKitProxyUrl;
-        final streamLavf = NetworkProxyRuntime.mediaKitLavfOptionsFor(
-          targetUri,
+        ok = await _applyNativeProxy(
+          native,
+          targetUri: targetUri,
           resolution: liveRes,
-        );
-        final demuxerLavf = NetworkProxyRuntime.mediaKitDemuxerLavfOptionsFor(
-          targetUri,
-          resolution: liveRes,
-        );
-        await propHook!('http-proxy', proxy);
-        await propHook('stream-lavf-o', streamLavf);
-        await propHook('demuxer-lavf-o', demuxerLavf);
-        await propHook('http-header-fields', '');
-        ok = verifyNativeProxyReadback(
-          expected: liveRes,
-          actualHttpProxy: proxy,
-          actualStreamLavf: streamLavf,
-          actualDemuxerLavf: demuxerLavf,
         );
       }
       final postStreamExpired = isPostWriteExpired(liveRes);
@@ -2131,6 +2262,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
             ? _NativeWhitelistMode.remoteProxy
             : _NativeWhitelistMode.remoteStrict;
         _appliedProxyUrl = liveRes.mediaKitProxyUrl;
+      } else {
+        _nativeWhitelistMode = _NativeWhitelistMode.unknown;
       }
       return (
         ok: ok,
@@ -2185,6 +2318,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         );
       }
       final proxyGen = NetworkProxyRuntime.generation;
+      // 网盘上游按真实目标裁决 DNS，只有播放器到临时回环端口这一段强制直连。
       final proxyRes = NetworkProxyRuntime.resolveFor(targetUri);
       if (proxyRes.isProxied ||
           (!isIpLiteral && verifiedDnsGeneration != proxyGen)) {
@@ -2264,6 +2398,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
 
       final applyResult = await _applyProxyGuarded(
+        forceDirect: _webDavRelay != null,
         platform: platform,
         targetUri: targetUri,
         expectedGen: proxyGen,
@@ -2278,7 +2413,8 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           if (!urlCheck.allowed) {
             return urlCheck;
           }
-          if (!liveRes.isProxied && !isIpLiteral) {
+          final upstream = _webDavRelay == null ? liveRes : proxyRes;
+          if (!upstream.isProxied && !isIpLiteral) {
             if ((enableNativePlayer || _customHostLookup) &&
                 (verifiedDnsGeneration != proxyGen ||
                     resolvedAddresses.isEmpty)) {
@@ -2462,6 +2598,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     required NetworkProxySettings expectedSettings,
   }) async {
     // ① 先停播拦截（彻底清理 _activeCleanUrl 与字幕状态，并封顶 _retryCount 防止后台恢复或误重连）
+    _releaseRelay();
     _manualStop = true;
     _wasPlayingBeforePause = false;
     _retrying = false;
@@ -2563,6 +2700,11 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         outcome == _ProxyApplyOutcome.staleByStream) {
       return false;
     }
+    if (_webDavRelay != null) {
+      _releaseRelay();
+      _activeCleanUrl = null;
+      _manualStop = true;
+    }
     _hasPlaybackError = true;
     _isPlaying = false;
     _hasNativeStream = false;
@@ -2586,9 +2728,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }) async {
     // 本地播放期间（铁律 A）绝不往本地会话写入 httpproxy 或打断本地播放；
     // 待 stop() 或 openRemoteStream() 时按最新代次强制重刷严格远程白名单。
-    if (_nativeWhitelistMode == _NativeWhitelistMode.localOnly &&
-        _isLocalPlayback &&
-        !_manualStop) {
+    if (_isLocalPlayback) {
       return _ProxyApplyOutcome.applied;
     }
     final isActiveStream = activeUrlAtStart != null;
@@ -2596,7 +2736,9 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         ? (_manualStop ||
             _openGeneration != openGenAtStart ||
             _activeCleanUrl != activeUrlAtStart)
-        : (_openGeneration != openGenAtStart || _activeCleanUrl != null);
+        : (_openGeneration != openGenAtStart ||
+            _activeCleanUrl != null ||
+            _isLocalPlayback);
 
     // 若空闲期间发起的 apply 在写完瞬间恰遇新流起播，仅当新流所需代理通道与已写通道不一致时判过期，
     // 既杜绝 system+NO_PROXY 串写，又不误杀同代理代次的并发设置写入。
@@ -2604,13 +2746,13 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (isActiveStream) {
         return isStreamExpired();
       }
+      if (_isLocalPlayback) return true;
       if (_openGeneration == openGenAtStart && _activeCleanUrl == null) {
         return false;
       }
       final currentUrl = _manualStop ? null : _activeCleanUrl;
       if (currentUrl == null) return false;
-      final currentRes =
-          NetworkProxyRuntime.resolveFor(Uri.tryParse(currentUrl));
+      final currentRes = _playbackResolution(Uri.tryParse(currentUrl));
       return currentRes.isProxied != writtenRes.isProxied ||
           currentRes.mediaKitProxyUrl != writtenRes.mediaKitProxyUrl;
     }
@@ -2689,6 +2831,7 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final applyResult = await _applyProxyGuarded(
+      forceDirect: _webDavRelay != null,
       targetUri: targetUri,
       expectedGen: expectedGen,
       expectedResolution: resolution,
@@ -2752,66 +2895,65 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     return _ProxyApplyOutcome.failed;
   }
 
+  /// 关键属性由同一条 FIFO 路径写入并回读，不能仅凭写入调用完成确认安全。
   Future<bool> _applyNativeProxy(
-    NativePlayer platform, {
+    NativePlayer? platform, {
     Uri? targetUri,
-    ProxyResolution? resolution,
+    ProxyResolution resolution = const ProxyResolution.direct(),
+    bool localOnly = false,
   }) async {
-    final res = resolution ?? NetworkProxyRuntime.resolveFor(targetUri);
-    final proxy = res.mediaKitProxyUrl;
-    final streamLavf = NetworkProxyRuntime.mediaKitLavfOptionsFor(
-      targetUri,
-      resolution: res,
-    );
-    final demuxerLavf = NetworkProxyRuntime.mediaKitDemuxerLavfOptionsFor(
-      targetUri,
-      resolution: res,
-    );
+    if (platform == null && enableNativePlayer) return false;
+    final options = <String, String>{
+      'http-proxy': resolution.mediaKitProxyUrl,
+      'stream-lavf-o': localOnly
+          ? 'http_proxy=none'
+          : NetworkProxyRuntime.mediaKitLavfOptionsFor(
+              targetUri,
+              resolution: resolution,
+            ),
+      'demuxer-lavf-o': localOnly
+          ? 'allowed_extensions=ALL,protocol_whitelist=[file,crypto],http_proxy=none'
+          : NetworkProxyRuntime.mediaKitDemuxerLavfOptionsFor(
+              targetUri,
+              resolution: resolution,
+            ),
+      'http-header-fields': '',
+    };
     var ok = true;
-    try {
-      await platform.setProperty('http-proxy', proxy);
-    } catch (_) {
-      ok = false;
-    }
-    try {
-      // 不走代理时写入 http_proxy=none（非空值可随 ffio_copy_url_options 透传至 HLS 分片），
-      // 彻底覆盖进程内 http_proxy / https_proxy 环境变量。
-      await platform.setProperty('stream-lavf-o', streamLavf);
-    } catch (_) {
-      ok = false;
-    }
-    try {
-      // 方案 A 动态切换 demuxer-lavf-o：仅实际走代理时允许 httpproxy，直连切回严格白名单；
-      // 绝不放行 file / data / ftp / smb。
-      await platform.setProperty('demuxer-lavf-o', demuxerLavf);
-    } catch (_) {
-      ok = false;
-    }
-    try {
-      // 防 http-header-fields 跨流凭据残留（单次认证流仅走 Media.httpHeaders）。
-      await platform.setProperty('http-header-fields', '');
-    } catch (_) {
-      ok = false;
-    }
-    if (ok) {
-      // 回读确认四项关键属性与安全白名单均已被原生内核接受（Fail-Closed，P1-A + 铁律 A）。
-      try {
-        final actualProxy = await platform.getProperty('http-proxy');
-        final actualStreamLavf = await platform.getProperty('stream-lavf-o');
-        final actualDemuxer = await platform.getProperty('demuxer-lavf-o');
-        final actualHeaders = await platform.getProperty('http-header-fields');
-        ok = actualHeaders.trim().isEmpty &&
-            verifyNativeProxyReadback(
-              expected: res,
-              actualHttpProxy: actualProxy,
-              actualStreamLavf: actualStreamLavf,
-              actualDemuxerLavf: actualDemuxer,
-            );
-      } catch (_) {
+    for (final entry in options.entries) {
+      if (!await _writeNativeProperty(entry.key, entry.value, platform: platform)) {
         ok = false;
       }
     }
-    return ok;
+    if (!ok) return false;
+    final read = platform != null
+        ? (String name) => platform.getProperty(name)
+        : nativePropertyReadHookForTest;
+    if (read == null) return !enableNativePlayer;
+    try {
+      final proxy = await read('http-proxy');
+      final stream = await read('stream-lavf-o');
+      final demuxer = await read('demuxer-lavf-o');
+      final headers = await read('http-header-fields');
+      if (headers.trim().isNotEmpty) return false;
+      if (localOnly) {
+        String normalize(String s) => s
+            .replaceAll(RegExp(r'''["'\[\]]'''), '')
+            .trim();
+        return normalize(proxy).isEmpty &&
+            normalize(stream) == 'http_proxy=none' &&
+            normalize(demuxer) ==
+                'allowed_extensions=ALL,protocol_whitelist=file,crypto,http_proxy=none';
+      }
+      return verifyNativeProxyReadback(
+        expected: resolution,
+        actualHttpProxy: proxy,
+        actualStreamLavf: stream,
+        actualDemuxerLavf: demuxer,
+      );
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> _setNativeSubtitleTrack(SubtitleTrack track) async {

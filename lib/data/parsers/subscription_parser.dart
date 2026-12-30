@@ -336,7 +336,8 @@ abstract final class SubscriptionParser {
   }
 
   static bool _looksLikeDirectApiSiteMap(Map<String, dynamic> map) {
-    if (map.isEmpty) return false;
+    // 明确指定的单源地址优先，避免把 meta.url 等附属字段当成站点。
+    if (map.isEmpty || _looksLikeSingleSourceObject(map)) return false;
     var matches = 0;
     for (final value in map.values) {
       if (value is Map &&

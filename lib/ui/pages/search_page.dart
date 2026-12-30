@@ -167,7 +167,8 @@ class _SearchPageState extends State<SearchPage> {
   void _onSourceChanged() {
     if (!mounted) return;
     final allowLan = widget.settingsController.allowLanSources;
-    final lanRevoked = _lastAllowLan && !allowLan;
+    final lanChanged = _lastAllowLan != allowLan;
+    final lanRevoked = lanChanged && !allowLan;
     _lastAllowLan = allowLan;
 
     final validSources = <String, VideoSource>{
@@ -215,7 +216,7 @@ class _SearchPageState extends State<SearchPage> {
     });
 
     final nextHotSig = _computeHotSourceSignature();
-    if (nextHotSig != _lastHotSourceSignature || lanRevoked) {
+    if (nextHotSig != _lastHotSourceSignature || lanChanged) {
       _lastHotSourceSignature = nextHotSig;
       if (validSources.isNotEmpty) {
         unawaited(_loadHotKeywords());

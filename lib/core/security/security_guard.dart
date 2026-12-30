@@ -398,6 +398,14 @@ abstract final class SecurityGuard {
     'LPT7',
     'LPT8',
     'LPT9',
+    'COM¹',
+    'COM²',
+    'COM³',
+    'LPT¹',
+    'LPT²',
+    'LPT³',
+    r'CONIN$',
+    r'CONOUT$',
   };
 
   static bool isUncOrDevicePath(String rawPath) {
@@ -416,8 +424,7 @@ abstract final class SecurityGuard {
     }
     final lower = trimmed.toLowerCase();
     if (lower.startsWith('file:') ||
-        lower.startsWith('%5c%5c') ||
-        lower.startsWith('%2f%2f') ||
+        RegExp(r'^(?:%5c|%2f|[\\/]){2}').hasMatch(lower) ||
         lower.contains('file:%2f%2f')) {
       return true;
     }
@@ -429,9 +436,10 @@ abstract final class SecurityGuard {
     if (RegExp(r'^[a-zA-Z]:(?![\\/])').hasMatch(trimmed)) {
       return true;
     }
-    // 拦截 NTFS 备用数据流 ADS（盘符冒号之后再次出现冒号，如 C:\a\b.mp4:stream）。
-    if (RegExp(r'^[a-zA-Z]:').hasMatch(trimmed) &&
-        trimmed.indexOf(':', 2) != -1) {
+    // Windows 根相对路径也能指定 ADS。仅跳过盘符冒号，保留 Android 文件名中的冒号。
+    final hasDrive = RegExp(r'^[a-zA-Z]:').hasMatch(trimmed);
+    if (!(Platform.isAndroid && trimmed.startsWith('/')) &&
+        trimmed.indexOf(':', hasDrive ? 2 : 0) != -1) {
       return true;
     }
     // 逐段校验：拦截未规范化 .. 路径穿越及 Windows 保留设备名（含带后缀如 NUL.mp4）。
@@ -440,7 +448,7 @@ abstract final class SecurityGuard {
       final seg = segments[i];
       if (seg.isEmpty) continue;
       if (i == 0 && RegExp(r'^[a-zA-Z]:$').hasMatch(seg)) continue;
-      if (seg == '..') {
+      if (seg.trimRight() == '..') {
         return true;
       }
       final dotIdx = seg.indexOf('.');

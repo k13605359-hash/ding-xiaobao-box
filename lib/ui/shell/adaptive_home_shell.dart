@@ -1295,6 +1295,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                 const SizedBox.shrink(),
               if (_visitedTabs.contains(_webDavIndex))
                 WebDavPage(
+                  isActive: _selectedIndex == _webDavIndex,
                   webDavRepository: _effectiveWebDavRepo,
                   webDavService: _effectiveWebDavService,
                   backupService: widget.backupService,

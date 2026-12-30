@@ -1,0 +1,263 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:ding_xiaobao_box/core/network/friendly_error.dart';
+import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
+import 'package:ding_xiaobao_box/core/security/security_guard.dart';
+import 'package:ding_xiaobao_box/data/models/library_models.dart';
+import 'package:ding_xiaobao_box/data/models/webdav_models.dart';
+import 'package:ding_xiaobao_box/data/parsers/subscription_parser.dart';
+import 'package:ding_xiaobao_box/data/repositories/association_repository.dart';
+import 'package:ding_xiaobao_box/data/repositories/library_repository.dart';
+import 'package:ding_xiaobao_box/data/repositories/search_history_repository.dart';
+import 'package:ding_xiaobao_box/data/repositories/source_repository.dart';
+import 'package:ding_xiaobao_box/services/backup_service.dart';
+import 'package:ding_xiaobao_box/services/settings_service.dart';
+import 'package:ding_xiaobao_box/services/webdav_service.dart';
+import 'package:ding_xiaobao_box/ui/widgets/picked_file.dart';
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _PickedFile extends Fake implements XFile {
+  _PickedFile(this.path);
+
+  @override
+  final String path;
+
+  final calls = <String>[];
+
+  @override
+  Future<int> length() async {
+    calls.add('length');
+    return 2;
+  }
+
+  @override
+  Future<Uint8List> readAsBytes() async {
+    calls.add('read');
+    return Uint8List.fromList(utf8.encode('{}'));
+  }
+}
+
+BackupService _backup() => BackupService(
+  sourceRepository: SourceRepository(),
+  favorites: FavoritesRepository(),
+  history: WatchHistoryRepository(),
+  settings: AppSettingsController(),
+  associations: AssociationRepository(),
+  searchHistory: SearchHistoryRepository(),
+  follows: FollowRepository(),
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  const conn = WebDavConnection(
+    id: 'test',
+    name: '网盘',
+    url: 'https://nas.example.org/dav',
+    username: 'sample',
+    password: 'private-dav-password',
+  );
+  const win = r'D:\movies\private-win.mp4';
+  const mobile = '/storage/emulated/0/Movies/private-mobile.mp4';
+  const normalUrl = 'https://example.org/a?next=/Movies/abc.mp4';
+  const regularWords = [normalUrl, 'CON', '剧场版: 第二季'];
+  SourceAssociationLink link(String id, [String source = 'remote']) =>
+      SourceAssociationLink(
+        sourceId: source,
+        sourceName: '站点',
+        vodId: id,
+        vodName: '影片',
+      );
+
+  Future<void> seed(BackupService backup) async {
+    await backup.associations!.rememberPair(
+      title: '混合关联',
+      a: link('123'),
+      b: link(win),
+    );
+    await backup.associations!.rememberPair(
+      title: '全本地',
+      a: link('private-id', 'local_media'),
+      b: link(mobile),
+    );
+    for (final keyword in [
+      win,
+      mobile,
+      'file:///private.mp4',
+      ...regularWords,
+    ]) {
+      await backup.searchHistory!.add(keyword);
+    }
+  }
+
+  test('P0-03 备份与 WebDAV PUT 仅保留远程关联及正常搜索词', () async {
+    final backup = _backup();
+    await seed(backup);
+    final uploads = <String>[];
+    final dav = WebDavService(
+      dnsLookup: (_) async => [InternetAddress('93.184.216.34')],
+      transport: (request) async {
+        expect(request.method, 'PUT');
+        uploads.add(utf8.decode(request.bodyBytes!));
+        return const WebDavTransportResponse(
+          statusCode: 201,
+          headers: {},
+          bodyStream: Stream<List<int>>.empty(),
+        );
+      },
+    );
+    await dav.uploadSync(connection: conn, backupService: backup);
+    for (final text in [backup.exportJson(), uploads.single]) {
+      expect(text, isNot(contains('private')));
+      final json = jsonDecode(text) as Map;
+      final assoc = (json['associations'] as List).single;
+      expect(assoc['displayName'], '混合关联');
+      expect(assoc['links'], [link('123').toJson()]);
+      expect(json['searchHistory'], regularWords.reversed.toList());
+    }
+    expect(backup.associations!.items, hasLength(2));
+    expect(backup.searchHistory!.items, contains(win));
+  });
+
+  test('P0-03 下载旧备份过滤本地关联及路径搜索词，内存和持久化均生效', () async {
+    final legacy = _backup();
+    await seed(legacy);
+    final bytes = utf8.encode(
+      jsonEncode({
+        'format': BackupService.formatId,
+        'schemaVersion': BackupService.schemaVersion,
+        'associations': legacy.associations!.toJsonList(),
+        'searchHistory': legacy.searchHistory!.toJsonList(),
+      }),
+    );
+    SharedPreferences.setMockInitialValues({});
+    final receiver = _backup();
+    final dav = WebDavService(
+      dnsLookup: (_) async => [InternetAddress('93.184.216.34')],
+      transport: (request) async {
+        expect(request.method, 'GET');
+        return WebDavTransportResponse(
+          statusCode: 200,
+          headers: const {},
+          bodyStream: Stream.value(bytes),
+        );
+      },
+    );
+    await dav.downloadAndMergeSync(connection: conn, backupService: receiver);
+    final reloaded = _backup();
+    await reloaded.associations!.load();
+    await reloaded.searchHistory!.load();
+    for (final target in [receiver, reloaded]) {
+      final assoc = target.associations!.items.single;
+      expect(assoc.links.single.vodId, '123');
+      expect(target.searchHistory!.items, regularWords.reversed.toList());
+      expect(target.exportJson(), isNot(contains('private')));
+    }
+  });
+
+  test('P1-01 根相对 ADS、上标设备名、混合编码 UNC 在文件读取前拦截', () async {
+    for (final path in [
+      if (!Platform.isAndroid) '/Movies/video.mp4:track.mp4',
+      r'\Movies\file.json:secret.json',
+      r'C:\Movies\COM¹.mp4',
+      r'C:\Movies\lpt².mkv',
+      r'D:\COM³\abc.json',
+      r'C:\CONOUT$.json',
+      '%2F%5Cserver/share/site.json',
+      r'\\server\share\site.json',
+      r'D:\movies\.. \site.json',
+    ]) {
+      expect(SecurityGuard.isSafeLocalMediaPath(path), isFalse, reason: path);
+      final file = _PickedFile(path);
+      await expectLater(readPickedFile(file, maxBytes: 10), throwsException);
+      expect(file.calls, isEmpty, reason: path);
+    }
+    for (final path in [
+      r'D:\Movies\COM10.json',
+      '/storage/emulated/0/Movies/单源.json',
+      if (Platform.isAndroid) '/storage/emulated/0/Movies/剧: 第一季.json',
+    ]) {
+      final file = _PickedFile(path);
+      expect(await readPickedFile(file, maxBytes: 10), utf8.encode('{}'));
+      expect(file.calls, ['length', 'read']);
+    }
+  });
+
+  test('P2-01 单源顶层 url 或 api 优先于 meta.url，保留站点映射', () {
+    const api = 'https://example.org/api.php/provide/vod';
+    for (final key in ['url', 'api']) {
+      final parsed = SubscriptionParser.parse(
+        jsonEncode({
+          'name': '主源',
+          key: api,
+          'meta': {'url': 'https://example.org/info'},
+        }),
+        allowLan: false,
+      );
+      expect(parsed.candidates.single.url, api);
+      expect(parsed.candidates.single.name, '主源');
+    }
+    final sites = SubscriptionParser.parse(
+      jsonEncode({
+        '站点': {'url': api},
+      }),
+      allowLan: false,
+    );
+    expect(sites.candidates.single.name, '站点');
+  });
+
+  test('P2-03 仅普通内网拦截建议开启局域网，永久拦截建议更换地址', () {
+    for (final ip in ['127.0.0.1', '169.254.0.1', '224.0.0.1', '10.0.0.2']) {
+      final check = SecurityGuard.checkIpAddress(
+        InternetAddress(ip),
+        allowLan: false,
+      );
+      final error = SafeHttpException(check.message, blockReason: check.reason);
+      final message = FriendlyErrorFormatter.format(error);
+      if (ip == '10.0.0.2') {
+        expect(message, contains('允许局域网源'));
+      } else {
+        expect(message, isNot(contains('允许局域网源')));
+        expect(message, contains('不能放行'));
+      }
+    }
+  });
+
+  test('P2-07 同一追更按检查时间合并，已读基线不被旧红点覆盖', () async {
+    final backup = _backup();
+    final follows = backup.follows!;
+    final original = FollowEntry(
+      sourceId: 'remote',
+      sourceName: '站点',
+      vodId: '123',
+      vodName: '影片',
+      knownEpisodeCount: 1,
+      addedAt: DateTime(2020),
+    );
+    await follows.upsert(original);
+    final updated = original.copyWith(
+      hasUpdate: true,
+      lastCheckedAt: DateTime(2021),
+    );
+    final text = jsonEncode({
+      'format': BackupService.formatId,
+      'schemaVersion': BackupService.schemaVersion,
+      'follows': [updated.toJson()],
+    });
+    expect((await backup.importJson(text)).followsMerged, 1);
+    expect(follows.items.single.hasUpdate, isTrue);
+    await follows.markSeen(original.key);
+    expect(follows.items.single.lastCheckedAt!.isAfter(DateTime(2021)), isTrue);
+    await follows.upsert(updated);
+    await follows.syncSeenSnapshot(updated.copyWith(knownEpisodeCount: 2));
+    expect(follows.items.single.lastCheckedAt!.isAfter(DateTime(2021)), isTrue);
+    expect((await backup.importJson(text)).followsMerged, 0);
+    expect(follows.items.single.hasUpdate, isFalse);
+    expect(follows.items.single.knownEpisodeCount, 2);
+  });
+}

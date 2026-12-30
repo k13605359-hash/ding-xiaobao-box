@@ -59,11 +59,8 @@ abstract final class FriendlyErrorFormatter {
         );
       }
 
-      // 2. 局域网 / 内网地址被安全策略拦截
-      if (error.blockReason == SecurityBlockReason.lanAddressBlocked ||
-          error.blockReason == SecurityBlockReason.loopbackAddress ||
-          error.blockReason == SecurityBlockReason.linkLocalAddress ||
-          error.blockReason == SecurityBlockReason.reservedAddress) {
+      // 2. 只有普通内网地址可以通过局域网开关放行。
+      if (error.blockReason == SecurityBlockReason.lanAddressBlocked) {
         return const FriendlyErrorDiagnosis(
           title: '局域网/内网地址已被拦截',
           detail: '检测到这是局域网/内网地址，如需连接家里的 NAS 或本地源，请先在视频源页打开「允许局域网源」。',
@@ -83,12 +80,24 @@ abstract final class FriendlyErrorFormatter {
       );
     }
 
+    final reason = error is SafeHttpException ? error.blockReason : null;
+    if (reason == SecurityBlockReason.loopbackAddress ||
+        reason == SecurityBlockReason.linkLocalAddress ||
+        reason == SecurityBlockReason.reservedAddress ||
+        raw.contains('回环地址') ||
+        raw.contains('链路本地地址') ||
+        raw.contains('保留地址') ||
+        lower.contains('loopback')) {
+      return const FriendlyErrorDiagnosis(
+        title: '地址受安全策略限制',
+        detail: '回环、链路本地或保留地址不能放行，请改用服务器的实际地址。',
+      );
+    }
+
     // 3. 文本匹配的局域网/内网拦截
     if (raw.contains('局域网') ||
         raw.contains('内网') ||
-        raw.contains('回环') ||
-        lower.contains('private ip') ||
-        lower.contains('loopback')) {
+        lower.contains('private ip')) {
       return const FriendlyErrorDiagnosis(
         title: '局域网/内网地址已被拦截',
         detail: '检测到这是局域网/内网地址，如需连接家里的 NAS 或本地源，请先在视频源页打开「允许局域网源」。',

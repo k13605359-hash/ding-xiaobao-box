@@ -31,6 +31,7 @@ class LocalMediaPage extends StatefulWidget {
     required this.playerController,
     required this.settingsController,
     this.subtitleService,
+    this.pickFiles,
   });
 
   static const Set<String> supportedMediaExtensions = {
@@ -97,6 +98,7 @@ class LocalMediaPage extends StatefulWidget {
   final AppPlayerController playerController;
   final AppSettingsController settingsController;
   final SubtitleService? subtitleService;
+  final Future<List<XFile>> Function()? pickFiles;
 
   @override
   State<LocalMediaPage> createState() => _LocalMediaPageState();
@@ -135,14 +137,14 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
   }
 
   Future<void> _pickMediaFiles() async {
-    final files = await openFiles(
+    final files = await (widget.pickFiles?.call() ?? openFiles(
       acceptedTypeGroups: [
         XTypeGroup(
           label: '本地视频/音频文件',
           extensions: LocalMediaPage.supportedMediaExtensions.toList(),
         ),
       ],
-    );
+    ));
     if (!mounted || files.isEmpty) return;
 
     final added = <LocalMediaItem>[];
@@ -346,7 +348,7 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                       _playingIndex = null;
                       _hintText = '已清空本次本地播放列表。';
                     });
-                    unawaited(widget.playerController.stop());
+                    unawaited(widget.playerController.leavePage(_callbackOwner));
                   },
                   icon: const Icon(Icons.clear_all_rounded),
                   label: const Text('清空列表'),

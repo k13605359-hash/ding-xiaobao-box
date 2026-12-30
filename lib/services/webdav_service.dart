@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import '../core/constants/app_meta.dart';
@@ -10,6 +11,8 @@ import '../core/security/log_sanitizer.dart';
 import '../core/security/security_guard.dart';
 import '../data/models/webdav_models.dart';
 import 'backup_service.dart';
+
+part 'webdav_playback_relay.dart';
 
 /// 单跳 WebDAV 底层请求模型（供测试注入确定性传输层）。
 class WebDavTransportRequest {
@@ -94,8 +97,12 @@ class WebDavService {
     HostLookup? dnsLookup,
     HttpClient Function()? httpClientFactory,
     WebDavTransport? transport,
+    DateTime Function()? now,
+    Future<ConnectionTask<Socket>> Function(InternetAddress, int)? connect,
   })  : _dnsLookup = dnsLookup ?? InternetAddress.lookup,
         _httpClientFactory = httpClientFactory ?? HttpClient.new,
+        _now = now ?? DateTime.now,
+        _connect = connect ?? Socket.startConnect,
         _transport = transport;
 
   static const Duration defaultTimeout = Duration(seconds: 15);
@@ -108,6 +115,8 @@ class WebDavService {
   final HostLookup _dnsLookup;
   final HttpClient Function() _httpClientFactory;
   final WebDavTransport? _transport;
+  final DateTime Function() _now;
+  final Future<ConnectionTask<Socket>> Function(InternetAddress, int) _connect;
 
   /// 计算标准规范化有效端口（http → 80，https → 443）。
   static int effectivePort(Uri uri) {
@@ -232,7 +241,7 @@ class WebDavService {
       timeout: timeout,
     );
 
-    if (res.statusCode == 207 || res.statusCode == 200) {
+    if (_isDavResponse(res)) {
       return;
     }
     throw _buildStatusError(
@@ -276,7 +285,7 @@ class WebDavService {
       timeout: timeout,
     );
 
-    if (res.statusCode != 207 && res.statusCode != 200) {
+    if (!_isDavResponse(res)) {
       throw _buildStatusError(
         connection: connection,
         statusCode: res.statusCode,
@@ -302,6 +311,7 @@ class WebDavService {
     bool Function()? allowLanProvider,
     Duration timeout = defaultTimeout,
   }) async {
+    final deadline = _now().add(timeout);
     final normalized = WebDavConnection.normalizeLogicalPath(logicalDirPath);
     if (normalized == '/') {
       return;
@@ -320,7 +330,7 @@ class WebDavService {
         headers: const {},
         allowLan: allowLan,
         allowLanProvider: allowLanProvider,
-        timeout: timeout,
+        timeout: _remainingTime(deadline, timeout, _secretsOf(connection)),
       );
 
       if (res.statusCode == 201 ||
@@ -344,9 +354,9 @@ class WebDavService {
           bodyBytes: Uint8List.fromList(utf8.encode(_propfindAllPropBody)),
           allowLan: allowLan,
           allowLanProvider: allowLanProvider,
-          timeout: timeout,
+          timeout: _remainingTime(deadline, timeout, _secretsOf(connection)),
         );
-        if (verify.statusCode == 207 || verify.statusCode == 200) {
+        if (_isDavResponse(verify)) {
           continue;
         }
       }
@@ -361,6 +371,14 @@ class WebDavService {
     }
   }
 
+  static Uint8List _uploadBytes(String content) {
+    if (content.length <= maxResponseBytes) {
+      final bytes = utf8.encode(content);
+      if (bytes.length <= maxResponseBytes) return bytes;
+    }
+    throw WebDavException('WebDAV 上传文件超过 5 MB 安全上限。');
+  }
+
   /// 通过 PUT 上传 UTF-8 文本文件（显式带 Content-Length，兼容 200/201/204；遇跨源 3xx 拒绝跟随）。
   Future<void> putText(
     WebDavConnection connection,
@@ -371,7 +389,7 @@ class WebDavService {
     bool Function()? allowLanProvider,
     Duration timeout = defaultTimeout,
   }) async {
-    final bytes = Uint8List.fromList(utf8.encode(content));
+    final bytes = _uploadBytes(content);
     final uri = buildRequestUri(connection, logicalPath, isDirectory: false);
     final res = await _sendWithRedirects(
       connection: connection,
@@ -441,7 +459,7 @@ class WebDavService {
   /// 播放前预解重定向链（防 Alist/网盘 302 跳转第三方签名 CDN 时把 Authorization 泄漏给第三方或触发 400/403）：
   /// - 优先发 HEAD；遇 405/501 自动降级 GET + Range: bytes=0-0（不拉正文）；
   /// - 仅当最终地址与 WebDAV 源严格同源时才返回 Authorization 请求头；
-  /// - 一旦发生跨源 3xx 重定向，剥离 Authorization 只把校验通过的最终直链交给播放器。
+  /// - 认证仅限服务内使用，实际播放必须经过会话转发，不能把凭据交给播放器。
   Future<WebDavPlaybackTarget> resolvePlaybackTarget(
     WebDavConnection connection,
     WebDavEntry entry, {
@@ -449,6 +467,7 @@ class WebDavService {
     bool Function()? allowLanProvider,
     Duration timeout = defaultTimeout,
   }) async {
+    final deadline = _now().add(timeout);
     final originUri = buildRequestUri(
       connection,
       entry.path,
@@ -470,11 +489,12 @@ class WebDavService {
       res = await _sendWithRedirects(
         connection: connection,
         method: 'GET',
-        initialUri: originUri,
+        initialUri: res.finalUri,
+        allowCredentials: !res.redirectedCrossOrigin,
         headers: const {'Range': 'bytes=0-0'},
         allowLan: allowLan,
         allowLanProvider: allowLanProvider,
-        timeout: timeout,
+        timeout: _remainingTime(deadline, timeout, _secretsOf(connection)),
         readBody: false,
       );
     }
@@ -506,6 +526,19 @@ class WebDavService {
       uri: res.finalUri,
       httpHeaders: Map<String, String>.unmodifiable(playbackHeaders),
       redirectedCrossOrigin: !sameOrigin,
+      isPlaylist: entry.extension == 'm3u8',
+    );
+  }
+
+  /// 每个会话只绑定一个本机随机端口。远端密码不会出现在原生播放器中。
+  Future<WebDavPlaybackRelay> startPlaybackRelay(
+    WebDavConnection connection,
+    WebDavPlaybackTarget target, {
+    required bool Function() allowLanProvider,
+  }) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    return WebDavPlaybackRelay._(
+      this, server, connection, target, allowLanProvider,
     );
   }
 
@@ -517,9 +550,13 @@ class WebDavService {
     bool Function()? allowLanProvider,
     DateTime? now,
   }) async {
+    final deadline = _now().add(defaultTimeout);
+    Duration remaining() =>
+        _remainingTime(deadline, defaultTimeout, _secretsOf(connection));
     final syncedAt = now ?? DateTime.now();
     final payload = backupService.buildBackup(now: syncedAt);
     final jsonText = const JsonEncoder.withIndent('  ').convert(payload);
+    _uploadBytes(jsonText); // 超限时连 MKCOL 也不发送。
     final remotePath = connection.syncFilePath;
 
     final lastSlash = remotePath.lastIndexOf('/');
@@ -530,6 +567,7 @@ class WebDavService {
         parentDir,
         allowLan: allowLan,
         allowLanProvider: allowLanProvider,
+        timeout: remaining(),
       );
     }
 
@@ -539,6 +577,7 @@ class WebDavService {
       jsonText,
       allowLan: allowLan,
       allowLanProvider: allowLanProvider,
+      timeout: remaining(),
     );
 
     final sources = payload['sources'] as List? ?? const [];
@@ -643,6 +682,9 @@ class WebDavService {
       );
 
       final propstat = _pickBestPropstat(resp);
+      if (propstat == null && _findFirstChild(resp, 'propstat') != null) {
+        continue;
+      }
       final prop = propstat == null ? null : _findFirstChild(propstat, 'prop');
       final resourceType =
           prop == null ? null : _findFirstChild(prop, 'resourcetype');
@@ -716,15 +758,21 @@ class WebDavService {
     bool Function()? allowLanProvider,
     required Duration timeout,
     bool readBody = true,
+    bool allowCredentials = true,
+    WebDavPlaybackRelay? relay,
+    Future<void> Function(WebDavTransportResponse, Uri, bool, Duration)?
+        onMedia,
   }) async {
     final secrets = _secretsOf(connection);
-    final deadline = DateTime.now().add(timeout);
+    final deadline = _now().add(timeout);
+    Duration remaining() => _remainingTime(deadline, timeout, secrets);
     final originUri = initialUri.replace(userInfo: '');
     var currentUri = originUri;
     var currentMethod = method.toUpperCase();
     var currentBody = bodyBytes;
-    var authStripped = false;
-    var redirectedCrossOrigin = false;
+    var authStripped = !allowCredentials ||
+        !isSameOrigin(parseBaseUri(connection), originUri);
+    var redirectedCrossOrigin = authStripped;
 
     var currentHeaders = <String, String>{
       'User-Agent': AppMeta.defaultBrowserUserAgent,
@@ -734,7 +782,7 @@ class WebDavService {
       connection.username,
       connection.password,
     );
-    if (authHeader != null) {
+    if (!authStripped && authHeader != null) {
       currentHeaders['Authorization'] = authHeader;
     }
 
@@ -774,7 +822,7 @@ class WebDavService {
             secrets: secrets,
           );
         }
-        resolvedAddresses = addresses;
+        resolvedAddresses = List.unmodifiable(addresses);
         final liveAllowLan = allowLanProvider?.call() ?? allowLan;
         final ipCheck = SafeHttpClient.checkResolvedAddresses(
           addresses,
@@ -789,34 +837,34 @@ class WebDavService {
         }
       }
 
-      // 建连前再次确认实时局域网开关与已解析 IP（防止权限撤销窗口绕过）
-      final preConnAllowLan = allowLanProvider?.call() ?? allowLan;
-      if (preConnAllowLan != hopAllowLan) {
-        final recheck = SecurityGuard.checkUrl(
-          currentUri.toString(),
-          allowLan: preConnAllowLan,
+      // 在拨号及发送前分别复核。openUrl 等待期间也可能撤销权限或离页。
+      final hopUri = currentUri;
+      void verifyLiveAccess() {
+        remaining();
+        if (relay?.isClosed == true) {
+          throw WebDavException('播放会话已关闭。');
+        }
+        final liveLan = allowLanProvider?.call() ?? allowLan;
+        final check = SecurityGuard.checkUrl(
+          hopUri.toString(),
+          allowLan: liveLan,
         );
-        if (!recheck.allowed) {
-          throw WebDavException(
-            recheck.message,
-            blockReason: recheck.reason,
-            secrets: secrets,
-          );
+        if (!check.allowed) {
+          throw WebDavException(check.message, blockReason: check.reason,
+              secrets: secrets);
         }
         if (resolvedAddresses.isNotEmpty) {
-          final ipRecheck = SafeHttpClient.checkResolvedAddresses(
+          final ip = SafeHttpClient.checkResolvedAddresses(
             resolvedAddresses,
-            allowLan: preConnAllowLan,
+            allowLan: liveLan,
           );
-          if (!ipRecheck.allowed) {
-            throw WebDavException(
-              ipRecheck.message,
-              blockReason: ipRecheck.reason,
-              secrets: secrets,
-            );
+          if (!ip.allowed) {
+            throw WebDavException(ip.message, blockReason: ip.reason,
+                secrets: secrets);
           }
         }
       }
+      verifyLiveAccess();
 
       // 跨源剥离后永久禁止再次补回凭据头
       final hopHeaders = authStripped
@@ -834,14 +882,26 @@ class WebDavService {
 
       WebDavTransportResponse? transportRes;
       try {
-        transportRes = await (_transport != null
-            ? _transport(requestModel)
-            : _sendViaDartHttpClient(requestModel, secrets));
+        if (_transport != null) {
+          var expired = false;
+          transportRes = await _transport(requestModel).then((res) async {
+            if (expired) await res.onClose?.call();
+            return res;
+          }).timeout(requestModel.timeout, onTimeout: () {
+            expired = true;
+            throw TimeoutException('WebDAV');
+          });
+        } else {
+          transportRes = await _sendViaDartHttpClient(
+            requestModel, resolvedAddresses, verifyLiveAccess, remaining, relay,
+          );
+        }
+        verifyLiveAccess();
 
         final statusCode = transportRes.statusCode;
 
         if (_isRedirectStatus(statusCode)) {
-          await _drainQuietly(transportRes);
+          // 每跳独立客户端，finally 强制关闭，禁止 drain 未受限的正文。
           if (hop >= maxRedirects) {
             throw WebDavException(
               'WebDAV 重定向次数超过上限（最多 $maxRedirects 次）。',
@@ -863,7 +923,7 @@ class WebDavService {
 
           if (isCrossOrigin) {
             // PUT / MKCOL 遇跨源 3xx 直接拒绝跟随，防止把用户数据发送到第三方域名。
-            if (currentMethod == 'PUT' || currentMethod == 'MKCOL') {
+            if (method == 'PUT' || method == 'MKCOL') {
               throw WebDavException(
                 'WebDAV 写入请求（$currentMethod）遇到跨主机重定向，出于安全已拒绝跟随。',
                 statusCode: statusCode,
@@ -880,6 +940,8 @@ class WebDavService {
               currentMethod != 'HEAD') {
             currentMethod = 'GET';
             currentBody = null;
+            currentHeaders.remove('Content-Length');
+            currentHeaders.remove('Content-Type');
           }
 
           currentUri = nextUri;
@@ -887,7 +949,9 @@ class WebDavService {
         }
 
         if (!readBody) {
-          await _drainQuietly(transportRes);
+          await onMedia?.call(
+            transportRes, currentUri, !authStripped, remaining(),
+          );
           return _WebDavHopResult(
             statusCode: statusCode,
             finalUri: currentUri,
@@ -959,15 +1023,33 @@ class WebDavService {
 
   Future<WebDavTransportResponse> _sendViaDartHttpClient(
     WebDavTransportRequest req,
-    List<String> secrets,
+    List<InternetAddress> addresses,
+    void Function() verifyLiveAccess,
+    Duration Function() remaining,
+    WebDavPlaybackRelay? relay,
   ) async {
     final client = _httpClientFactory();
+    void close() {
+      relay?._clients.remove(client);
+      client.close(force: true);
+    }
+    relay?._clients.add(client);
     try {
+      if (addresses.isNotEmpty) {
+        client.connectionFactory = (uri, proxyHost, proxyPort) async {
+          if (proxyHost != null || !isSameOrigin(uri, req.uri)) {
+            throw WebDavException('WebDAV 直连目标已变化。');
+          }
+          return _pinnedConnection(uri, addresses, verifyLiveAccess);
+        };
+      }
+      if (relay != null) client.autoUncompress = false;
       client.findProxy = (_) => req.proxyResolution.findProxyDirective;
       client.connectionTimeout = req.timeout;
       final httpReq = await client
           .openUrl(req.method, req.uri)
-          .timeout(req.timeout);
+          .timeout(remaining());
+      verifyLiveAccess();
       httpReq.followRedirects = false;
       req.headers.forEach((key, value) {
         if (key.trim().isNotEmpty && value.isNotEmpty) {
@@ -978,7 +1060,7 @@ class WebDavService {
         httpReq.contentLength = req.bodyBytes!.length;
         httpReq.add(req.bodyBytes!);
       }
-      final httpRes = await httpReq.close().timeout(req.timeout);
+      final httpRes = await httpReq.close().timeout(remaining());
       final normalizedHeaders = <String, String>{};
       httpRes.headers.forEach((name, values) {
         if (values.isNotEmpty) {
@@ -990,10 +1072,10 @@ class WebDavService {
         headers: Map<String, String>.unmodifiable(normalizedHeaders),
         bodyStream: httpRes,
         contentLength: httpRes.contentLength,
-        onClose: () => client.close(force: true),
+        onClose: close,
       );
     } catch (_) {
-      client.close(force: true);
+      close();
       rethrow;
     }
   }
@@ -1064,12 +1146,57 @@ class WebDavService {
     return completer.future;
   }
 
-  static Future<void> _drainQuietly(WebDavTransportResponse res) async {
-    try {
-      await res.bodyStream.drain<void>().timeout(
-            const Duration(milliseconds: 500),
-          );
-    } catch (_) {}
+  // TCP 只拨已通过本跳 DNS 检查的地址，TLS 仍按原域名进行 SNI 和证书校验。
+  ConnectionTask<Socket> _pinnedConnection(
+    Uri uri,
+    List<InternetAddress> addresses,
+    void Function() verifyLiveAccess,
+  ) {
+    ConnectionTask<Socket>? task;
+    Socket? connected;
+    var cancelled = false;
+    Future<Socket> connect() async {
+      for (final address in addresses) {
+        verifyLiveAccess();
+        try {
+          task = await _connect(address, effectivePort(uri));
+          if (cancelled) task!.cancel();
+          final socket = connected = await task!.socket;
+          if (cancelled) throw const SocketException('cancelled');
+          verifyLiveAccess();
+          if (uri.scheme == 'https') {
+            return await SecureSocket.secure(socket, host: uri.host);
+          }
+          return socket;
+        } catch (error) {
+          connected?.destroy();
+          if (cancelled ||
+              error is! SocketException ||
+              identical(address, addresses.last)) {
+            rethrow;
+          }
+        }
+      }
+      throw WebDavException('WebDAV 域名没有可用地址。');
+    }
+
+    return ConnectionTask.fromSocket(connect(), () {
+      cancelled = true;
+      task?.cancel();
+      connected?.destroy();
+    });
+  }
+
+  static bool _isDavResponse(_WebDavHopResult result) {
+    if (result.statusCode == 207) return true;
+    if (result.statusCode != 200) return false;
+    final xml = utf8.decode(result.bytes, allowMalformed: true);
+    final root = _SimpleXmlParser(xml).parse();
+    if (root.children.length != 1 ||
+        root.children.single.localName != 'multistatus') {
+      throw WebDavException('服务器没有返回 WebDAV 目录，请检查地址和登录状态。');
+    }
+    return true;
   }
 
   static WebDavException _buildStatusError({
@@ -1133,12 +1260,12 @@ class WebDavService {
         code == 308;
   }
 
-  static Duration _remainingTime(
+  Duration _remainingTime(
     DateTime deadline,
     Duration totalTimeout,
     List<String> secrets,
   ) {
-    final remaining = deadline.difference(DateTime.now());
+    final remaining = deadline.difference(_now());
     if (remaining <= Duration.zero) {
       throw WebDavException(
         'WebDAV 请求超时（超过 ${totalTimeout.inSeconds} 秒）。',
@@ -1224,10 +1351,10 @@ class WebDavService {
     _XmlElement? fallback;
     for (final child in response.children) {
       if (child.localName != 'propstat') continue;
-      fallback ??= child;
       final statusElem = _findFirstChild(child, 'status');
       final statusText = statusElem?.text ?? '';
-      if (statusText.contains(' 200 ')) {
+      if (statusText.trim().isEmpty) fallback ??= child;
+      if (RegExp(r'(^|\s)200(\s|$)').hasMatch(statusText)) {
         return child;
       }
     }

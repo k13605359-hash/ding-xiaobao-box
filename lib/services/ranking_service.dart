@@ -236,12 +236,15 @@ class RankingService {
       return (items: const [], usedFallbackOrder: false);
     }
 
-    // 2. 跨源同名合并
-    final buckets = <String, _RankBucket>{};
+    // 2. 跨源合并时区分年份和频道，避免同名翻拍或电影、剧集混用评分。
+    final buckets = <(String, String, BrowseChannel?), _RankBucket>{};
     for (final entry in filtered) {
       final norm = TitleNormalizer.normalize(entry.item.name);
-      final key =
-          norm.isNotEmpty ? norm : '${entry.source.id}:${entry.item.id}';
+      final key = (
+        norm.isNotEmpty ? norm : '${entry.source.id}:${entry.item.id}',
+        entry.item.vodYear.trim(),
+        CategoryChannelGrouper.inferChannel(entry.item.typeName),
+      );
       final bucket = buckets.putIfAbsent(key, () => _RankBucket(entry));
       bucket.add(entry);
     }

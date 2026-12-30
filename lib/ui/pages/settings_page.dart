@@ -489,9 +489,13 @@ class _SettingsPageState extends State<SettingsPage> {
                               key: const ValueKey('settings_compatible_decode'),
                               value: settings.compatibleDecodeMode,
                               onChanged: (v) async {
-                                await settings.setCompatibleDecodeMode(v);
-                                await widget.playerController
+                                final ok = await widget.playerController
                                     .setCompatibleDecodeMode(v);
+                                if (!ok) {
+                                  _showSnack('切换解码模式失败，请重试。');
+                                  return;
+                                }
+                                await settings.setCompatibleDecodeMode(v);
                               },
                               title: const Text('兼容解码模式'),
                               subtitle: const Text(

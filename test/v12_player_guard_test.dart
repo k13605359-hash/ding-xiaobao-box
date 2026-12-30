@@ -1,0 +1,300 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
+import 'package:ding_xiaobao_box/services/app_player_controller.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _remote = 'https://cdn.example.com/video.mp4';
+const _proxy = NetworkProxySettings(
+  mode: NetworkProxyMode.custom,
+  host: '127.0.0.1',
+  port: 7890,
+);
+const _demuxer = 'demuxer-lavf-o';
+const _local =
+    'allowed_extensions=ALL,protocol_whitelist=[file,crypto],'
+    'http_proxy=none';
+
+// 只替代原生 I/O。写入、回读、FIFO 与起播判断均由控制器完成。
+class _Native {
+  final properties = <String, String>{};
+  final writes = <(String, String)>[];
+  final reads = <String>[];
+  Future<void> Function(String, String)? beforeWrite;
+  String Function(String, String)? onRead;
+  bool stopFails = false;
+  int stops = 0;
+  int localOpens = 0;
+  Future<bool> Function()? onLocalOpen;
+
+  late final controller = AppPlayerController(
+    enableNativePlayer: false,
+    nativePropertyWriteHookForTest: (key, value) async {
+      writes.add((key, value));
+      await beforeWrite?.call(key, value);
+      properties[key] = value;
+    },
+    nativePropertyReadHookForTest: (key) async {
+      reads.add(key);
+      final value = properties[key]!;
+      return onRead?.call(key, value) ?? value;
+    },
+    nativeStopForTest: () async {
+      stops++;
+      if (stopFails) throw StateError('stop failed');
+    },
+    localOpenForTest: () async {
+      localOpens++;
+      return await onLocalOpen?.call() ?? true;
+    },
+  );
+
+  void expectStrict() {
+    expect(controller.nativeWhitelistModeForTest, 'remoteStrict');
+    expect(properties['http-proxy'], isEmpty);
+    expect(properties['http-header-fields'], isEmpty);
+    expect(properties['stream-lavf-o'], contains('http_proxy=none'));
+    expect(properties[_demuxer], contains('[tcp,tls,http,https,crypto]'));
+    expect(properties[_demuxer], isNot(contains('file')));
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late String path;
+  late _Native native;
+  late AppPlayerController player;
+
+  setUp(() async {
+    NetworkProxyRuntime.apply(NetworkProxySettings.defaults);
+    final build = await Directory('build').absolute.create(recursive: true);
+    final folder = await build.createTemp('player_guard_');
+    addTearDown(() => folder.delete(recursive: true));
+    path = (await File('${folder.path}/demo.mp4').writeAsString('demo')).path;
+    native = _Native();
+    player = native.controller;
+    addTearDown(player.disposeOnce);
+    addTearDown(() => NetworkProxyRuntime.apply(NetworkProxySettings.defaults));
+  });
+
+  test('P0-01 旧流停播失败拒绝下发本地白名单，重试仍须先停播', () async {
+    expect(await player.openRemoteStream(_remote, allowLan: false), isTrue);
+    native.writes.clear();
+    native.stopFails = true;
+    expect(await player.openLocalFile(path), isFalse);
+    expect(native.stops, 1);
+    expect(native.writes, isEmpty);
+    expect(native.localOpens, 0);
+    expect(player.hasPlaybackError, isTrue);
+    expect(player.isLocalPlayback, isFalse);
+    native.stopFails = false;
+    expect(await player.openLocalFile(path), isTrue);
+    expect(native.stops, 2);
+    expect(native.localOpens, 1);
+  });
+
+  test('P0-01 本地属性写入抛错后回滚，无起播', () async {
+    native.beforeWrite = (key, value) async {
+      if (key == 'http-header-fields' &&
+          native.properties[_demuxer] == _local) {
+        throw StateError('header reset failed');
+      }
+    };
+    expect(await player.openLocalFile(path), isFalse);
+    expect(native.localOpens, 0);
+    expect(native.writes, contains((_demuxer, _local)));
+    expect(player.hasPlaybackError, isTrue);
+    native.expectStrict();
+  });
+
+  for (final stale in {
+    'http-proxy': 'http://127.0.0.1:7890',
+    'stream-lavf-o': 'http_proxy=http://127.0.0.1:7890',
+    _demuxer: 'protocol_whitelist=[file,crypto,http],http_proxy=none',
+    'http-header-fields': 'Cookie: stale',
+  }.entries) {
+    test('P0-01 本地 ${stale.key} 回读残留必须阻断并恢复直连', () async {
+      native.onRead = (key, value) =>
+          key == stale.key && native.properties[_demuxer] == _local
+          ? stale.value
+          : value;
+      expect(await player.openLocalFile(path), isFalse);
+      expect(native.localOpens, 0);
+      expect(native.reads.where((key) => key == stale.key), hasLength(2));
+      expect(player.isLocalPlayback, isFalse);
+      expect(player.isBuffering, isFalse);
+      native.expectStrict();
+    });
+  }
+
+  test('P0-01 leavePage 直连恢复首次回读失败后重新写入并验证', () async {
+    final owner = Object();
+    expect(await player.openLocalFile(path, callbackOwner: owner), isTrue);
+    var attempts = 0;
+    native.onRead = (key, value) {
+      if (key == _demuxer && ++attempts == 1) return _local;
+      return value;
+    };
+    await player.leavePage(owner);
+    expect(attempts, 2);
+    expect(player.hasPlaybackError, isFalse);
+    native.expectStrict();
+  });
+
+  test('P0-01 stop 三次恢复失败显式报错，后续远程起播和重连均拒绝 file', () async {
+    expect(await player.openLocalFile(path), isTrue);
+    var attempts = 0;
+    native.onRead = (key, value) {
+      if (key != _demuxer) return value;
+      attempts++;
+      return '$value,protocol_whitelist=[file,crypto]';
+    };
+    await player.stop();
+    expect(attempts, 3);
+    expect(player.hasPlaybackError, isTrue);
+    expect(player.nativeWhitelistModeForTest, 'unknown');
+    expect(await player.openRemoteStream(_remote, allowLan: false), isFalse);
+    expect(attempts, 4);
+    expect(player.isPlaying, isFalse);
+    native.onRead = null;
+    expect(await player.openRemoteStream(_remote, allowLan: false), isTrue);
+    native.expectStrict();
+    native.onRead = (key, value) => key == _demuxer ? _local : value;
+    var reopened = false;
+    await player.debugTriggerReconnect(
+      'lost',
+      onOpen: () async {
+        reopened = true;
+      },
+    );
+    expect(reopened, isFalse);
+    expect(player.retryCountForTest, 3);
+    expect(player.hasPlaybackError, isTrue);
+  });
+
+  for (final action in ['stop', 'leavePage', 'openRemoteStream']) {
+    test('P1-02 等待旧进度时 $action 使本地起播失效', () async {
+      final owner = Object();
+      final flushing = Completer<void>();
+      final release = Completer<void>();
+      expect(
+        await player.openRemoteStream(
+          _remote,
+          allowLan: false,
+          startPosition: const Duration(seconds: 15),
+          onProgress: (position, duration) async {
+            if (!flushing.isCompleted) {
+              flushing.complete();
+              await release.future;
+            }
+          },
+        ),
+        isTrue,
+      );
+      final request = player.playbackRequestEpoch;
+      final opening = player.openLocalFile(path, callbackOwner: owner);
+      await flushing.future;
+      expect(player.playbackRequestEpoch, greaterThan(request));
+      if (action == 'stop') {
+        final stopping = player.stop();
+        release.complete();
+        await stopping;
+      } else if (action == 'leavePage') {
+        await player.leavePage(owner);
+        release.complete();
+      } else {
+        expect(
+          await player.openRemoteStream(
+            'https://cdn.example.com/new.mp4',
+            title: 'new',
+            allowLan: false,
+          ),
+          isTrue,
+        );
+        release.complete();
+      }
+      expect(await opening, isFalse);
+      expect(native.localOpens, 0);
+      expect(native.writes, isNot(contains((_demuxer, _local))));
+      expect(player.isLocalPlayback, isFalse);
+      expect(player.isPlaying, action != 'stop');
+      if (action == 'openRemoteStream') expect(player.currentTitle, 'new');
+    });
+  }
+
+  test('P1-02 本地白名单写到一半切换代理不会覆盖本地会话', () async {
+    final writing = Completer<void>();
+    final release = Completer<void>();
+    native.beforeWrite = (key, value) async {
+      if (key == _demuxer && value == _local) {
+        writing.complete();
+        await release.future;
+      }
+    };
+    final opening = player.openLocalFile(path);
+    await writing.future;
+    NetworkProxyRuntime.apply(_proxy);
+    final applying = player.applyNetworkProxy();
+    release.complete();
+    expect(await opening, isTrue);
+    expect(await applying, isTrue);
+    expect(native.properties[_demuxer], _local);
+    expect(native.writes.where((e) => e.$1 == _demuxer), hasLength(1));
+    expect(player.nativeWhitelistModeForTest, 'localOnly');
+    await player.stop();
+    native.expectStrict();
+    expect(await player.openRemoteStream(_remote, allowLan: false), isTrue);
+    expect(native.properties[_demuxer], contains('httpproxy'));
+    expect(native.properties[_demuxer], isNot(contains('file')));
+  });
+
+  test('P1-02 本地配置中停播，迟到写入不再起播并由 FIFO 恢复直连', () async {
+    final writing = Completer<void>();
+    final release = Completer<void>();
+    native.beforeWrite = (key, value) async {
+      if (key == _demuxer && value == _local) {
+        writing.complete();
+        await release.future;
+      }
+    };
+    final opening = player.openLocalFile(path);
+    await writing.future;
+    final stopping = player.stop();
+    release.complete();
+    expect(await opening, isFalse);
+    await stopping;
+    expect(native.localOpens, 0);
+    native.expectStrict();
+  });
+
+  test('P2-06 本地起播中收到致命错误，结束等待、提示并恢复直连', () async {
+    native.onLocalOpen = () async {
+      player.debugEmitError('invalid container');
+      return false;
+    };
+    expect(await player.openLocalFile(path), isFalse);
+    expect(player.statusText, contains('invalid container'));
+    expect(player.hasPlaybackError, isTrue);
+    expect(player.isOpening, isFalse);
+    expect(player.isBuffering, isFalse);
+    expect(player.retryCountForTest, 0);
+    native.expectStrict();
+  });
+
+  test('P2-08 字幕偏移和解码写失败保留原值，重试成功才更新', () async {
+    expect(await player.setSubtitleDelay(0.3), isTrue);
+    native.beforeWrite = (key, value) async => throw StateError('write failed');
+    expect(await player.adjustSubtitleDelay(0.1), isFalse);
+    expect(player.subtitleDelaySeconds, 0.3);
+    expect(player.subtitleDelayWriteFailed, isTrue);
+    expect(await player.setCompatibleDecodeMode(true), isFalse);
+    expect(player.compatibleDecodeMode, isFalse);
+    native.beforeWrite = null;
+    expect(await player.adjustSubtitleDelay(0.1), isTrue);
+    expect(player.subtitleDelaySeconds, 0.4);
+    expect(player.subtitleDelayWriteFailed, isFalse);
+    expect(await player.setCompatibleDecodeMode(true), isTrue);
+    expect(player.compatibleDecodeMode, isTrue);
+  });
+}

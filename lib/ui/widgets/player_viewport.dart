@@ -38,7 +38,7 @@ String formatPlaybackSpeed(double speed) {
 
 /// 暗黑影院级通用播放器视口与控制栏：
 /// - 即使在白天浅色模式下，视频画布与控制条始终维持高对比暗黑影院基调；
-/// - 视频表面绝不叠加实时 `BackdropFilter` 高斯模糊，确保低显存与高帧率；
+/// - 视频表面不叠加实时高斯模糊，降低显存占用；
 /// - 内置移动端手势与桌面端快捷键（非全屏下绝不误吞 Esc）；
 /// - 0.5x–2.0x 倍速切换并自动记忆偏好；通过外部 `GlobalKey<VideoState>` 保活渲染面。
 class PlayerViewport extends StatefulWidget {
@@ -532,6 +532,11 @@ class _PlayerViewportState extends State<PlayerViewport> {
                           '字幕时间轴偏移（±0.1s 微调）',
                           style: TextStyle(fontWeight: FontWeight.w600),
                         ),
+                        if (player.subtitleDelayWriteFailed)
+                          Text(
+                            '字幕偏移调整失败，请重试。',
+                            style: TextStyle(color: Theme.of(context).colorScheme.error),
+                          ),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 6,
@@ -1383,10 +1388,14 @@ class _PlayerViewportState extends State<PlayerViewport> {
                           if (value == 'compat_decode') {
                             final next =
                                 !widget.settingsController.compatibleDecodeMode;
-                            await widget.settingsController
+                            final settings = widget.settingsController;
+                            final ok = await widget.playerController
                                 .setCompatibleDecodeMode(next);
-                            await widget.playerController
-                                .setCompatibleDecodeMode(next);
+                            if (!ok) {
+                              _showOsd('切换解码模式失败，请重试。');
+                              return;
+                            }
+                            await settings.setCompatibleDecodeMode(next);
                             _showOsd(
                               next ? '已开启兼容解码模式（软解）' : '已恢复硬件加速解码',
                             );

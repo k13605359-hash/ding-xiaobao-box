@@ -124,10 +124,13 @@ class _RankingPageState extends State<RankingPage> {
       return;
     }
 
-    unawaited(_loadBoard(forceRefresh: lanChanged));
+    unawaited(_loadBoard(forceRefresh: lanChanged, clearItems: true));
   }
 
-  Future<void> _loadBoard({bool forceRefresh = false}) async {
+  Future<void> _loadBoard({
+    bool forceRefresh = false,
+    bool clearItems = false,
+  }) async {
     final sources = widget.sourceRepository.sources;
     if (sources.isEmpty) {
       setState(() {
@@ -141,6 +144,10 @@ class _RankingPageState extends State<RankingPage> {
     final seq = ++_requestSeq;
     final dim = _dimension;
     setState(() {
+      if (clearItems) {
+        _items = const [];
+        _usedFallbackOrder = false;
+      }
       _loading = true;
       _errorMessage = null;
     });
@@ -173,14 +180,20 @@ class _RankingPageState extends State<RankingPage> {
   void _selectDimension(RankingDimension dim) {
     if (_dimension == dim) return;
     setState(() => _dimension = dim);
-    unawaited(_loadBoard());
+    unawaited(_loadBoard(clearItems: true));
   }
 
   void _openDetail(RankedVodItem ranked) {
+    final source = widget.sourceRepository.findById(ranked.source.id);
+    if (source == null ||
+        source.url != ranked.source.url ||
+        !_items.contains(ranked)) {
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => VodDetailPage(
-          source: ranked.source,
+          source: source,
           summary: ranked.item,
           vodService: widget.vodService,
           playerController: widget.playerController,

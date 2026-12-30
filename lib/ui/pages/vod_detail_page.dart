@@ -111,6 +111,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
 
   @override
   void dispose() {
+    // leavePage 会同步回报最后的进度，此时只落盘，不再更新倒计时。
+    _playingEpisodeIndex = null;
     _cancelEndCountdownTimer();
     _playerFocusNode.dispose();
     unawaited(widget.playerController.leavePage(_callbackOwner));
@@ -171,7 +173,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
     if (_playingLineIndex != lineIndex || _playingEpisodeIndex != epIndex) {
       return;
     }
-    if (!widget.settingsController.autoPlayNext ||
+    if (!widget.playerController.hasActiveMedia ||
+        !widget.settingsController.autoPlayNext ||
         _cancelledAutoNextForEpisode ||
         duration.inSeconds < 120) {
       if (_endCountdownSeconds != null) {
@@ -205,8 +208,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
             _cancelEndCountdownTimer();
             return;
           }
-          if (!widget.playerController.isPlaying) return;
-          if (
+          if (!widget.playerController.hasActiveMedia ||
               _cancelledAutoNextForEpisode ||
               !widget.settingsController.autoPlayNext ||
               _playingLineIndex != lineIndex ||
@@ -214,6 +216,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
             _resetEndCountdown();
             return;
           }
+          if (!widget.playerController.isPlaying) return;
           final cur = _endCountdownSeconds;
           if (cur == null) {
             _cancelEndCountdownTimer();
@@ -729,6 +732,8 @@ class _VodDetailPageState extends State<VodDetailPage> {
             ? '已从 ${formatPlaybackDuration(effectiveStart)} 续播：${episode.title}'
             : null);
 
+    // 仅屏蔽本次播放完成后的进度回报，避免退出或切集时覆盖已推进的历史。
+    var completed = false;
     final ok = await widget.playerController.openRemoteStream(
       episode.url,
       title: '${detail.name} · ${episode.title}',
@@ -738,15 +743,21 @@ class _VodDetailPageState extends State<VodDetailPage> {
       startPosition: effectiveStart,
       rate: widget.settingsController.playbackSpeed,
       callbackOwner: _callbackOwner,
-      onProgress: (pos, dur) => _persistHistory(
-        lineIndex: safeLine,
-        line: activeLine,
-        epIndex: epIndex,
-        episode: episode,
-        position: pos,
-        duration: dur,
-      ),
-      onCompleted: () => _handleEpisodeCompleted(safeLine, epIndex),
+      onProgress: (pos, dur) {
+        if (completed) return Future<void>.value();
+        return _persistHistory(
+          lineIndex: safeLine,
+          line: activeLine,
+          epIndex: epIndex,
+          episode: episode,
+          position: pos,
+          duration: dur,
+        );
+      },
+      onCompleted: () {
+        completed = true;
+        _handleEpisodeCompleted(safeLine, epIndex);
+      },
     );
 
     if (!mounted || selectSeq != _selectSeq) {

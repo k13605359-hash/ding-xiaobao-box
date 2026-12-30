@@ -240,7 +240,10 @@ class FollowRepository extends _JsonListStore<FollowEntry> {
   Future<void> markSeen(String key) async {
     final idx = _items.indexWhere((e) => keyOf(e) == key);
     if (idx == -1 || !_items[idx].hasUpdate) return;
-    _items[idx] = _items[idx].copyWith(hasUpdate: false);
+    _items[idx] = _items[idx].copyWith(
+      hasUpdate: false,
+      lastCheckedAt: DateTime.now(),
+    );
     notifyListeners();
     await _persist();
   }
@@ -258,6 +261,7 @@ class FollowRepository extends _JsonListStore<FollowEntry> {
       latestEpisodeTitle: latest.latestEpisodeTitle,
       latestEpisodeId: latest.latestEpisodeId,
       hasUpdate: false,
+      lastCheckedAt: DateTime.now(),
     );
     notifyListeners();
     await _persist();
@@ -284,7 +288,9 @@ class FollowRepository extends _JsonListStore<FollowEntry> {
 
   Future<int> mergeImported(List<FollowEntry> incoming) => mergeAll(
         incoming,
-        preferIncoming: (a, b) => b.addedAt.isAfter(a.addedAt),
+        // 同一次追更的已读基线、红点都会变化，旧版无检查时间才回退到加入时间。
+        preferIncoming: (a, b) =>
+            (b.lastCheckedAt ?? b.addedAt).isAfter(a.lastCheckedAt ?? a.addedAt),
         sortNewestFirst: (a, b) => b.addedAt.compareTo(a.addedAt),
       );
 }

@@ -112,8 +112,12 @@ class BackupService {
               .where((f) => !_isLocalEntry(f.sourceId, f.vodId))
               .map((f) => f.toJson())
               .toList(),
-        if (associations != null) 'associations': associations!.toJsonList(),
-        if (searchHistory != null) 'searchHistory': searchHistory!.toJsonList(),
+        if (associations != null)
+          'associations': _portableAssociations(associations!.items)
+              .map((item) => item.toJson())
+              .toList(),
+        if (searchHistory != null)
+          'searchHistory': searchHistory!.items.where(_portableText).toList(),
         'settings': settings.toBackupJson(),
       };
 
@@ -430,7 +434,7 @@ class BackupService {
     if (assocRepo != null) {
       final rawAssoc = assocRepo.decodeList(json['associations']);
       final mappedAssoc = <SourceAssociation>[];
-      for (final assoc in rawAssoc) {
+      for (final assoc in _portableAssociations(rawAssoc)) {
         final links = <SourceAssociationLink>[];
         for (final link in assoc.links) {
           if (excludedSourceIds.contains(link.sourceId)) continue;
@@ -465,7 +469,7 @@ class BackupService {
       final keywords = <String>[];
       if (rawSearch is List) {
         for (final item in rawSearch) {
-          keywords.add(item?.toString() ?? '');
+          if (item is String && _portableText(item)) keywords.add(item);
         }
       }
       searchHistoryMerged = await historyRepo.mergeImported(keywords);
@@ -491,16 +495,50 @@ class BackupService {
     );
   }
 
+  // 搜索词和片名不是文件名，不能以保留设备名或冒号为由误删正常文本、网址。
+  static final _localPathPrefix = RegExp(
+    r'^(?:[a-z]:[\\/]|[\\/]|file:|content://|%5c|%2f)',
+    caseSensitive: false,
+  );
+
+  static bool _portableText(String value) =>
+      !_localPathPrefix.hasMatch(value.trimLeft());
+
+  // 备份和 WebDAV 双向共用：混合关联只保留远程链接，过滤后为空则整条跳过。
+  static Iterable<SourceAssociation> _portableAssociations(
+    Iterable<SourceAssociation> items,
+  ) sync* {
+    for (final item in items) {
+      if (!_portableText(item.titleKey) || !_portableText(item.displayName)) {
+        continue;
+      }
+      final links = item.links
+          .where((link) =>
+              !_isLocalEntry(link.sourceId, link.vodId) &&
+              _portableText(link.sourceName) &&
+              _portableText(link.vodName))
+          .toList();
+      if (links.isEmpty) continue;
+      yield SourceAssociation(
+        titleKey: item.titleKey,
+        displayName: item.displayName,
+        links: links,
+        updatedAt: item.updatedAt,
+      );
+    }
+  }
+
   /// 铁律 C：本地播放路径与本地媒体记录绝不导出进 JSON 备份，导入时一律拒绝。
   static bool _isLocalEntry(String sourceId, String vodId) {
     final sid = sourceId.trim().toLowerCase();
     if (sid == 'local' ||
         sid == 'local_media' ||
         sid.startsWith('local:') ||
-        sid.startsWith('file:')) {
+        !_portableText(sid)) {
       return true;
     }
-    if (SecurityGuard.isUncOrDevicePath(vodId) ||
+    if (!_portableText(vodId) ||
+        SecurityGuard.isUncOrDevicePath(vodId) ||
         SecurityGuard.isSafeLocalMediaPath(vodId)) {
       return true;
     }

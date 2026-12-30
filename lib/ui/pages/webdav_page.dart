@@ -27,6 +27,7 @@ class WebDavPage extends StatefulWidget {
     required this.settingsController,
     required this.playerController,
     this.subtitleService,
+    this.isActive = true,
   });
 
   final WebDavRepository webDavRepository;
@@ -35,6 +36,7 @@ class WebDavPage extends StatefulWidget {
   final AppSettingsController settingsController;
   final AppPlayerController playerController;
   final SubtitleService? subtitleService;
+  final bool isActive;
 
   @override
   State<WebDavPage> createState() => _WebDavPageState();
@@ -55,7 +57,7 @@ class _WebDavPageState extends State<WebDavPage> {
   FriendlyErrorDiagnosis? _dirError;
   bool _dirErrorIsLanBlocked = false;
 
-  String? _lastLoadedConnectionId;
+  WebDavConnection? _lastLoadedConnection;
   int _dirLoadSeq = 0;
   int? _playingVideoIndex;
   List<WebDavEntry> _currentVideos = const <WebDavEntry>[];
@@ -69,9 +71,24 @@ class _WebDavPageState extends State<WebDavPage> {
     final active = widget.webDavRepository.activeConnection;
     if (active != null) {
       _currentPath = active.rootPath;
-      _lastLoadedConnectionId = active.id;
+      _lastLoadedConnection = active;
       _loadingDir = true;
       unawaited(_loadDirectory(active, _currentPath, updateLoadingState: false));
+    }
+  }
+
+  void _invalidatePlayback() {
+    ++_playSeq;
+    _playerHint = null;
+    _playingVideoIndex = null;
+    unawaited(widget.playerController.leavePage(this));
+  }
+
+  @override
+  void didUpdateWidget(covariant WebDavPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive && !widget.isActive) {
+      _invalidatePlayback();
     }
   }
 
@@ -87,8 +104,11 @@ class _WebDavPageState extends State<WebDavPage> {
     if (!mounted) return;
     final active = widget.webDavRepository.activeConnection;
     if (active == null) {
+      ++_dirLoadSeq;
+      _invalidatePlayback();
       setState(() {
-        _lastLoadedConnectionId = null;
+        _lastLoadedConnection = null;
+        _loadingDir = false;
         _entries = const <WebDavEntry>[];
         _currentVideos = const <WebDavEntry>[];
         _playingVideoIndex = null;
@@ -96,8 +116,13 @@ class _WebDavPageState extends State<WebDavPage> {
       });
       return;
     }
-    if (active.id != _lastLoadedConnectionId) {
-      _lastLoadedConnectionId = active.id;
+    final previous = _lastLoadedConnection;
+    if (active.id != previous?.id ||
+        active.url != previous?.url ||
+        active.username != previous?.username ||
+        active.password != previous?.password ||
+        active.rootPath != previous?.rootPath) {
+      _lastLoadedConnection = active;
       _currentPath = active.rootPath;
       unawaited(_loadDirectory(active, _currentPath));
     } else {
@@ -111,6 +136,9 @@ class _WebDavPageState extends State<WebDavPage> {
     bool updateLoadingState = true,
   }) async {
     final loadSeq = ++_dirLoadSeq;
+    _invalidatePlayback();
+    _entries = const [];
+    _currentVideos = const [];
     final normalizedPath = WebDavConnection.normalizeLogicalPath(logicalPath);
     if (updateLoadingState && mounted) {
       setState(() {
@@ -248,36 +276,64 @@ class _WebDavPageState extends State<WebDavPage> {
 
   Future<void> _playVideoAt(int videoIndex) async {
     final connection = widget.webDavRepository.activeConnection;
-    if (connection == null ||
+    if (!widget.isActive ||
+        _loadingDir ||
+        connection == null ||
         videoIndex < 0 ||
         videoIndex >= _currentVideos.length) {
       return;
     }
     final seq = ++_playSeq;
+    final player = widget.playerController;
+    final settings = widget.settingsController;
+    final epoch = player.playbackRequestEpoch;
+    bool current() {
+      if (!mounted || seq != _playSeq || !widget.isActive) return false;
+      if (epoch == player.playbackRequestEpoch) return true;
+      // 其他页面已接管或用户已停止，只清本页等待提示，不能干预新会话。
+      setState(() {
+        _playingVideoIndex = null;
+        _playerHint = null;
+      });
+      return false;
+    }
     final entry = _currentVideos[videoIndex];
     setState(() {
       _playingVideoIndex = videoIndex;
       _playerHint = '正在安全解析播放地址：${entry.name}…';
     });
 
+    WebDavPlaybackRelay? relay;
     try {
       final target = await widget.webDavService.resolvePlaybackTarget(
         connection,
         entry,
-        allowLan: widget.settingsController.allowLanSources,
-        allowLanProvider: () => widget.settingsController.allowLanSources,
+        allowLan: settings.allowLanSources,
+        allowLanProvider: () => settings.allowLanSources,
       );
-      if (!mounted || seq != _playSeq) return;
+      if (!current()) return;
+      relay = await widget.webDavService.startPlaybackRelay(
+        connection,
+        target,
+        allowLanProvider: () => settings.allowLanSources,
+      );
+      if (!current()) {
+        relay.close();
+        return;
+      }
 
-      final ok = await widget.playerController.openRemoteStream(
+      final ok = await player.openRemoteStream(
         target.uri.toString(),
         title: entry.name,
-        httpHeaders: target.httpHeaders,
-        allowLan: widget.settingsController.allowLanSources,
-        allowLanProvider: () => widget.settingsController.allowLanSources,
-        rate: widget.settingsController.playbackSpeed,
+        webDavRelay: relay,
+        allowLan: settings.allowLanSources,
+        allowLanProvider: () => settings.allowLanSources,
+        rate: settings.playbackSpeed,
         onCompleted: () {
-          if (widget.settingsController.autoPlayNext &&
+          if (mounted &&
+              seq == _playSeq &&
+              widget.isActive &&
+              settings.autoPlayNext &&
               _playingVideoIndex != null &&
               _playingVideoIndex! + 1 < _currentVideos.length) {
             unawaited(_playVideoAt(_playingVideoIndex! + 1));
@@ -295,7 +351,8 @@ class _WebDavPageState extends State<WebDavPage> {
       });
       _restorePlayerFocus();
     } catch (e) {
-      if (!mounted || seq != _playSeq) return;
+      relay?.close();
+      if (!mounted || seq != _playSeq || (relay == null && !current())) return;
       setState(() {
         _playerHint = FriendlyErrorFormatter.format(e, isWebDav: true);
       });
@@ -479,9 +536,7 @@ class _WebDavPageState extends State<WebDavPage> {
     if (saved == null || !mounted) return;
     await widget.webDavRepository.saveConnection(saved);
     await widget.webDavRepository.setActiveConnection(saved.id);
-    if (!mounted) return;
-    _lastLoadedConnectionId = saved.id;
-    await _loadDirectory(saved, saved.rootPath);
+    // 仓库通知已负责切换及同一连接修改后的重新加载。
   }
 
   Future<void> _confirmDelete(WebDavConnection connection) async {

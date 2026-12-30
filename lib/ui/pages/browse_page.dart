@@ -26,7 +26,7 @@ import 'vod_detail_page.dart';
 /// - 首页（BrowseChannel.home）：多图轮播大图 Hero（最多 5 部）+ 继续观看 + 跨源探索 +
 ///   「电影 / 剧集 / 综艺 / 动漫」分频道横滑货架 + 最新更新无限滚动大海报墙；
 /// - 频道页（电影 / 剧集 / 综艺 / 动漫）：智能一级/二级分类胶囊栏 + 自动触底无限滚动大海报墙；
-/// - 封面统一走 SafeCoverImage，绝不使用 BackdropFilter，零内存泄漏与零溢出。
+/// - 封面统一走 SafeCoverImage，避免使用背景模糊滤镜。
 class BrowsePage extends StatefulWidget {
   const BrowsePage({
     super.key,

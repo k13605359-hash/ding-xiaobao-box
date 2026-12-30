@@ -201,6 +201,7 @@ class WebDavPlaybackTarget {
     required this.uri,
     required this.httpHeaders,
     required this.redirectedCrossOrigin,
+    this.isPlaylist = false,
   });
 
   final Uri uri;
@@ -208,6 +209,9 @@ class WebDavPlaybackTarget {
   /// 仅当最终地址与 WebDAV 源严格同源时携带 `Authorization`；跨源 3xx 重定向后强制为空。
   final Map<String, String> httpHeaders;
   final bool redirectedCrossOrigin;
+
+  /// 预解跳转到不含后缀的签名地址时，仍要按 HLS 清单处理。
+  final bool isPlaylist;
 }
 
 /// WebDAV 双端手动同步报告。
