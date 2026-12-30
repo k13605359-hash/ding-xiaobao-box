@@ -2053,110 +2053,211 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
     final expectedStreamVal =
         expected.isProxied ? expectedProxy : 'none';
+    if (actualStreamLavf.trim().isEmpty ||
+        RegExp(r'[\r\n\0]').hasMatch(actualStreamLavf)) {
+      return false;
+    }
     final normalizedStream =
         actualStreamLavf.replaceAll('"', '').replaceAll("'", '');
+    if (RegExp(r'(?:^|,)protocol_whitelist=', caseSensitive: false)
+        .hasMatch(normalizedStream)) {
+      return false;
+    }
+    if (RegExp(r'(?:^|,)http_proxy=', caseSensitive: false)
+            .allMatches(normalizedStream)
+            .length !=
+        1) {
+      return false;
+    }
     final streamProxyPattern = RegExp(
       '(?:^|,)http_proxy=${RegExp.escape(expectedStreamVal)}(?:,|\$)',
     );
     if (!streamProxyPattern.hasMatch(normalizedStream)) {
       return false;
     }
-    if (actualDemuxerLavf.trim().isEmpty) {
+
+    // 完整结构化扫描整条 demuxer-lavf-o（兼容 libmpv 实际无括号回读、方括号与引号形态），
+    // 严格限制后续允许的 lavf 键名与单值，杜绝无括号 ",foo=bar,file" 或 ",http_proxy=none,file" 绕过。
+    final demuxer = actualDemuxerLavf.trim();
+    if (demuxer.isEmpty || RegExp(r'[\r\n\0]').hasMatch(demuxer)) {
       return false;
     }
-    final prefixMatches = RegExp(
-      r'(?:^|,)protocol_whitelist=',
-      caseSensitive: false,
-    ).allMatches(actualDemuxerLavf).toList();
-    if (prefixMatches.length != 1) {
-      return false;
+    final seenKeys = <String>{};
+    List<String>? whitelistTokens;
+    String? demuxerHttpProxy;
+    var pos = 0;
+
+    List<String>? parseStrictTokenList(String raw) {
+      if (raw.contains('[') ||
+          raw.contains(']') ||
+          raw.contains('=') ||
+          raw.contains('"') ||
+          raw.contains("'")) {
+        return null;
+      }
+      final parts = raw.split(',');
+      final out = <String>[];
+      for (final p in parts) {
+        final tok = p.trim().toLowerCase();
+        if (tok.isEmpty) return null;
+        out.add(tok);
+      }
+      return out.isEmpty ? null : out;
     }
-    var rest = actualDemuxerLavf.substring(prefixMatches.single.end);
-    if (rest.isEmpty) {
-      return false;
-    }
-    String? outerQuote;
-    if (rest.startsWith('"') || rest.startsWith("'")) {
-      outerQuote = rest[0];
-      rest = rest.substring(1);
-    }
-    String rawList;
-    if (rest.startsWith('[')) {
-      // 有方括号时必须完整提取至闭合 ']'，防止括号内出现 ",key=" 提前截断放行禁用协议。
-      final closeIdx = rest.indexOf(']');
-      if (closeIdx <= 1) {
+
+    while (pos < demuxer.length) {
+      final eqIdx = demuxer.indexOf('=', pos);
+      final commaIdx = demuxer.indexOf(',', pos);
+      if (eqIdx == -1 || (commaIdx != -1 && commaIdx < eqIdx)) {
         return false;
       }
-      rawList = rest.substring(1, closeIdx);
-      var tail = rest.substring(closeIdx + 1);
-      if (outerQuote != null) {
-        if (!tail.startsWith(outerQuote)) return false;
-        tail = tail.substring(1);
-      }
-      if (tail.isNotEmpty && !tail.startsWith(',')) {
+      final key = demuxer.substring(pos, eqIdx).trim().toLowerCase();
+      if (key.isEmpty ||
+          !RegExp(r'^[a-z0-9_-]+$').hasMatch(key) ||
+          !seenKeys.add(key)) {
         return false;
       }
-      if (rawList.contains('[') ||
-          rawList.contains(']') ||
-          rawList.contains('=') ||
-          rawList.contains('"') ||
-          rawList.contains("'")) {
-        return false;
-      }
-    } else {
-      if (outerQuote != null) {
-        final endQuote = rest.indexOf(outerQuote);
-        if (endQuote <= 0) return false;
-        rawList = rest.substring(0, endQuote);
-        final tail = rest.substring(endQuote + 1);
-        if (tail.isNotEmpty && !tail.startsWith(',')) return false;
+      pos = eqIdx + 1;
+      if (pos >= demuxer.length) return false;
+
+      if (key == 'protocol_whitelist') {
+        String? outerQuote;
+        if (demuxer[pos] == '"' || demuxer[pos] == "'") {
+          outerQuote = demuxer[pos];
+          pos += 1;
+          if (pos >= demuxer.length) return false;
+        }
+        if (demuxer[pos] == '[') {
+          final closeIdx = demuxer.indexOf(']', pos + 1);
+          if (closeIdx <= pos + 1) return false;
+          final parsed = parseStrictTokenList(demuxer.substring(pos + 1, closeIdx));
+          if (parsed == null) return false;
+          whitelistTokens = parsed;
+          pos = closeIdx + 1;
+          if (outerQuote != null) {
+            if (pos >= demuxer.length || demuxer[pos] != outerQuote) {
+              return false;
+            }
+            pos += 1;
+          }
+          if (pos < demuxer.length) {
+            if (demuxer[pos] != ',') return false;
+            pos += 1;
+            if (pos >= demuxer.length) return false;
+          }
+        } else if (outerQuote != null) {
+          final endQuote = demuxer.indexOf(outerQuote, pos);
+          if (endQuote <= pos) return false;
+          final parsed = parseStrictTokenList(demuxer.substring(pos, endQuote));
+          if (parsed == null) return false;
+          whitelistTokens = parsed;
+          pos = endQuote + 1;
+          if (pos < demuxer.length) {
+            if (demuxer[pos] != ',') return false;
+            pos += 1;
+            if (pos >= demuxer.length) return false;
+          }
+        } else {
+          final tokens = <String>[];
+          while (pos < demuxer.length) {
+            final nextComma = demuxer.indexOf(',', pos);
+            final end = nextComma == -1 ? demuxer.length : nextComma;
+            final seg = demuxer.substring(pos, end);
+            if (seg.contains('=')) {
+              break;
+            }
+            if (seg.contains('[') ||
+                seg.contains(']') ||
+                seg.contains('"') ||
+                seg.contains("'")) {
+              return false;
+            }
+            final tok = seg.trim().toLowerCase();
+            if (tok.isEmpty) return false;
+            tokens.add(tok);
+            if (nextComma == -1) {
+              pos = demuxer.length;
+              break;
+            }
+            pos = nextComma + 1;
+            if (pos >= demuxer.length) return false;
+          }
+          if (tokens.isEmpty) return false;
+          whitelistTokens = tokens;
+        }
       } else {
-        final nextKeyMatch = RegExp(r',[a-zA-Z0-9_-]+=').firstMatch(rest);
-        rawList =
-            nextKeyMatch != null ? rest.substring(0, nextKeyMatch.start) : rest;
-      }
-      if (rawList.contains('[') ||
-          rawList.contains(']') ||
-          rawList.contains('=') ||
-          rawList.contains('"') ||
-          rawList.contains("'")) {
-        return false;
+        String val;
+        if (demuxer[pos] == '"' || demuxer[pos] == "'") {
+          final q = demuxer[pos];
+          final endQ = demuxer.indexOf(q, pos + 1);
+          if (endQ <= pos + 1) return false;
+          val = demuxer.substring(pos + 1, endQ).trim();
+          pos = endQ + 1;
+          if (pos < demuxer.length) {
+            if (demuxer[pos] != ',') return false;
+            pos += 1;
+            if (pos >= demuxer.length) return false;
+          }
+        } else {
+          final nextComma = demuxer.indexOf(',', pos);
+          final end = nextComma == -1 ? demuxer.length : nextComma;
+          val = demuxer.substring(pos, end).trim();
+          if (nextComma == -1) {
+            pos = demuxer.length;
+          } else {
+            pos = nextComma + 1;
+            if (pos >= demuxer.length) return false;
+          }
+        }
+        if (val.isEmpty ||
+            val.contains(',') ||
+            val.contains('=') ||
+            val.contains('"') ||
+            val.contains("'")) {
+          return false;
+        }
+        switch (key) {
+          case 'http_proxy':
+            if (val != expectedStreamVal) return false;
+            demuxerHttpProxy = val;
+          case 'seg_max_retry':
+          case 'rw_timeout':
+          case 'timeout':
+          case 'reconnect':
+          case 'reconnect_streamed':
+          case 'reconnect_delay_max':
+            if (!RegExp(r'^\d+$').hasMatch(val)) return false;
+          case 'strict':
+          case 'allowed_extensions':
+            if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(val)) return false;
+          default:
+            return false;
+        }
       }
     }
-    rawList = rawList.trim();
-    if (rawList.isEmpty) {
-      return false;
-    }
-    final tokens = rawList
-        .split(',')
-        .map((e) => e.trim().toLowerCase())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (tokens.isEmpty) {
+
+    if (whitelistTokens == null ||
+        whitelistTokens.isEmpty ||
+        demuxerHttpProxy != expectedStreamVal) {
       return false;
     }
     // 铁律 A：远程白名单回读显式拉黑 file 协议。
-    if (tokens.contains('file')) {
+    if (whitelistTokens.contains('file')) {
       return false;
     }
     final allowed = expected.isProxied
         ? const {'tcp', 'tls', 'http', 'https', 'crypto', 'httpproxy'}
         : const {'tcp', 'tls', 'http', 'https', 'crypto'};
-    for (final token in tokens) {
+    for (final token in whitelistTokens) {
       if (!allowed.contains(token)) {
         return false;
       }
     }
-    if (!tokens.contains('http') || !tokens.contains('https')) {
+    if (!whitelistTokens.contains('http') ||
+        !whitelistTokens.contains('https')) {
       return false;
     }
-    if (expected.isProxied && !tokens.contains('httpproxy')) {
-      return false;
-    }
-    // 同步核验 demuxer-lavf-o 自身的 http_proxy= 值与预期一致（P1-A：防代理模式下残留 http_proxy=none）。
-    final normalizedDemuxer =
-        actualDemuxerLavf.replaceAll('"', '').replaceAll("'", '');
-    if (!streamProxyPattern.hasMatch(normalizedDemuxer)) {
+    if (expected.isProxied && !whitelistTokens.contains('httpproxy')) {
       return false;
     }
     return true;

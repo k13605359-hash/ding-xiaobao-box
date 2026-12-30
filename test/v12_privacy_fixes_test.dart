@@ -485,5 +485,46 @@ void main() {
     expect(cleanReceiver.sourceRepository.sources.single.id, 'ok_src');
     expect(cleanReceiver.exportJson(now: now), isNot(contains('leak')));
     expect(cleanReceiver.exportJson(now: now), isNot(contains('remote_ctrl')));
+
+    // 3) R3-P2-02：非 List（JSON 字符串）集合在 decodeList/trim 前同样执行原始控制字符拦截；
+    //    接收端已有同 URL 脏源 ID 时拒绝将导入记录重映射到脏源。
+    final stringEncodedPayload = jsonEncode({
+      'format': BackupService.formatId,
+      'schemaVersion': BackupService.schemaVersion,
+      'sources': [
+        {'id': 'clean_import', 'name': '正常导入源', 'url': validApi},
+      ],
+      'favorites': jsonEncode([
+        {
+          'sourceId': 'ok_src',
+          'sourceName': '好源',
+          'vodId': '\n12345',
+          'vodName': '控制字符绕过',
+          'addedAt': now.toIso8601String(),
+        },
+        {
+          'sourceId': 'clean_import',
+          'sourceName': '正常导入源',
+          'vodId': '54321',
+          'vodName': '同URL脏源重映射测试',
+          'addedAt': now.toIso8601String(),
+        },
+      ]),
+    });
+    SharedPreferences.setMockInitialValues({});
+    final dirtyHost = _backup();
+    await dirtyHost.sourceRepository.addSource(
+      VideoSource(
+        id: r'D:\Movies\existing-dirty-id.mp4',
+        name: '本地已有脏ID源',
+        url: validApi,
+        createdAt: now,
+      ),
+    );
+    final r3Report = await dirtyHost.importJson(stringEncodedPayload);
+    expect(r3Report.sourcesAdded, 0);
+    expect(r3Report.sourcesSkipped, 1);
+    expect(r3Report.favoritesMerged, 0);
+    expect(dirtyHost.favorites.items, isEmpty);
   });
 }

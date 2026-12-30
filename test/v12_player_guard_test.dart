@@ -393,9 +393,13 @@ void main() {
       ),
       isTrue,
     );
-    // P1-03 / P2-F：括号内混入键值/禁用协议、不闭合方括号、孤立右括号、尾部脏串与重复白名单必须全拒。
+    // P1-03 / R3-P1-01：带括号与真实无括号回读中混入未知键、裸 file、重复键、不闭合括号或尾部脏串必须全拒。
     for (final bad in [
       'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto,foo=bar,file],http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto,foo=bar,file,http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto,http_proxy=none,file',
+      'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto,rw_timeout=10000,file,http_proxy=none',
+      'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto,http_proxy=none,http_proxy=none',
       'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto,http_proxy=none',
       'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto],http_proxy=none',
       'allowed_extensions=ALL,protocol_whitelist=[tcp,tls,http,https,crypto]junk,http_proxy=none',
@@ -429,6 +433,21 @@ void main() {
         reason: good,
       );
     }
+    // IPv6 代理地址含方括号时回读校验正常通过。
+    const ipv6Proxy = ProxyResolution.proxy(
+      findProxyDirective: 'PROXY [2001:db8::1]:8080',
+      mediaKitProxyUrl: 'http://[2001:db8::1]:8080',
+    );
+    expect(
+      AppPlayerController.verifyNativeProxyReadback(
+        expected: ipv6Proxy,
+        actualHttpProxy: 'http://[2001:db8::1]:8080',
+        actualStreamLavf: 'reconnect=1,http_proxy=http://[2001:db8::1]:8080',
+        actualDemuxerLavf:
+            'seg_max_retry=5,strict=experimental,allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto,httpproxy,http_proxy=http://[2001:db8::1]:8080',
+      ),
+      isTrue,
+    );
   });
 
   test('P0-01 停播失败后重新起播远程，第二次 stop 等待期间切代理必须零写入', () async {

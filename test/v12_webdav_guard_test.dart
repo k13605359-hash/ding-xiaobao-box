@@ -991,11 +991,13 @@ void main() {
       contains('Authorization'),
     );
 
-    // 2) P1-D：无 Range 请求却收到截断 206 必须拒收返回 502。
+    // 2) P1-D：无 Range 请求却收到截断 206 必须拒收返回 502 且零重试。
     mode = 'no_range_truncated_206';
+    calls.clear();
     final r2 = await (await client.getUrl(relay.uri)).close();
     await r2.drain<void>();
     expect(r2.statusCode, HttpStatus.badGateway);
+    expect(calls, hasLength(1));
 
     // 3) P2-01：带 Range: bytes=0- 收到明确已知总长的半截 206（bytes 0-14/100）必须直接 502，不得回退重试。
     mode = 'no_range_truncated_206';
@@ -1211,8 +1213,9 @@ void main() {
     expect(lateTlsSocket.destroyed, isTrue);
     await checked;
 
-    // 明确的证书校验失败必须立即终止，不得回退尝试下一个候选地址。
+    // 明确的证书校验失败必须立即终止、销毁底层 TCP 且不得回退尝试下一个候选地址。
     final certDialed = <String>[];
+    final certTcp = _FakeSocket();
     final certService = WebDavService(
       dnsLookup: (_) async => [
         InternetAddress('2001:db8::1'),
@@ -1221,7 +1224,7 @@ void main() {
       httpClientFactory: () => _NativeIo().createHttpClient(null),
       connect: (address, port) async {
         certDialed.add('${address.address}:$port');
-        return ConnectionTask.fromSocket(Future.value(_FakeSocket()), () {});
+        return ConnectionTask.fromSocket(Future.value(certTcp), () {});
       },
       secureSocket: (socket, host) async =>
           throw const HandshakeException('CERTIFICATE_VERIFY_FAILED'),
@@ -1233,6 +1236,70 @@ void main() {
       ),
     );
     expect(certDialed, ['2001:db8::1:443']);
+    expect(certTcp.destroyed, isTrue);
+
+    // R3-P2-01：TCP 恰好在 3 秒截止点完成时，在启动 _secureSocket 前就同步超时切 IPv4，零悬空 TLS 句柄；
+    // 且 TLS 握手途中撤销局域网权限后立即销毁 SecureSocket 并阻断请求。
+    var clock2 = DateTime.utc(2026);
+    var tlsCalled = false;
+    final syncBudgetDialed = <String>[];
+    final syncTcp = _FakeSocket();
+    final syncBudgetService = WebDavService(
+      now: () => clock2,
+      dnsLookup: (_) async => [
+        InternetAddress('2001:db8::1'),
+        InternetAddress('93.184.216.34'),
+      ],
+      httpClientFactory: () => _NativeIo().createHttpClient(null),
+      connect: (address, port) async {
+        syncBudgetDialed.add('${address.address}:$port');
+        if (address.type == InternetAddressType.IPv6) {
+          clock2 = clock2.add(const Duration(seconds: 3));
+          return ConnectionTask.fromSocket(Future.value(syncTcp), () {});
+        }
+        throw const SocketException('ipv4 reached after sync budget');
+      },
+      secureSocket: (socket, host) async {
+        tlsCalled = true;
+        return _FakeSocket();
+      },
+    );
+    await expectLater(
+      syncBudgetService.getText(httpsNas, '/file'),
+      throwsA(
+        isA<WebDavException>().having(
+          (e) => e.message,
+          '同步预算切IPv4',
+          contains('ipv4 reached after sync budget'),
+        ),
+      ),
+    );
+    expect(tlsCalled, isFalse);
+    expect(syncTcp.destroyed, isTrue);
+    expect(syncBudgetDialed, ['2001:db8::1:443', '93.184.216.34:443']);
+
+    var allowLan = true;
+    final revokedSecure = _FakeSocket();
+    final lanRevokeService = WebDavService(
+      dnsLookup: (_) async => [InternetAddress('192.168.1.10')],
+      httpClientFactory: () => _NativeIo().createHttpClient(null),
+      connect: (address, port) async =>
+          ConnectionTask.fromSocket(Future.value(_FakeSocket()), () {}),
+      secureSocket: (socket, host) async {
+        allowLan = false;
+        return revokedSecure;
+      },
+    );
+    await expectLater(
+      lanRevokeService.getText(
+        httpsNas,
+        '/file',
+        allowLan: true,
+        allowLanProvider: () => allowLan,
+      ),
+      throwsA(isA<WebDavException>()),
+    );
+    expect(revokedSecure.destroyed, isTrue);
   });
 
   test('P1-E 并发请求超过 16 路上限返回 503，释放后恢复 200', () async {

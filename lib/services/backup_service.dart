@@ -615,10 +615,23 @@ class BackupService {
     return false;
   }
 
-  static Object? _stripUnsafeRawEntries(Object? raw) {
-    if (raw is! List) return raw;
+  static List<Object?> _decodeRawList(Object? raw) {
+    Object? decoded = raw;
+    if (raw is String) {
+      if (raw.trim().isEmpty) return const [];
+      try {
+        decoded = jsonDecode(raw);
+      } catch (_) {
+        return const [];
+      }
+    }
+    return decoded is List ? decoded : const [];
+  }
+
+  static List<Object?> _stripUnsafeRawEntries(Object? raw) {
+    final list = _decodeRawList(raw);
     return [
-      for (final item in raw)
+      for (final item in list)
         if (item is Map &&
             !_isUnsafeSourceId(item['sourceId']?.toString() ?? '') &&
             !_looksLikeLocalPathId(item['vodId']?.toString() ?? ''))
@@ -626,22 +639,21 @@ class BackupService {
     ];
   }
 
-  static Object? _stripUnsafeRawAssociations(Object? raw) {
-    if (raw is! List) return raw;
+  static List<Object?> _stripUnsafeRawAssociations(Object? raw) {
+    final list = _decodeRawList(raw);
     final cleaned = <Map<String, dynamic>>[];
-    for (final item in raw) {
+    for (final item in list) {
       if (item is! Map) continue;
       final copy = Map<String, dynamic>.from(item);
       final rawLinks = copy['links'];
-      if (rawLinks is List) {
-        copy['links'] = [
+      copy['links'] = [
+        if (rawLinks is List)
           for (final link in rawLinks)
             if (link is Map &&
                 !_isUnsafeSourceId(link['sourceId']?.toString() ?? '') &&
                 !_looksLikeLocalPathId(link['vodId']?.toString() ?? ''))
               link,
-        ];
-      }
+      ];
       cleaned.add(copy);
     }
     return cleaned;
