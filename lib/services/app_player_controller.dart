@@ -2053,26 +2053,54 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
     final expectedStreamVal =
         expected.isProxied ? expectedProxy : 'none';
-    if (actualStreamLavf.trim().isEmpty ||
-        RegExp(r'[\r\n\0]').hasMatch(actualStreamLavf)) {
+    final stream = actualStreamLavf.trim();
+    if (stream.isEmpty || RegExp(r'[\r\n\0]').hasMatch(stream)) {
       return false;
     }
-    final normalizedStream =
-        actualStreamLavf.replaceAll('"', '').replaceAll("'", '');
-    if (RegExp(r'(?:^|,)protocol_whitelist=', caseSensitive: false)
-        .hasMatch(normalizedStream)) {
-      return false;
+    final seenStreamKeys = <String>{};
+    String? streamHttpProxy;
+    for (final rawSeg in stream.split(',')) {
+      final seg = rawSeg.trim();
+      final eq = seg.indexOf('=');
+      if (seg.isEmpty || eq <= 0 || eq == seg.length - 1) {
+        return false;
+      }
+      final key = seg.substring(0, eq).trim().toLowerCase();
+      if (key.isEmpty ||
+          !RegExp(r'^[a-z0-9_-]+$').hasMatch(key) ||
+          !seenStreamKeys.add(key)) {
+        return false;
+      }
+      var val = seg.substring(eq + 1).trim();
+      if (val.length >= 2 &&
+          ((val.startsWith('"') && val.endsWith('"')) ||
+              (val.startsWith("'") && val.endsWith("'")))) {
+        val = val.substring(1, val.length - 1).trim();
+      }
+      if (val.isEmpty ||
+          val.contains('=') ||
+          val.contains(',') ||
+          val.contains('"') ||
+          val.contains("'")) {
+        return false;
+      }
+      switch (key) {
+        case 'http_proxy':
+          if (val != expectedStreamVal) return false;
+          streamHttpProxy = val;
+        case 'reconnect':
+        case 'reconnect_streamed':
+        case 'reconnect_delay_max':
+        case 'reconnect_at_eof':
+        case 'reconnect_on_network_error':
+        case 'rw_timeout':
+        case 'timeout':
+          if (!RegExp(r'^\d+$').hasMatch(val)) return false;
+        default:
+          return false;
+      }
     }
-    if (RegExp(r'(?:^|,)http_proxy=', caseSensitive: false)
-            .allMatches(normalizedStream)
-            .length !=
-        1) {
-      return false;
-    }
-    final streamProxyPattern = RegExp(
-      '(?:^|,)http_proxy=${RegExp.escape(expectedStreamVal)}(?:,|\$)',
-    );
-    if (!streamProxyPattern.hasMatch(normalizedStream)) {
+    if (streamHttpProxy != expectedStreamVal) {
       return false;
     }
 

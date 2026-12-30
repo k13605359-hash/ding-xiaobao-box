@@ -448,6 +448,24 @@ void main() {
       ),
       isTrue,
     );
+    // stream-lavf-o 侧逗号后带空白的 protocol_whitelist、重复 http_proxy 或未知键同样拒绝。
+    for (final badStream in [
+      'http_proxy=none, protocol_whitelist=file',
+      'http_proxy=none, http_proxy=http://evil:1',
+      'reconnect=1,foo=bar,http_proxy=none',
+    ]) {
+      expect(
+        AppPlayerController.verifyNativeProxyReadback(
+          expected: const ProxyResolution.direct(),
+          actualHttpProxy: '',
+          actualStreamLavf: badStream,
+          actualDemuxerLavf:
+              'allowed_extensions=ALL,protocol_whitelist=tcp,tls,http,https,crypto,http_proxy=none',
+        ),
+        isFalse,
+        reason: badStream,
+      );
+    }
   });
 
   test('P0-01 停播失败后重新起播远程，第二次 stop 等待期间切代理必须零写入', () async {
