@@ -118,6 +118,10 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   int _activeGeneration = 0;
   int _completedGeneration = -1;
 
+  /// 测试辅助：在非原生测试模式下启用“零时长未就绪完播视为流解析失败”校验。
+  @visibleForTesting
+  bool strictUnreadyCompletedForTest = false;
+
   bool _isPlaying = false;
   bool _isBuffering = false;
   Duration _position = Duration.zero;
@@ -916,8 +920,20 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  static const String _unplayableStreamMessage =
+      '当前线路无法解析视频流（可能是网页链接或已失效），请尝试切换其他 m3u8 线路或换源。';
+
   void _handleCompleted() {
-    if (_disposed || _manualStop || _retrying || _opening) {
+    if (_disposed || _manualStop || _retrying) {
+      return;
+    }
+    if (_opening) {
+      if ((enableNativePlayer || strictUnreadyCompletedForTest) &&
+          !_mediaReady &&
+          _duration == Duration.zero &&
+          _pendingOpenError == null) {
+        _pendingOpenError = _unplayableStreamMessage;
+      }
       return;
     }
     if (_pendingOpen != null ||
@@ -928,6 +944,19 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _activeGeneration == 0 ||
         _activeGeneration != _openGeneration ||
         _completedGeneration == _openGeneration) {
+      return;
+    }
+    // 真机打开网页分享页或无法识别的流时，libmpv 常直接发出 END_FILE（duration==0 且从未就绪）。
+    // 此时绝不误触发自动连播，立即置错提示用户切换 m3u8 线路或换源，消除黑屏干转圈。
+    if ((enableNativePlayer || strictUnreadyCompletedForTest) &&
+        !_mediaReady &&
+        _duration == Duration.zero) {
+      _completedGeneration = _openGeneration;
+      _isPlaying = false;
+      _isBuffering = false;
+      _hasPlaybackError = true;
+      _statusText = _unplayableStreamMessage;
+      notifyListeners();
       return;
     }
     _completedGeneration = _openGeneration;

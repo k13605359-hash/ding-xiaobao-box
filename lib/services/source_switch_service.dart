@@ -1,3 +1,4 @@
+import '../core/security/security_guard.dart';
 import '../data/models/search_models.dart';
 import '../data/models/video_source.dart';
 import '../data/models/vod_models.dart';
@@ -246,8 +247,26 @@ class SourceSwitchService {
         }
       }
     }
-    final fallbackLineIdx =
-        detail.playSources.indexWhere((line) => line.hasPlayableEpisodes);
+    var fallbackLineIdx = -1;
+    var bestScore = -1;
+    for (var i = 0; i < detail.playSources.length; i++) {
+      final line = detail.playSources[i];
+      if (!line.hasPlayableEpisodes) continue;
+      var score = -1;
+      for (final ep in line.episodes) {
+        if (!ep.isDirectStream) continue;
+        final s = SecurityGuard.directStreamPriorityScore(
+          ep.url,
+          lineName: line.name,
+        );
+        if (s > score) score = s;
+        if (score >= 120) break;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        fallbackLineIdx = i;
+      }
+    }
     final lineIndex = fallbackLineIdx >= 0 ? fallbackLineIdx : 0;
     final line = detail.playSources[lineIndex];
     if (currentIndex >= 0 &&
@@ -265,6 +284,44 @@ class SourceSwitchService {
       episodeIndex: first >= 0 ? first : 0,
       exactMatched: false,
     );
+  }
+
+  /// 在单条目标线路中对齐剧集并区分是否精确命中（供同片切线无缝续播使用）。
+  static ({int episodeIndex, bool exactMatched})? alignEpisodeInLine(
+    PlaySource line, {
+    required String currentTitle,
+    required int currentIndex,
+  }) {
+    if (!line.hasPlayableEpisodes) return null;
+    final title = currentTitle.trim();
+    if (title.isNotEmpty) {
+      final exact = line.episodes.indexWhere(
+        (ep) => ep.isDirectStream && ep.title.trim() == title,
+      );
+      if (exact >= 0) {
+        return (episodeIndex: exact, exactMatched: true);
+      }
+    }
+    final number = TitleNormalizer.extractEpisodeNumber(title);
+    if (number != null) {
+      final byNumber = line.episodes.indexWhere((ep) {
+        if (!ep.isDirectStream) return false;
+        if (TitleNormalizer.extractEpisodeNumber(ep.title) != number) {
+          return false;
+        }
+        return _qualifiersCompatible(title, ep.title);
+      });
+      if (byNumber >= 0) {
+        return (episodeIndex: byNumber, exactMatched: true);
+      }
+    }
+    if (currentIndex >= 0 &&
+        currentIndex < line.episodes.length &&
+        line.episodes[currentIndex].isDirectStream) {
+      return (episodeIndex: currentIndex, exactMatched: false);
+    }
+    final first = line.episodes.indexWhere((ep) => ep.isDirectStream);
+    return first >= 0 ? (episodeIndex: first, exactMatched: false) : null;
   }
 
   /// 在单条线路中对齐当前剧集：优先标题，其次集数，再次相同下标。

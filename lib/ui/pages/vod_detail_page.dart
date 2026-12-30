@@ -105,6 +105,21 @@ class _VodDetailPageState extends State<VodDetailPage> {
     super.dispose();
   }
 
+  int _linePriorityScore(PlaySource line) {
+    if (!line.hasPlayableEpisodes) return -1;
+    var best = -1;
+    for (final ep in line.episodes) {
+      if (!ep.isDirectStream) continue;
+      final score = SecurityGuard.directStreamPriorityScore(
+        ep.url,
+        lineName: line.name,
+      );
+      if (score > best) best = score;
+      if (best >= 120) break;
+    }
+    return best;
+  }
+
   int _resolveInitialLineIndex(VodDetail detail, WatchHistoryEntry? history) {
     if (detail.playSources.isEmpty) return 0;
     if (history != null) {
@@ -120,9 +135,93 @@ class _VodDetailPageState extends State<VodDetailPage> {
         return history.lineIndex;
       }
     }
-    final firstPlayable =
-        detail.playSources.indexWhere((line) => line.hasPlayableEpisodes);
-    return firstPlayable >= 0 ? firstPlayable : 0;
+    var bestIdx = -1;
+    var bestScore = -1;
+    for (var i = 0; i < detail.playSources.length; i++) {
+      final score = _linePriorityScore(detail.playSources[i]);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    return bestIdx >= 0 ? bestIdx : 0;
+  }
+
+  /// 切换线路时自动对齐并立刻开播目标线路剧集，彻底免去手动再点第 1 集。
+  void _switchPlayLine(VodDetail detail, int targetLineIndex) {
+    if (targetLineIndex < 0 || targetLineIndex >= detail.playSources.length) {
+      return;
+    }
+    final targetLine = detail.playSources[targetLineIndex];
+    if (targetLine.isNonDirectLine || !targetLine.hasPlayableEpisodes) {
+      setState(() {
+        _selectedLineIndex = targetLineIndex;
+        _episodeHint = '非标准直链，暂不支持播放';
+      });
+      return;
+    }
+
+    // 确定目标集数：若之前正在播/已选中某集，则尽量精准对齐同一集并无缝继承进度；否则直接播第 1 集。
+    String? currentTitle;
+    var currentIndex = 0;
+    if (_playingLineIndex != null &&
+        _playingEpisodeIndex != null &&
+        _playingLineIndex! >= 0 &&
+        _playingLineIndex! < detail.playSources.length) {
+      final prevLine = detail.playSources[_playingLineIndex!];
+      if (_playingEpisodeIndex! >= 0 &&
+          _playingEpisodeIndex! < prevLine.episodes.length) {
+        currentTitle = prevLine.episodes[_playingEpisodeIndex!].title;
+        currentIndex = _playingEpisodeIndex!;
+      }
+    }
+
+    int targetEpIdx = -1;
+    var exactMatched = false;
+    if (currentTitle != null && currentTitle.isNotEmpty) {
+      final aligned = SourceSwitchService.alignEpisodeInLine(
+        targetLine,
+        currentTitle: currentTitle,
+        currentIndex: currentIndex,
+      );
+      if (aligned != null) {
+        targetEpIdx = aligned.episodeIndex;
+        exactMatched = aligned.exactMatched;
+      }
+    }
+    if (targetEpIdx < 0 ||
+        targetEpIdx >= targetLine.episodes.length ||
+        !targetLine.episodes[targetEpIdx].isDirectStream) {
+      targetEpIdx = targetLine.episodes.indexWhere((ep) => ep.isDirectStream);
+      exactMatched = false;
+    }
+
+    setState(() {
+      _selectedLineIndex = targetLineIndex;
+      _episodeHint = null;
+    });
+    if (targetEpIdx < 0) return;
+
+    final player = widget.playerController;
+    final inheritPos = (exactMatched &&
+            !player.hasPlaybackError &&
+            player.position > Duration.zero &&
+            player.duration > Duration.zero)
+        ? player.position
+        : null;
+    final targetEp = targetLine.episodes[targetEpIdx];
+    unawaited(
+      _selectEpisode(
+        targetLineIndex,
+        targetEpIdx,
+        targetEp,
+        startPosition: inheritPos,
+        forceFromStart: inheritPos == null,
+        hintOverride: inheritPos != null
+            ? '已切换至 ${targetLine.name}，从 ${formatPlaybackDuration(inheritPos)} 续播'
+            : '已切换至 ${targetLine.name}：${targetEp.title}',
+      ),
+    );
   }
 
   /// 新版历史携带稳定 `episodeId` 时严格按唯一标识匹配（防剧集删改重排后串进度）；
@@ -1081,28 +1180,41 @@ class _VodDetailPageState extends State<VodDetailPage> {
             ],
             if (detail.playSources.length > 1) ...[
               const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (var i = 0; i < detail.playSources.length; i++)
-                    ChoiceChip(
-                      label: Text(
-                        detail.playSources[i].isNonDirectLine
-                            ? '${detail.playSources[i].name}（非直链）'
-                            : detail.playSources[i].name,
-                      ),
-                      selected: i == safeIndex,
-                      onSelected: (_) {
-                        setState(() {
-                          _selectedLineIndex = i;
-                          _episodeHint = detail.playSources[i].isNonDirectLine
-                              ? '非标准直链，暂不支持播放'
-                              : null;
-                        });
-                      },
-                    ),
-                ],
+              Builder(
+                builder: (context) {
+                  // 展示顺序：把可播直链（尤其 m3u8）排在前面，非直链网页分享线靠后展示。
+                  final orderedIndices = [
+                    for (var i = 0; i < detail.playSources.length; i++) i,
+                  ]..sort((a, b) {
+                      final sa = _linePriorityScore(detail.playSources[a]);
+                      final sb = _linePriorityScore(detail.playSources[b]);
+                      if (sb != sa) return sb.compareTo(sa);
+                      return a.compareTo(b);
+                    });
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final i in orderedIndices)
+                        ChoiceChip(
+                          label: Text(
+                            detail.playSources[i].isNonDirectLine
+                                ? '${detail.playSources[i].name}（非直链）'
+                                : detail.playSources[i].name,
+                          ),
+                          selected: i == safeIndex,
+                          onSelected: (_) {
+                            if (i == safeIndex &&
+                                _playingLineIndex == i &&
+                                !widget.playerController.hasPlaybackError) {
+                              return;
+                            }
+                            _switchPlayLine(detail, i);
+                          },
+                        ),
+                    ],
+                  );
+                },
               ),
             ],
             const Divider(height: 22),

@@ -36,6 +36,7 @@ class LibraryPage extends StatefulWidget {
     this.aggregateSearchService,
     this.subtitleService,
     this.initialTab = LibraryTab.history,
+    this.embedded = false,
   });
 
   final SourceRepository sourceRepository;
@@ -50,6 +51,7 @@ class LibraryPage extends StatefulWidget {
   final AggregateSearchService? aggregateSearchService;
   final SubtitleService? subtitleService;
   final LibraryTab initialTab;
+  final bool embedded;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -180,6 +182,136 @@ class _LibraryPageState extends State<LibraryPage> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
+    final body = ListenableBuilder(
+      listenable: Listenable.merge([
+        widget.historyRepository,
+        widget.favoritesRepository,
+        widget.settingsController,
+        if (widget.followRepository != null) widget.followRepository!,
+      ]),
+      builder: (context, _) {
+        final historyItems = widget.historyRepository.items;
+        final favoriteItems = widget.favoritesRepository.items;
+        final followItems =
+            widget.followRepository?.items ?? const <FollowEntry>[];
+        final allowLan = widget.settingsController.allowLanSources;
+
+        return Padding(
+          padding: const EdgeInsets.all(18),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1100),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: SegmentedButton<LibraryTab>(
+                              segments: [
+                                ButtonSegment(
+                                  value: LibraryTab.history,
+                                  icon: const Icon(Icons.history_rounded,
+                                      size: 18),
+                                  label: Text('观看历史 (${historyItems.length})'),
+                                ),
+                                ButtonSegment(
+                                  value: LibraryTab.favorites,
+                                  icon: const Icon(Icons.favorite_rounded,
+                                      size: 18),
+                                  label:
+                                      Text('我的收藏 (${favoriteItems.length})'),
+                                ),
+                                if (widget.followRepository != null)
+                                  ButtonSegment(
+                                    value: LibraryTab.follows,
+                                    icon: Badge(
+                                      isLabelVisible: followItems
+                                          .any((e) => e.hasUpdate),
+                                      smallSize: 8,
+                                      child: const Icon(
+                                        Icons.notifications_outlined,
+                                        size: 18,
+                                      ),
+                                    ),
+                                    label: Text('追更 (${followItems.length})'),
+                                  ),
+                              ],
+                              selected: {_tab},
+                              onSelectionChanged: (sel) {
+                                final next = sel.first;
+                                setState(() => _tab = next);
+                                if (next == LibraryTab.follows) {
+                                  _maybeAutoCheckFollows();
+                                }
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (widget.embedded && _tab == LibraryTab.follows)
+                        IconButton(
+                          tooltip: '检查更新',
+                          onPressed:
+                              _checkingFollows ? null : () => _checkFollows(),
+                          icon: _checkingFollows
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child:
+                                      CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.refresh_rounded),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  if (_tab == LibraryTab.history)
+                    Expanded(
+                      child: _buildHistoryView(
+                        context,
+                        historyItems,
+                        allowLan,
+                        theme,
+                        colorScheme,
+                      ),
+                    )
+                  else if (_tab == LibraryTab.follows)
+                    Expanded(
+                      child: _buildFollowsView(
+                        context,
+                        followItems,
+                        allowLan,
+                        theme,
+                        colorScheme,
+                      ),
+                    )
+                  else
+                    Expanded(
+                      child: _buildFavoritesView(
+                        context,
+                        favoriteItems,
+                        allowLan,
+                        theme,
+                        colorScheme,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
+    if (widget.embedded) {
+      return body;
+    }
+
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -204,107 +336,7 @@ class _LibraryPageState extends State<LibraryPage> {
             ),
         ],
       ),
-      body: ListenableBuilder(
-        listenable: Listenable.merge([
-          widget.historyRepository,
-          widget.favoritesRepository,
-          widget.settingsController,
-          if (widget.followRepository != null) widget.followRepository!,
-        ]),
-        builder: (context, _) {
-          final historyItems = widget.historyRepository.items;
-          final favoriteItems = widget.favoritesRepository.items;
-          final followItems = widget.followRepository?.items ?? const <FollowEntry>[];
-          final allowLan = widget.settingsController.allowLanSources;
-
-          return Padding(
-            padding: const EdgeInsets.all(18),
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 1100),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: SegmentedButton<LibraryTab>(
-                          segments: [
-                            ButtonSegment(
-                              value: LibraryTab.history,
-                              icon: const Icon(Icons.history_rounded, size: 18),
-                              label: Text('观看历史 (${historyItems.length})'),
-                            ),
-                            ButtonSegment(
-                              value: LibraryTab.favorites,
-                              icon: const Icon(Icons.favorite_rounded, size: 18),
-                              label: Text('我的收藏 (${favoriteItems.length})'),
-                            ),
-                            if (widget.followRepository != null)
-                              ButtonSegment(
-                                value: LibraryTab.follows,
-                                icon: Badge(
-                                  isLabelVisible: followItems
-                                      .any((e) => e.hasUpdate),
-                                  smallSize: 8,
-                                  child: const Icon(
-                                    Icons.notifications_outlined,
-                                    size: 18,
-                                  ),
-                                ),
-                                label: Text('追更 (${followItems.length})'),
-                              ),
-                          ],
-                          selected: {_tab},
-                          onSelectionChanged: (sel) {
-                            final next = sel.first;
-                            setState(() => _tab = next);
-                            if (next == LibraryTab.follows) {
-                              _maybeAutoCheckFollows();
-                            }
-                          },
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    if (_tab == LibraryTab.history)
-                      Expanded(
-                        child: _buildHistoryView(
-                          context,
-                          historyItems,
-                          allowLan,
-                          theme,
-                          colorScheme,
-                        ),
-                      )
-                    else if (_tab == LibraryTab.follows)
-                      Expanded(
-                        child: _buildFollowsView(
-                          context,
-                          followItems,
-                          allowLan,
-                          theme,
-                          colorScheme,
-                        ),
-                      )
-                    else
-                      Expanded(
-                        child: _buildFavoritesView(
-                          context,
-                          favoriteItems,
-                          allowLan,
-                          theme,
-                          colorScheme,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
+      body: body,
     );
   }
 

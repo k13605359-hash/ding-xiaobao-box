@@ -759,6 +759,58 @@ class _PlayerViewportState extends State<PlayerViewport> {
                             ],
                           ),
                         ),
+                      if (player.hasPlaybackError && !player.isOpening)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: Container(
+                              color: Colors.black.withValues(alpha: 0.72),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 24,
+                                vertical: 16,
+                              ),
+                              alignment: Alignment.center,
+                              child: ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(maxWidth: 460),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 14,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xEE181F2C),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: const Color(0x66FF6B6B),
+                                    ),
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.error_outline_rounded,
+                                        color: Color(0xFFFF7A7A),
+                                        size: 30,
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        player.statusText,
+                                        textAlign: TextAlign.center,
+                                        maxLines: 3,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          height: 1.45,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       if (player.isOpening)
                         Positioned(
                           top: 12,
@@ -848,8 +900,13 @@ class _PlayerViewportState extends State<PlayerViewport> {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.76),
+                        color: player.hasPlaybackError
+                            ? const Color(0xFFFF9A9A)
+                            : Colors.white.withValues(alpha: 0.76),
                         fontSize: 12,
+                        fontWeight: player.hasPlaybackError
+                            ? FontWeight.w600
+                            : FontWeight.normal,
                       ),
                     );
                     final actions = <Widget>[

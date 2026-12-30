@@ -130,9 +130,17 @@ abstract final class AppTheme {
       ),
       chipTheme: ChipThemeData(
         backgroundColor: darkSurfaceHigh,
-        selectedColor: primeCyan.withValues(alpha: 0.22),
+        selectedColor: primeCyan.withValues(alpha: 0.24),
+        checkmarkColor: const Color(0xFF9BE7FF),
         side: const BorderSide(color: darkBorder),
-        labelStyle: const TextStyle(color: darkTextPrimary, fontSize: 13),
+        labelStyle: WidgetStateTextStyle.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            color: selected ? const Color(0xFF9BE7FF) : darkTextPrimary,
+            fontSize: 13,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          );
+        }),
         secondaryLabelStyle: const TextStyle(
           color: Color(0xFF9BE7FF),
           fontSize: 13,
@@ -294,9 +302,17 @@ abstract final class AppTheme {
       ),
       chipTheme: ChipThemeData(
         backgroundColor: lightSurface,
-        selectedColor: lightTextPrimary,
+        selectedColor: primeBlueLight,
+        checkmarkColor: Colors.white,
         side: const BorderSide(color: lightBorder),
-        labelStyle: const TextStyle(color: lightTextPrimary, fontSize: 13),
+        labelStyle: WidgetStateTextStyle.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            color: selected ? Colors.white : lightTextPrimary,
+            fontSize: 13,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          );
+        }),
         secondaryLabelStyle: const TextStyle(
           color: Colors.white,
           fontSize: 13,

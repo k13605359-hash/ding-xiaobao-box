@@ -173,6 +173,16 @@ abstract final class SecurityGuard {
     '.m4a',
   };
 
+  /// 常见资源站无后缀网页播放器路径段（如非凡资源 `https://.../share/<hash>` 返回 HTML 页面）。
+  /// 仅在 URL 路径本身不带已知媒体后缀时生效，绝不误伤真正指向 `.m3u8`/`.mp4` 的地址。
+  static const Set<String> _nonDirectWebPathSegments = {
+    'share',
+    'embed',
+    'player',
+    'vodplay',
+    'voddetail',
+  };
+
   /// 校验 URL 是否符合协议白名单及默认内网隔离规则。
   static SecurityCheckResult checkUrl(
     String rawUrl, {
@@ -488,8 +498,47 @@ abstract final class SecurityGuard {
       }
     }
 
+    // 拦截常见无后缀网页播放器分享页（如 `/share/<id>`、`/embed/<id>`、`/vodplay/<id>`），
+    // 防止播放器误把 HTML 网页当视频流打开而黑屏转圈。
+    for (final seg in uri.pathSegments) {
+      if (_nonDirectWebPathSegments.contains(seg.trim().toLowerCase())) {
+        return false;
+      }
+    }
+
     // 无扩展名或未知后缀的流接口路径（如 /live/ch1）按直链放行。
     return true;
+  }
+
+  /// 为可播放直链线路打分：优先自动选中明确的 HLS（.m3u8）/ DASH（.mpd）直链，
+  /// 其次明确的视频文件后缀（.mp4/.mkv 等），最后才是无后缀兜底流，避免误选网页分享线。
+  static int directStreamPriorityScore(
+    String rawUrl, {
+    String lineName = '',
+  }) {
+    if (!isDirectPlayableStreamUrl(rawUrl)) {
+      return -1;
+    }
+    final extracted = StreamUrlExtractor.extract(rawUrl);
+    final uri = Uri.tryParse(extracted.url);
+    final path = uri?.path.toLowerCase() ?? '';
+    final lowerLine = lineName.trim().toLowerCase();
+
+    if (path.endsWith('.m3u8') || path.endsWith('.mpd')) {
+      return lowerLine.contains('m3u8') ? 120 : 100;
+    }
+    if (lowerLine.contains('m3u8')) {
+      return 90;
+    }
+    final dotIdx = path.lastIndexOf('.');
+    final slashIdx = path.lastIndexOf('/');
+    if (dotIdx > slashIdx) {
+      final ext = path.substring(dotIdx);
+      if (_knownMediaExtensions.contains(ext)) {
+        return 60;
+      }
+    }
+    return 10;
   }
 
   static SecurityCheckResult _checkIpv4Bytes(
