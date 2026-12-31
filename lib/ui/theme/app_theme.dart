@@ -1,14 +1,49 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
+
+part 'app_buttons.dart';
 
 /// 明暗主题共享尺寸和交互反馈。视频画布单独使用深色表面。
 abstract final class AppTheme {
-  // 显式样式也应继承系统中文字体回退，避免仅继承图标字体。
+  // 保持数字和拉丁字符的系统字形，中文交给平台本地字体。
+  static String get family =>
+      defaultTargetPlatform == TargetPlatform.windows ? 'Segoe UI' : 'Roboto';
   static const fonts = [
     'Microsoft YaHei UI',
     'Microsoft YaHei',
     'Noto Sans CJK SC',
     'Roboto',
   ];
+  static TextTheme _typography() {
+    TextStyle type(
+      double size,
+      FontWeight weight,
+      double height,
+      double spacing,
+    ) => TextStyle(
+      fontFamily: family,
+      fontFamilyFallback: fonts,
+      fontSize: size,
+      fontWeight: weight,
+      height: height,
+      letterSpacing: spacing,
+    );
+
+    // 中文短标题适当留出字距，连续阅读的正文优先保证行间留白。
+    return TextTheme(
+      headlineSmall: type(26, FontWeight.w700, 1.28, .5),
+      titleLarge: type(21, FontWeight.w700, 1.32, .4),
+      titleMedium: type(17, FontWeight.w700, 1.35, .3),
+      titleSmall: type(15, FontWeight.w600, 1.35, .2),
+      bodyLarge: type(15, FontWeight.w400, 1.55, .15),
+      bodyMedium: type(14, FontWeight.w400, 1.5, .15),
+      bodySmall: type(13, FontWeight.w400, 1.5, .1),
+      labelLarge: type(14, FontWeight.w600, 1.35, .35),
+      labelMedium: type(13, FontWeight.w500, 1.32, .25),
+      labelSmall: type(12, FontWeight.w500, 1.3, .2),
+    );
+  }
+
   static const double controlRadius = 12;
   static const double panelRadius = 16;
   static const double sheetRadius = 22;
@@ -130,22 +165,9 @@ abstract final class AppTheme {
             : border,
       ),
     );
-    final baseButton = ButtonStyle(
-      minimumSize: const WidgetStatePropertyAll(Size(64, 44)),
-      padding: const WidgetStatePropertyAll(
-        EdgeInsets.symmetric(horizontal: 16),
-      ),
-      shape: WidgetStatePropertyAll(shape(controlRadius)),
-      textStyle: const WidgetStatePropertyAll(
-        TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
-          fontSize: 14,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-      animationDuration: quick,
-    );
+    final type = _typography();
+    final title = type.titleLarge!.copyWith(fontSize: 19, color: c.onSurface);
+    final button = AppButtons._base(type.labelLarge!);
     final panel = shape(panelRadius, c.outlineVariant);
     OutlineInputBorder input(Color color, [double width = 1]) =>
         OutlineInputBorder(
@@ -154,6 +176,8 @@ abstract final class AppTheme {
         );
     return ThemeData(
       useMaterial3: true,
+      fontFamily: family,
+      textTheme: type,
       fontFamilyFallback: fonts,
       colorScheme: c,
       scaffoldBackgroundColor: canvas,
@@ -173,13 +197,7 @@ abstract final class AppTheme {
       appBarTheme: AppBarTheme(
         backgroundColor: dark ? c.surfaceContainerLow : c.surface,
         foregroundColor: c.onSurface,
-        titleTextStyle: TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
-          fontSize: 19,
-          fontWeight: FontWeight.w700,
-          color: c.onSurface,
-        ),
+        titleTextStyle: title,
         elevation: 0,
         scrolledUnderElevation: 1,
         shadowColor: shadow,
@@ -199,13 +217,7 @@ abstract final class AppTheme {
         shadowColor: shadow,
         elevation: 12,
         shape: shape(sheetRadius, border),
-        titleTextStyle: TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
-          color: c.onSurface,
-          fontSize: 19,
-          fontWeight: FontWeight.w700,
-        ),
+        titleTextStyle: title,
         actionsPadding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       ),
       bottomSheetTheme: BottomSheetThemeData(
@@ -233,7 +245,12 @@ abstract final class AppTheme {
       menuButtonTheme: MenuButtonThemeData(
         style: ButtonStyle(
           shape: WidgetStatePropertyAll(shape(10)),
-          overlayColor: WidgetStatePropertyAll(c.primary.withValues(alpha: .1)),
+          textStyle: WidgetStatePropertyAll(type.bodyMedium),
+          overlayColor: WidgetStateProperty.resolveWith(
+            (states) => active(states) || states.contains(WidgetState.pressed)
+                ? c.primary.withValues(alpha: .1)
+                : null,
+          ),
         ),
       ),
       popupMenuTheme: PopupMenuThemeData(
@@ -250,12 +267,7 @@ abstract final class AppTheme {
           color: c.inverseSurface,
           borderRadius: BorderRadius.circular(8),
         ),
-        textStyle: TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
-          color: c.onInverseSurface,
-          fontSize: 13,
-        ),
+        textStyle: type.bodySmall!.copyWith(color: c.onInverseSurface),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       ),
       navigationBarTheme: NavigationBarThemeData(
@@ -267,10 +279,7 @@ abstract final class AppTheme {
         indicatorShape: shape(14),
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
-          return TextStyle(
-            fontFamily: 'Roboto',
-            fontFamilyFallback: fonts,
-            fontSize: 12,
+          return type.labelSmall!.copyWith(
             fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
             color: selected ? c.primary : c.onSurfaceVariant,
           );
@@ -293,54 +302,39 @@ abstract final class AppTheme {
         selectedColor: c.primaryContainer,
         checkmarkColor: c.onPrimaryContainer,
         side: edge,
-        labelStyle: TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
-          color: c.onSurface,
-          fontSize: 13,
-          fontWeight: FontWeight.w500,
-        ),
-        secondaryLabelStyle: TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
+        labelStyle: type.labelMedium!.copyWith(color: c.onSurface),
+        secondaryLabelStyle: type.labelMedium!.copyWith(
           color: c.onPrimaryContainer,
-          fontSize: 13,
           fontWeight: FontWeight.w700,
         ),
-        shape: shape(controlRadius),
+        shape: const StadiumBorder(),
       ),
       filledButtonTheme: FilledButtonThemeData(
-        style: baseButton.copyWith(
-          elevation: WidgetStateProperty.resolveWith(
-            (states) => active(states) ? 3 : 0,
-          ),
-          shadowColor: WidgetStatePropertyAll(c.primary.withValues(alpha: .35)),
-        ),
+        style: AppButtons._filled(button, c),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
-        style: baseButton.copyWith(
-          foregroundColor: WidgetStateProperty.resolveWith(
-            (states) =>
-                states.contains(WidgetState.disabled) ? null : c.onSurface,
-          ),
+        style: button.copyWith(
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) return null;
+            return active(states) ? c.primary : c.onSurface;
+          }),
           backgroundColor: WidgetStatePropertyAll(
-            c.surface.withValues(alpha: .54),
+            c.surface.withValues(alpha: .62),
           ),
           side: edge,
         ),
       ),
       textButtonTheme: TextButtonThemeData(
-        style: TextButton.styleFrom(
-          shape: shape(controlRadius),
-          textStyle: const TextStyle(
-            fontFamily: 'Roboto',
-            fontFamilyFallback: fonts,
-            fontWeight: FontWeight.w600,
-          ),
+        style: ButtonStyle(
+          shape: WidgetStatePropertyAll(shape(controlRadius)),
+          textStyle: WidgetStatePropertyAll(type.labelLarge),
+          foregroundBuilder: AppButtons._press,
+          animationDuration: quick,
         ),
       ),
       segmentedButtonTheme: SegmentedButtonThemeData(
         style: SegmentedButton.styleFrom(
+          textStyle: type.labelMedium!.copyWith(fontWeight: FontWeight.w600),
           shape: shape(controlRadius),
           selectedForegroundColor: c.onPrimaryContainer,
           selectedBackgroundColor: c.primaryContainer,
@@ -350,12 +344,7 @@ abstract final class AppTheme {
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: raised,
-        hintStyle: TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
-          color: c.onSurfaceVariant,
-          fontSize: 13,
-        ),
+        hintStyle: type.bodySmall!.copyWith(color: c.onSurfaceVariant),
         border: input(border),
         enabledBorder: input(border),
         focusedBorder: input(c.primary, 1.6),
@@ -370,12 +359,7 @@ abstract final class AppTheme {
       ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: dark ? c.surfaceContainerHigh : lightTextPrimary,
-        contentTextStyle: const TextStyle(
-          fontFamily: 'Roboto',
-          fontFamilyFallback: fonts,
-          color: darkTextPrimary,
-          height: 1.45,
-        ),
+        contentTextStyle: type.bodyMedium!.copyWith(color: darkTextPrimary),
         actionTextColor: primeCyan,
         elevation: 6,
         behavior: SnackBarBehavior.floating,

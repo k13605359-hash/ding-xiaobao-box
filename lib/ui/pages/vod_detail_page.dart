@@ -1573,7 +1573,11 @@ class _VodDetailPageState extends State<VodDetailPage> {
                           foregroundColor: _reverseOrder
                               ? colorScheme.onPrimaryContainer
                               : colorScheme.onSurface,
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          shape: const StadiumBorder(),
+                          textStyle: theme.textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
                         ),
                         onPressed: () =>
                             setState(() => _reverseOrder = !_reverseOrder),
@@ -1872,8 +1876,9 @@ class _EpisodeGridTile extends StatelessWidget {
                         style: theme.textTheme.labelMedium?.copyWith(
                           color: fgColor,
                           fontWeight: selected
-                              ? FontWeight.w800
-                              : FontWeight.w600,
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
                     ),

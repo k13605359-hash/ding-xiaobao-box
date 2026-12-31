@@ -163,9 +163,9 @@ class _VodPosterCardState extends State<VodPosterCard> {
                             maxLines: widget.sourceLabel == null ? 2 : 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.bodyMedium?.copyWith(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
-                              height: 1.28,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              height: 1.32,
                             ),
                           ),
                         ),
@@ -260,10 +260,8 @@ class _CoverFallback extends StatelessWidget {
                   textAlign: TextAlign.center,
                   text: TextSpan(
                     text: title,
-                    style: const TextStyle(
-                      fontFamily: 'Roboto',
-                      fontFamilyFallback: AppTheme.fonts,
-                      color: Color(0xFFF3F6FA),
+                    style: Theme.of(context).textTheme.titleSmall!.copyWith(
+                      color: const Color(0xFFF3F6FA),
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
                       height: 1.35,
@@ -292,12 +290,9 @@ class _CoverFallback extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     text: TextSpan(
                       text: typeName.trim(),
-                      style: const TextStyle(
-                        fontFamily: 'Roboto',
-                        fontFamilyFallback: AppTheme.fonts,
-                        color: Color(0xFFD6E9F8),
-                        fontSize: 10,
-                        fontWeight: FontWeight.w500,
+                      style: Theme.of(context).textTheme.labelSmall!.copyWith(
+                        color: const Color(0xFFD6E9F8),
+                        fontSize: 11,
                       ),
                     ),
                   ),

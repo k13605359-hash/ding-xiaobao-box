@@ -1008,10 +1008,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             widget.settingsController.displayAppName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.2,
-                            ),
+                            style: theme.textTheme.titleMedium,
                           ),
                         ),
                       ],
@@ -1385,7 +1382,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.titleMedium?.copyWith(
                                 fontSize: constraints.maxWidth < 390 ? 14 : 16,
-                                fontWeight: FontWeight.w800,
+                                letterSpacing: .15,
                               ),
                             ),
                           ),
@@ -1403,7 +1400,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                           padding: const EdgeInsets.symmetric(vertical: 5),
                           child: InkWell(
                             key: const ValueKey('mobile_source_switcher'),
-                            borderRadius: BorderRadius.circular(18),
+                            borderRadius: BorderRadius.circular(23),
                             onTap: _showMobileSourceSheet,
                             child: Container(
                               height: 46,
@@ -1412,12 +1409,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                 maxWidth: constraints.maxWidth < 400 ? 88 : 124,
                               ),
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
+                                horizontal: 5,
                                 vertical: 5,
                               ),
                               decoration: BoxDecoration(
                                 color: colorScheme.surfaceContainerHigh,
-                                borderRadius: BorderRadius.circular(18),
+                                borderRadius: BorderRadius.circular(23),
                                 border: Border.all(
                                   color: colorScheme.outlineVariant,
                                 ),
@@ -1435,7 +1432,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                           : colorScheme.onSurfaceVariant,
                                     ),
                                   ),
-                                  const SizedBox(width: 5),
+                                  const SizedBox(width: 4),
                                   Flexible(
                                     child: Text(
                                       active?.name ?? '切源',

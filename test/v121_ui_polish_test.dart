@@ -298,6 +298,92 @@ void main() {
     expect(viewport.playerController.currentTitle, contains('第2集'));
   });
 
+  testWidgets('360 宽大字模式下精选按钮保持热区，按下和收藏切换时不移位', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _home(tester, _sizes.first, filled: true);
+    Finder action(String label) => find
+        .ancestor(
+          of: find.text(label).hitTestable(),
+          matching: find.byWidgetPredicate(
+            (widget) => widget is ButtonStyleButton,
+          ),
+        )
+        .first;
+    final watch = action('立即观看');
+    final favorite = action('加入收藏');
+    final bounds = tester.getRect(favorite);
+    expect(bounds.height, greaterThanOrEqualTo(48));
+    expect(tester.getSize(watch), bounds.size);
+    final press = await tester.startGesture(bounds.center);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.getRect(favorite), bounds);
+    await press.up();
+    await tester.pumpAndSettle();
+    final selected = action('已收藏');
+    expect(tester.getRect(selected), bounds);
+    await tester.tap(selected);
+    await tester.pumpAndSettle();
+    expect(find.text('加入收藏').hitTestable(), findsOneWidget);
+    expect(tester.getRect(favorite), bounds);
+  });
+
+  testWidgets('主按钮悬停抬升，禁用后不可点击，减少动画时按下不缩放', (tester) async {
+    var taps = 0;
+    Future<void> render({bool enabled = true, bool reduce = false}) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(),
+          home: MediaQuery(
+            data: MediaQueryData(disableAnimations: reduce),
+            child: Scaffold(
+              body: Center(
+                child: FilledButton(
+                  onPressed: enabled ? () => taps++ : null,
+                  child: const Text('确认'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await render();
+    final button = find.byType(FilledButton);
+    final surface = find.descendant(
+      of: button,
+      matching: find.byType(Material),
+    );
+    final content = find.descendant(
+      of: button,
+      matching: find.byType(AnimatedScale),
+    );
+    final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await pointer.addPointer(location: Offset.zero);
+    addTearDown(pointer.removePointer);
+    final rest = tester.widget<Material>(surface).elevation;
+    await pointer.moveTo(tester.getCenter(button));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Material>(surface).elevation, greaterThan(rest));
+    await pointer.down(tester.getCenter(button));
+    await tester.pump();
+    expect(tester.widget<AnimatedScale>(content).scale, lessThan(1));
+    await pointer.up();
+    await render(enabled: false);
+    await tester.tap(button);
+    expect(taps, 1);
+    expect(tester.widget<Material>(surface).elevation, 0);
+    await render(reduce: true);
+    final touch = await tester.startGesture(tester.getCenter(button));
+    await tester.pump();
+    expect(content, findsNothing);
+    await touch.up();
+    expect(taps, 2);
+  });
+
   testWidgets('手机顶栏可触面积、四个底部入口、本地页与网盘横竖屏', (tester) async {
     await _home(tester, _sizes.first);
     for (final name in [
@@ -531,10 +617,23 @@ void main() {
   test('明暗主题正文、选中项、实心操作和次级文字均可读', () {
     for (final theme in [AppTheme.dark(), AppTheme.light()]) {
       final c = theme.colorScheme;
+      // 叠加 Material 的按下状态层和按钮亮面，检查各渐变色标的对比度。
+      final pressed = Color.alphaBlend(
+        c.onPrimary.withValues(alpha: .1),
+        c.primary,
+      );
       for (final (fg, bg) in [
         (c.onSurface, c.surface),
         (c.onSurfaceVariant, c.surfaceContainerHigh),
         (c.onPrimary, c.primary),
+        for (final tint in AppButtons.sheen.colors) ...[
+          (c.onPrimary, Color.alphaBlend(tint, c.primary)),
+          (c.onPrimary, Color.alphaBlend(tint, pressed)),
+          (
+            c.onSecondaryContainer,
+            Color.alphaBlend(tint, c.secondaryContainer),
+          ),
+        ],
         (c.onPrimaryContainer, c.primaryContainer),
         (c.primary, c.surface),
       ]) {

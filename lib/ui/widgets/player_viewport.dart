@@ -1020,11 +1020,16 @@ class _PlayerViewportState extends State<PlayerViewport> {
         height: 44,
         child: Center(
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            decoration: BoxDecoration(
-              color: Colors.white10,
-              border: Border.all(color: Colors.white24),
-              borderRadius: BorderRadius.circular(8),
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+            decoration: ShapeDecoration(
+              color: currentSpeed == 1
+                  ? Colors.white10
+                  : const Color(0xE0104056),
+              shape: StadiumBorder(
+                side: BorderSide(
+                  color: currentSpeed == 1 ? Colors.white30 : _primeAccent,
+                ),
+              ),
             ),
             child: FittedBox(
               fit: BoxFit.scaleDown,
@@ -1033,7 +1038,8 @@ class _PlayerViewportState extends State<PlayerViewport> {
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 13,
-                  fontWeight: FontWeight.w700,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: [FontFeature.tabularFigures()],
                 ),
               ),
             ),
@@ -1103,9 +1109,19 @@ class _PlayerViewportState extends State<PlayerViewport> {
         child: IconButton(
           tooltip: label,
           padding: EdgeInsets.zero,
-          color: main ? _primeAccent : Colors.white,
+          style: main
+              ? IconButton.styleFrom(
+                  backgroundColor: _primeAccent,
+                  disabledBackgroundColor: Colors.white10,
+                  foregroundColor: AppTheme.darkCanvas,
+                  disabledForegroundColor: Colors.white38,
+                  hoverColor: Colors.white24,
+                  shape: const CircleBorder(),
+                )
+              : null,
+          color: main ? null : Colors.white,
           disabledColor: Colors.white30,
-          icon: Icon(icon, size: main ? 32 : 23),
+          icon: Icon(icon, size: main ? 28 : 23),
           onPressed: press,
         ),
       );

@@ -848,7 +848,7 @@ class _BrowsePageState extends State<BrowsePage> {
             ChoiceChip(
               label: const Text('推荐'),
               selected: widget.activeChannel == BrowseChannel.home,
-              visualDensity: VisualDensity.compact,
+              showCheckmark: false,
               onSelected: (_) =>
                   widget.onSelectChannel?.call(BrowseChannel.home),
             ),
@@ -857,7 +857,7 @@ class _BrowsePageState extends State<BrowsePage> {
               ChoiceChip(
                 label: const Text('排行榜'),
                 selected: false,
-                visualDensity: VisualDensity.compact,
+                showCheckmark: false,
                 onSelected: (_) => widget.onOpenRanking?.call(),
               ),
               const SizedBox(width: 8),
@@ -868,7 +868,7 @@ class _BrowsePageState extends State<BrowsePage> {
               ChoiceChip(
                 label: Text(ch.label),
                 selected: widget.activeChannel == ch,
-                visualDensity: VisualDensity.compact,
+                showCheckmark: false,
                 onSelected: (_) => widget.onSelectChannel?.call(ch),
               ),
               const SizedBox(width: 8),
@@ -974,12 +974,7 @@ class _BrowsePageState extends State<BrowsePage> {
                   color: colorScheme.primary,
                 ),
                 const SizedBox(width: 7),
-                Text(
-                  '继续观看',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
+                Text('继续观看', style: theme.textTheme.titleMedium),
                 const Spacer(),
                 if (width > 460 && recent.length * 298 - 12 > width) ...[
                   IconButton(
@@ -1067,12 +1062,7 @@ class _BrowsePageState extends State<BrowsePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    '${channel.label}频道',
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
+                  Text('${channel.label}频道', style: theme.textTheme.titleLarge),
                   Text(
                     subs.isNotEmpty
                         ? '${active.name} · 共 ${subs.length} 个细分类型'
@@ -1182,9 +1172,7 @@ class _BrowsePageState extends State<BrowsePage> {
                                 const VodCategory(id: '', name: '分类片库'),
                           )
                           .name,
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w800,
-                ),
+                style: theme.textTheme.titleMedium,
               ),
             ),
             IconButton(
@@ -1424,9 +1412,7 @@ class _BrowsePageState extends State<BrowsePage> {
                       Text(
                         '还没有配置视频源',
                         textAlign: TextAlign.center,
-                        style: theme.textTheme.headlineSmall?.copyWith(
-                          fontWeight: FontWeight.w800,
-                        ),
+                        style: theme.textTheme.headlineSmall,
                       ),
                       const SizedBox(height: 8),
                       Text(
@@ -1561,9 +1547,7 @@ class _BrowsePageState extends State<BrowsePage> {
                               _homeTagFilter == null
                                   ? '跨源最新'
                                   : '跨源最新 · $_homeTagFilter',
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w800,
-                              ),
+                              style: theme.textTheme.titleMedium,
                             ),
                           ),
                           IconButton(
@@ -1843,6 +1827,50 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     );
   }
 
+  Widget _actions(BuildContext context, VodSummary featured, bool isFav) {
+    final theme = Theme.of(context);
+    // 极窄窗口和大字体下只适配文案宽度，两个操作始终等宽、热区高度保持 48 dp。
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: widget.isWide ? 312 : 292),
+      child: Row(
+        children: [
+          Expanded(
+            child: FilledButton.icon(
+              style: AppButtons.watch(theme),
+              onPressed: () => widget.onWatch(featured),
+              icon: const Icon(Icons.play_arrow_rounded, size: 24),
+              label: const FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text('立即观看'),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: OutlinedButton.icon(
+              style: AppButtons.favorite(theme, selected: isFav),
+              onPressed: () => widget.onToggleFavorite(featured),
+              icon: AnimatedSwitcher(
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : AppTheme.quick,
+                child: Icon(
+                  isFav ? Icons.check_rounded : Icons.add_rounded,
+                  key: ValueKey(isFav),
+                  size: 21,
+                ),
+              ),
+              label: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(isFav ? '已收藏' : '加入收藏'),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -2010,8 +2038,11 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                                               : theme.textTheme.titleLarge)
                                           ?.copyWith(
                                             color: Colors.white,
-                                            fontSize: widget.isWide ? 34 : 24,
-                                            fontWeight: FontWeight.w800,
+                                            fontSize: widget.isWide ? 36 : 25,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: widget.isWide
+                                                ? .9
+                                                : .45,
                                             shadows: const [
                                               Shadow(
                                                 blurRadius: 10,
@@ -2024,58 +2055,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                               ),
                             ),
                             const SizedBox(height: 16),
-                            FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerLeft,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  FilledButton.icon(
-                                    style: FilledButton.styleFrom(
-                                      backgroundColor: Colors.white,
-                                      foregroundColor: const Color(0xFF00050D),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 18,
-                                        vertical: 11,
-                                      ),
-                                    ),
-                                    onPressed: () => widget.onWatch(featured),
-                                    icon: const Icon(
-                                      Icons.play_arrow_rounded,
-                                      size: 22,
-                                    ),
-                                    label: const Text('立即观看'),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  OutlinedButton.icon(
-                                    style: OutlinedButton.styleFrom(
-                                      foregroundColor: Colors.white,
-                                      backgroundColor: Colors.white.withValues(
-                                        alpha: 0.08,
-                                      ),
-                                      side: BorderSide(
-                                        color: Colors.white.withValues(
-                                          alpha: 0.28,
-                                        ),
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                        vertical: 11,
-                                      ),
-                                    ),
-                                    onPressed: () =>
-                                        widget.onToggleFavorite(featured),
-                                    icon: Icon(
-                                      isFav
-                                          ? Icons.check_rounded
-                                          : Icons.add_rounded,
-                                      size: 18,
-                                    ),
-                                    label: Text(isFav ? '已收藏' : '加入收藏'),
-                                  ),
-                                ],
-                              ),
-                            ),
+                            _actions(context, featured, isFav),
                           ],
                         ),
                       ),
@@ -2247,9 +2227,7 @@ class _ChannelShelfSectionState extends State<_ChannelShelfSection> {
                   const SizedBox(width: 7),
                   Text(
                     widget.group.channel.shelfTitle,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
+                    style: theme.textTheme.titleMedium,
                   ),
                   if (previewGenres.isNotEmpty) ...[
                     const SizedBox(width: 10),
@@ -2484,26 +2462,35 @@ class _OnboardingChoiceCard extends StatelessWidget {
         padding: const EdgeInsets.all(20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            MediaGlyph(icon, color: accentColor, large: true),
-            const SizedBox(height: 14),
-            Text(
-              title,
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w800,
-              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                MediaGlyph(icon, color: accentColor, large: true),
+                const SizedBox(height: 16),
+                Text(title, style: theme.textTheme.titleMedium),
+                const SizedBox(height: 6),
+                Text(
+                  description,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                    height: 1.6,
+                  ),
+                ),
+                const SizedBox(height: 20),
+              ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              description,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-                height: 1.5,
-              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final (index, action) in actions.indexed) ...[
+                  if (index > 0) const SizedBox(height: 8),
+                  action,
+                ],
+              ],
             ),
-            const SizedBox(height: 16),
-            Wrap(spacing: 8, runSpacing: 8, children: actions),
           ],
         ),
       ),
