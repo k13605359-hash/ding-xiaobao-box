@@ -1405,7 +1405,10 @@ class _ThemePresetOptionCard extends StatelessWidget {
                                 alignment: Alignment.bottomCenter,
                                 child: ColoredBox(
                                   color: darkPreview.primary,
-                                  child: SizedBox(height: 6, width: 42),
+                                  child: const SizedBox(
+                                    height: 6,
+                                    width: double.infinity,
+                                  ),
                                 ),
                               ),
                             ],

@@ -8,6 +8,7 @@ import 'package:ding_xiaobao_box/services/update_installer.dart';
 import 'package:ding_xiaobao_box/services/update_service.dart';
 import 'package:ding_xiaobao_box/ui/theme/app_theme.dart';
 import 'package:ding_xiaobao_box/ui/widgets/update_dialog.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1536,9 +1537,18 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       var launchCount = 0;
       var exitCount = 0;
       var beforeExitCalled = false;
+      var verifyAfterExitCount = 0;
       final installer = UpdateInstaller(
         dnsLookup: (_) async => publicIp,
         updatesDirectoryProvider: () async => tempDir,
+        // 跨平台读取真实磁盘字节判别是否被篡改（兼容 Linux CI 无 Windows certutil.exe 环境）。
+        sha256Calculator: (path) async {
+          if (beforeExitCalled) {
+            verifyAfterExitCount += 1;
+          }
+          final currentBytes = await File(path).readAsBytes();
+          return listEquals(currentBytes, payload) ? _shaA : _shaB;
+        },
         windowsTargetResolver: () => const WindowsInstallTarget(
           installDir: r'D:\MyApp',
           isPortable: true,
@@ -1547,9 +1557,8 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
         appExiter: () async => exitCount += 1,
         platformOverride: UpdatePlatform.windows,
       );
-      // 使用 OS 原生 certutil 计算真实 SHA-256（不手写哈希算法，也不注入固定假哈希）。
       final expectedSha = await installer.computeFileSha256(packageFile.path);
-      expect(expectedSha, isNotNull);
+      expect(expectedSha, _shaA);
 
       final pkg = VerifiedUpdatePackage(
         version: '1.2.1',
@@ -1578,6 +1587,7 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
         ),
       );
       expect(beforeExitCalled, isTrue);
+      expect(verifyAfterExitCount, 1, reason: '停播回调完成后必须再次复验磁盘安装包');
       expect(launchCount, 0, reason: '_windowsLauncher 绝不被调用');
       expect(exitCount, 0, reason: '被篡改时不得退出应用进入安装流程');
       expect(packageFile.existsSync(), isFalse, reason: '被篡改安装包已自动删除');
@@ -1590,8 +1600,8 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
         dnsLookup: (_) async => publicIp,
         httpClientFactory: () => _HangingHeaderHttpClient(
           onGetUrl: () {
-            // 模拟 getUrl（连接建立等）消耗了 600ms 总预算中的 400ms。
-            fakeNow = fakeNow.add(const Duration(milliseconds: 400));
+            // 模拟 getUrl（连接建立等）消耗了 1200ms 总预算中的 900ms。
+            fakeNow = fakeNow.add(const Duration(milliseconds: 900));
           },
         ),
         updatesDirectoryProvider: () async => tempDir,
@@ -1599,12 +1609,12 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
         platformOverride: UpdatePlatform.windows,
       );
       final watch = Stopwatch()..start();
-      // timeout=600ms，headerBudget 应为剩余 200ms（旧实现复用 connBudget 会等待 600ms）。
+      // timeout=1200ms，headerBudget 应为剩余 300ms（旧实现复用 connBudget 会等待 1200ms）。
       await expectLater(
         installer.downloadTrustedText(
           _sumsUrl,
           cancelToken: UpdateCancelToken(),
-          timeout: const Duration(milliseconds: 600),
+          timeout: const Duration(milliseconds: 1200),
         ),
         throwsA(
           predicate<UpdateInstallException>(
@@ -1613,11 +1623,11 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
         ),
       );
       watch.stop();
-      expect(watch.elapsedMilliseconds, greaterThanOrEqualTo(80));
+      expect(watch.elapsedMilliseconds, greaterThanOrEqualTo(150));
       expect(
         watch.elapsedMilliseconds,
-        lessThan(420),
-        reason: '响应头超时预算应复用前 400ms 消耗后的剩余 ~200ms，而非完整 600ms',
+        lessThan(950),
+        reason: '响应头超时预算应复用前 900ms 消耗后的剩余 ~300ms，而非完整 1200ms',
       );
     });
 

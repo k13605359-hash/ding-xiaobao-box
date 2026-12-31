@@ -79,7 +79,7 @@ abstract final class AppTheme {
     bool oledPureBlack = false,
   }) =>
       _themeDataCache.putIfAbsent(
-        'dark|${preset.name}|$oledPureBlack',
+        'dark|${defaultTargetPlatform.name}|${preset.name}|$oledPureBlack',
         () => _buildDark(preset: preset, oledPureBlack: oledPureBlack),
       );
 
@@ -131,7 +131,7 @@ abstract final class AppTheme {
 
   static ThemeData light({AppThemePreset preset = AppThemePreset.inkCinema}) =>
       _themeDataCache.putIfAbsent(
-        'light|${preset.name}',
+        'light|${defaultTargetPlatform.name}|${preset.name}',
         () => _buildLight(preset: preset),
       );
 

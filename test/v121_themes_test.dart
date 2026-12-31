@@ -8,6 +8,7 @@ import 'package:ding_xiaobao_box/services/settings_service.dart';
 import 'package:ding_xiaobao_box/services/vod_service.dart';
 import 'package:ding_xiaobao_box/ui/pages/browse_page.dart';
 import 'package:ding_xiaobao_box/ui/theme/app_theme.dart';
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -852,6 +853,21 @@ void main() {
       final playerAfter = tester.widget<BrowsePage>(browseFinder).playerController;
       expect(identical(playerBefore, playerAfter), isTrue, reason: '_playerController 实例不得重建');
       expect(playerAfter.playbackGeneration, generationBefore, reason: '不得重置播放会话代数（不打断播放）');
+    });
+
+    test('ThemeData 缓存键区分目标平台字体（Windows Segoe UI / Android Roboto）', () {
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      final winDark = AppTheme.dark(preset: AppThemePreset.inkCinema);
+      final winLight = AppTheme.light(preset: AppThemePreset.inkCinema);
+      expect(winDark.textTheme.bodyMedium?.fontFamily, 'Segoe UI');
+      expect(winLight.textTheme.bodyMedium?.fontFamily, 'Segoe UI');
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final androidDark = AppTheme.dark(preset: AppThemePreset.inkCinema);
+      final androidLight = AppTheme.light(preset: AppThemePreset.inkCinema);
+      expect(androidDark.textTheme.bodyMedium?.fontFamily, 'Roboto');
+      expect(androidLight.textTheme.bodyMedium?.fontFamily, 'Roboto');
     });
   });
 }
