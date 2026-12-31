@@ -227,6 +227,7 @@ class UpdateInstaller {
     UpdatePartFileOpener? partFileOpener,
     Duration? sha256TimeoutOverride,
     UpdatePlatform? platformOverride,
+    Future<String> Function(String path)? canonicalPathResolver,
     DateTime Function()? clock,
     Map<String, String>? windowsEnvironmentOverride,
   }) : _dnsLookup = dnsLookup ?? InternetAddress.lookup,
@@ -247,6 +248,9 @@ class UpdateInstaller {
            partFileOpener ?? ((file) => file.open(mode: FileMode.write)),
        _sha256TimeoutOverride = sha256TimeoutOverride,
        _platformOverride = platformOverride,
+       _canonicalPathResolver =
+           canonicalPathResolver ??
+           ((path) => File(path).resolveSymbolicLinks()),
        _clock = clock ?? DateTime.now,
        _windowsEnvironmentOverride = windowsEnvironmentOverride;
 
@@ -292,6 +296,7 @@ class UpdateInstaller {
   final UpdatePartFileOpener _partFileOpener;
   final Duration? _sha256TimeoutOverride;
   final UpdatePlatform? _platformOverride;
+  final Future<String> Function(String path) _canonicalPathResolver;
   final DateTime Function() _clock;
 
   /// 仅供测试注入的 Windows 环境变量快照（缺省使用真实 `Platform.environment`）。
@@ -505,12 +510,19 @@ class UpdateInstaller {
     }
   }
 
-  static bool _isSafeWindowsInstallDir(String value) =>
-      value.trim().isNotEmpty &&
-      !value.contains('"') &&
-      !value.contains('\r') &&
-      !value.contains('\n') &&
-      !value.contains('\x00');
+  static bool _isSafeWindowsInstallDir(String value) {
+    final trimmed = value.trim();
+    if (!RegExp(r'^[A-Za-z]:[\\/]').hasMatch(trimmed) ||
+        trimmed.startsWith(r'\\') ||
+        trimmed.contains('"') ||
+        trimmed.contains('\r') ||
+        trimmed.contains('\n') ||
+        trimmed.contains('\x00')) {
+      return false;
+    }
+    final segments = trimmed.split(RegExp(r'[\\/]'));
+    return !segments.contains('..') && !segments.contains('.');
+  }
 
   /// 计算只读程序目录回退时使用的当前用户可写安装目录。
   static String resolveWindowsUserInstallDir([Map<String, String>? env]) {
@@ -943,8 +955,17 @@ class UpdateInstaller {
 
         // 严格按响应头裁决传输编码：空/identity 走有界明文读取；gzip 走有界流式解压；
         // 任何未知编码（br / deflate 等）一律拒绝，绝不把压缩体当明文解析。
-        final contentEncoding =
-            response.headers.value(HttpHeaders.contentEncodingHeader)?.trim().toLowerCase() ?? '';
+        final encodingValues =
+            response.headers[HttpHeaders.contentEncodingHeader];
+        if (encodingValues != null && encodingValues.length > 1) {
+          throw UpdateInstallException('官方响应使用了不支持的压缩编码，已中止。');
+        }
+        final contentEncoding = encodingValues == null || encodingValues.isEmpty
+            ? ''
+            : encodingValues.single.trim().toLowerCase();
+        if (contentEncoding.contains(',')) {
+          throw UpdateInstallException('官方响应使用了不支持的压缩编码，已中止。');
+        }
         final Uint8List plainBytes;
         if (contentEncoding.isEmpty || contentEncoding == 'identity') {
           plainBytes = await _readResponseBytesBounded(
@@ -1332,15 +1353,28 @@ class UpdateInstaller {
     if (platform == UpdatePlatform.android) {
       final rootDir = await resolveUpdatesDirectory();
       final rootCanonical = rootDir.resolveSymbolicLinksSync();
+      final String canonicalApkPath;
+      try {
+        canonicalApkPath = await _canonicalPathResolver(pkg.filePath);
+      } catch (_) {
+        await _safeDeleteWithinUpdatesDir(pkg.filePath, rootCanonical);
+        throw UpdateInstallException('安装前复验失败：安装包路径无效，已自动清理，请重新下载。');
+      }
+      // 提前锁定规范路径并核验目录归属：越界一律拒绝启动，绝不删除缓存目录外文件。
+      final canonicalName = canonicalApkPath.split(RegExp(r'[/\\]')).last;
+      if (!_pathsEqualForPlatform(File(canonicalApkPath).parent.path, rootCanonical) ||
+          sanitizeAssetFileName(canonicalName, platform: platform) == null) {
+        throw UpdateInstallException('安装前复验失败：安装包路径越界，已拒绝启动。');
+      }
       final verifiedSize = await verifyLocalPackageFile(
-        filePath: pkg.filePath,
+        filePath: canonicalApkPath,
         expectedSize: pkg.fileSize,
         expectedSha256: pkg.sha256,
         platform: platform,
         updatesDir: rootDir,
       );
       if (verifiedSize == null) {
-        await _safeDeleteWithinUpdatesDir(pkg.filePath, rootCanonical);
+        await _safeDeleteWithinUpdatesDir(canonicalApkPath, rootCanonical);
         throw UpdateInstallException('安装前复验失败：安装包已变动或损坏，已自动删除，请重新下载。');
       }
       final canInstall = await _androidBridge.canRequestPackageInstalls();
@@ -1348,13 +1382,12 @@ class UpdateInstaller {
         return UpdateLaunchResult.permissionRequired;
       }
       if (beforeLaunchCheck?.call() == false) {
-        await _safeDeleteWithinUpdatesDir(pkg.filePath, rootCanonical);
+        await _safeDeleteWithinUpdatesDir(canonicalApkPath, rootCanonical);
         throw UpdateInstallException(
           '更新目标已变化，安装包已失效，请重新检查更新。',
           staleTarget: true,
         );
       }
-      final canonicalApkPath = await File(pkg.filePath).resolveSymbolicLinks();
       return _androidBridge.installApk(canonicalApkPath);
     }
 

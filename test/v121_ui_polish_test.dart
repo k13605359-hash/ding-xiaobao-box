@@ -1727,6 +1727,96 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('P2-R3-03：强刷挂起且触发待补载后销毁 BrowsePage，放行挂起请求零异常', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final history = WatchHistoryRepository();
+    final favorites = FavoritesRepository();
+    final player = AppPlayerController(enableNativePlayer: false);
+    final refreshSignal = ValueNotifier<int>(0);
+    final service = _PendingVisibilityShelfCatalogue();
+    addTearDown(() async {
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      history.dispose();
+      favorites.dispose();
+      refreshSignal.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      history.load(),
+      favorites.load(),
+    ]);
+    await sources.addSource(
+      VideoSource(
+        id: 's1',
+        name: '主力源',
+        url: 'https://example.com/api1',
+        createdAt: DateTime.utc(2026, 1, 1),
+      ),
+    );
+    await settings.setActiveSourceId('s1');
+    await settings.setHomeShelfHidden('anime', true);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(),
+        home: Scaffold(
+          body: BrowsePage(
+            sourceRepository: sources,
+            settingsController: settings,
+            vodService: service,
+            playerController: player,
+            historyRepository: history,
+            favoritesRepository: favorites,
+            refreshSignal: refreshSignal,
+            onOpenSources: () {},
+            onOpenBatchImport: () {},
+            onOpenHistory: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('初始国产剧'), findsOneWidget);
+    expect(find.text('补载动漫'), findsNothing);
+
+    refreshSignal.value += 1;
+    for (var i = 0; i < 20 && !service.forcedShelfStarted.isCompleted; i++) {
+      await tester.pump();
+    }
+    expect(
+      service.forcedShelfStarted.isCompleted,
+      isTrue,
+      reason: '强制刷新必须真正挂起在国产剧货架上',
+    );
+    expect(service.forceGatePending, isTrue);
+
+    // 强刷在途期间重新开启动漫货架：非强刷请求被排队并置起待补载标志。
+    await settings.setHomeShelfHidden('anime', false);
+    await tester.pump();
+    expect(service.forceGatePending, isTrue, reason: '设置待补载不得取消强刷');
+    expect(find.text('补载动漫'), findsNothing, reason: '强刷放行前不得提前补载');
+
+    // 直接销毁 BrowsePage，随后放行挂起的强刷请求。
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(find.byType(BrowsePage), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    service.completeForcedRefresh();
+    for (var i = 0; i < 12; i++) {
+      await tester.pump();
+    }
+    expect(find.byType(BrowsePage), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   // R2 P2-R2-05：footer 判定与工具栏内部换行阈值必须同口径（可用宽度 = 画布宽 - 24）。
   for (final width in <int>[607, 608, 612, 615, 616]) {
     testWidgets('P2-R2-05：全屏 ${width}px 进度条衬底与底部工具栏零几何重叠', (tester) async {

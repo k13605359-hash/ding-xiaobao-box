@@ -3290,6 +3290,588 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       expect(tempDir.listSync(), isEmpty);
     });
   });
+  group('Codex R3 P1-R3-01 与 P2-R3 回归', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('dxb_r3_test_');
+    });
+
+    tearDown(() async {
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test(
+      'R3-01-A：Android 规范路径解析挂起期间权威重查同版本摘要变为 B，放行后 staleTarget 拦截且零安装',
+      () async {
+        final harness = _AndroidR3Harness(updatesDir: tempDir);
+        addTearDown(harness.dispose);
+        harness.onMetadataGet = (_) async =>
+            _androidReleaseApiJson(size: harness.apkBytes.length);
+
+        final installFuture = harness.startInstall();
+        await Future.any<void>([
+          harness.resolverStarted.future,
+          installFuture.then((_) {}, onError: (_) {}),
+        ]);
+        expect(harness.installPaths, isEmpty, reason: '规范路径解析放行前不得拉起安装器');
+        expect(
+          harness.service.installState.stage,
+          UpdateInstallStage.installing,
+        );
+
+        harness.onMetadataGet = (_) async => _androidReleaseApiJson(
+          sha256: _shaB,
+          size: harness.apkBytes.length,
+        );
+        final recheck = await harness.service.checkForUpdates(manual: true);
+        expect(recheck.status, UpdateCheckStatus.updateAvailable);
+        expect(harness.service.availableUpdate?.recommendedAssetSha256, _shaB);
+        expect(harness.installPaths, isEmpty);
+
+        harness.releaseResolver.complete();
+        final ok = await installFuture;
+        expect(ok, isFalse);
+        expect(harness.installPaths, isEmpty);
+        expect(harness.service.installState.stage, UpdateInstallStage.idle);
+        expect(harness.service.availableUpdate?.recommendedAssetSha256, _shaB);
+        // 已被权威重查替换的旧目标 A 不可再显式复用。
+        expect(
+          await harness.service.startInAppUpdate(release: harness.releaseA),
+          isFalse,
+        );
+        expect(harness.installPaths, isEmpty);
+      },
+    );
+
+    test('R3-01-B：Android 规范路径解析挂起期间权威重查返回当前版本撤回 A，放行后零安装且旧包不可复用', () async {
+      final harness = _AndroidR3Harness(updatesDir: tempDir);
+      addTearDown(harness.dispose);
+      harness.onMetadataGet = (_) async =>
+          _androidReleaseApiJson(size: harness.apkBytes.length);
+
+      final installFuture = harness.startInstall();
+      await Future.any<void>([
+        harness.resolverStarted.future,
+        installFuture.then((_) {}, onError: (_) {}),
+      ]);
+      expect(harness.installPaths, isEmpty, reason: '规范路径解析放行前不得拉起安装器');
+
+      harness.onMetadataGet = (_) async =>
+          _androidReleaseApiJson(version: '1.2.0', includeAsset: false);
+      final recheck = await harness.service.checkForUpdates(manual: true);
+      expect(recheck.status, UpdateCheckStatus.upToDate);
+      expect(harness.service.availableUpdate, isNull);
+
+      harness.releaseResolver.complete();
+      final ok = await installFuture;
+      expect(ok, isFalse);
+      expect(harness.installPaths, isEmpty);
+      expect(harness.service.installState.stage, UpdateInstallStage.idle);
+
+      // 旧包既不可通过 installReadyUpdate 复用，也不可作为旧目标重新发起。
+      expect(await harness.service.installReadyUpdate(), isFalse);
+      expect(
+        await harness.service.startInAppUpdate(release: harness.releaseA),
+        isFalse,
+      );
+      expect(harness.installPaths, isEmpty);
+    });
+
+    test('R3-01-C：Android 规范路径解析期间目标不变，恰好调用 1 次 installApk 且实参为规范路径', () async {
+      final harness = _AndroidR3Harness(updatesDir: tempDir);
+      addTearDown(harness.dispose);
+
+      final installFuture = harness.startInstall();
+      await Future.any<void>([
+        harness.resolverStarted.future,
+        installFuture.then((_) {}, onError: (_) {}),
+      ]);
+      expect(harness.installPaths, isEmpty, reason: '规范路径解析放行前不得拉起安装器');
+      expect(harness.service.availableUpdate, isNotNull);
+
+      harness.releaseResolver.complete();
+      final ok = await installFuture;
+      expect(ok, isTrue);
+      expect(harness.installPaths, hasLength(1));
+      expect(harness.lastResolvedCanonical, isNotNull);
+      expect(harness.installPaths.single, harness.lastResolvedCanonical);
+      expect(harness.installPaths.single, isNot(contains('.part')));
+      expect(harness.events, <String>['hash', 'resolve', 'hash', 'install']);
+      expect(
+        harness.service.installState.stage,
+        UpdateInstallStage.readyToInstall,
+      );
+    });
+
+    testWidgets('R3-01-D：权威重查在途时真实 UpdateDialog 安装按钮禁用且 startInAppUpdate 拒入', (
+      tester,
+    ) async {
+      final apkBytes = _fakeApkBytes(64);
+      final releaseA = _androidRelease(size: apkBytes.length);
+      var installCount = 0;
+      final installer = _FakeDialogInstaller(
+        platform: UpdatePlatform.android,
+        onDownload: (release, _, __, ___) async => VerifiedUpdatePackage(
+          version: release.version,
+          filePath: 'D:/fake/${release.recommendedAssetName}',
+          fileName: release.recommendedAssetName!,
+          fileSize: release.recommendedAssetSize ?? apkBytes.length,
+          sha256: release.recommendedAssetSha256 ?? _shaA,
+          platform: UpdatePlatform.android,
+          releaseSnapshot: release,
+        ),
+        onInstall: (_) async {
+          installCount += 1;
+          return UpdateLaunchResult.launched;
+        },
+      );
+      var apiCalls = 0;
+      final firstGate = Completer<String>();
+      final secondGate = Completer<String>();
+      final validAJson = _androidReleaseApiJson(size: apkBytes.length);
+      final service = UpdateService(
+        installer: installer,
+        httpClient: _StubReleaseHttpClient((_) {
+          apiCalls += 1;
+          return apiCalls == 1 ? firstGate.future : secondGate.future;
+        }),
+        currentVersion: '1.2.0',
+        preferredAssetSuffixOverride: 'android-arm64-v8a.apk',
+      );
+      Future<T> pumpUntil<T>(Future<T> future) async {
+        var done = false;
+        T? value;
+        Object? error;
+        unawaited(
+          future.then<void>(
+            (v) {
+              value = v;
+              done = true;
+            },
+            onError: (Object e) {
+              error = e;
+              done = true;
+            },
+          ),
+        );
+        for (var i = 0; i < 100 && !done; i++) {
+          await tester.pump();
+        }
+        if (!done) throw StateError('Future 未在泵帧内完成');
+        if (error != null) throw error!;
+        return value as T;
+      }
+
+      final settings = AppSettingsController();
+      await pumpUntil(settings.load());
+      addTearDown(service.dispose);
+      addTearDown(() async {
+        if (!firstGate.isCompleted) firstGate.complete(validAJson);
+        if (!secondGate.isCompleted) secondGate.complete(validAJson);
+        for (var i = 0; i < 20; i++) {
+          await tester.pump();
+        }
+        settings.dispose();
+      });
+
+      expect(
+        await pumpUntil(service.startInAppUpdate(release: releaseA)),
+        isTrue,
+      );
+      expect(service.installState.stage, UpdateInstallStage.readyToInstall);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Center(
+                child: TextButton(
+                  onPressed: () => unawaited(
+                    UpdateDialog.show(
+                      context,
+                      currentVersion: '1.2.0',
+                      release: releaseA,
+                      settingsController: settings,
+                      updateService: service,
+                    ),
+                  ),
+                  child: const Text('打开更新弹窗'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开更新弹窗'));
+      await tester.pumpAndSettle();
+
+      FilledButton inAppButton() => tester.widget<FilledButton>(
+        find.byKey(const ValueKey('update_in_app_action')),
+      );
+      String inAppLabel() => tester
+          .widget<Text>(
+            find.descendant(
+              of: find.byKey(const ValueKey('update_in_app_action')),
+              matching: find.byType(Text),
+            ),
+          )
+          .data!;
+
+      expect(inAppLabel(), '重新调起安装');
+      expect(inAppButton().onPressed, isNotNull);
+
+      // 后台权威重查（不重置 readyToInstall）期间，「重新调起安装」同样禁用。
+      final firstCheck = service.checkForUpdates(manual: true);
+      expect(service.checking, isTrue);
+      await tester.pump();
+      expect(inAppLabel(), '重新调起安装');
+      expect(inAppButton().onPressed, isNull);
+      expect(
+        await pumpUntil(service.startInAppUpdate(release: releaseA)),
+        isFalse,
+      );
+
+      firstGate.complete(validAJson);
+      await pumpUntil(firstCheck);
+      expect(service.checking, isFalse);
+      expect(service.installState.stage, UpdateInstallStage.readyToInstall);
+      expect(inAppButton().onPressed, isNotNull);
+
+      // 真实点击「重新检查」且响应尚未返回：安装按钮禁用，直接调服务亦拒绝。
+      await tester.tap(find.byKey(const ValueKey('update_recheck_button')));
+      await tester.pump();
+      expect(service.checking, isTrue);
+      expect(apiCalls, 2);
+      expect(inAppLabel(), '立即下载并安装');
+      expect(inAppButton().onPressed, isNull);
+      expect(
+        await pumpUntil(service.startInAppUpdate(release: releaseA)),
+        isFalse,
+      );
+      expect(service.installState.stage, UpdateInstallStage.idle);
+      expect(installCount, 1);
+
+      secondGate.complete(validAJson);
+      for (var i = 0; i < 30 && service.checking; i++) {
+        await tester.pump();
+      }
+      expect(service.checking, isFalse);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
+    test('R3-01-E：磁盘已有合规缓存 APK 的复用路径同样受重查期间最终检查保护', () async {
+      final harness = _AndroidR3Harness(updatesDir: tempDir);
+      addTearDown(harness.dispose);
+      final cached = harness.seedCache();
+      expect(cached.existsSync(), isTrue);
+      harness.onMetadataGet = (_) async =>
+          _androidReleaseApiJson(size: harness.apkBytes.length);
+
+      final installFuture = harness.startInstall();
+      await Future.any<void>([
+        harness.resolverStarted.future,
+        installFuture.then((_) {}, onError: (_) {}),
+      ]);
+      expect(harness.installPaths, isEmpty, reason: '缓存复用不得绕过规范路径解析与最终检查');
+      expect(harness.packageHttpRequests, 0, reason: '已存在合规缓存时不应重新联网下载');
+
+      // 重查窗口内换包（目标版本变为 1.2.2）。
+      harness.onMetadataGet = (_) async => _androidReleaseApiJson(
+        version: '1.2.2',
+        sha256: _shaB,
+        size: harness.apkBytes.length,
+      );
+      final recheck = await harness.service.checkForUpdates(manual: true);
+      expect(recheck.status, UpdateCheckStatus.updateAvailable);
+      expect(harness.service.availableUpdate?.version, '1.2.2');
+
+      harness.releaseResolver.complete();
+      final ok = await installFuture;
+      expect(ok, isFalse);
+      expect(harness.installPaths, isEmpty);
+      expect(harness.packageHttpRequests, 0);
+      expect(harness.service.installState.stage, UpdateInstallStage.idle);
+    });
+
+    test('R3-01-F：重查网络异常或畸形 JSON 时原目标 A 保留、不误触发权威撤回', () async {
+      final settings = AppSettingsController();
+      await settings.load();
+      addTearDown(settings.dispose);
+
+      for (final mode in <String>['network', 'badJson']) {
+        final subDir = Directory('${tempDir.path}/$mode')
+          ..createSync(recursive: true);
+        final harness = _AndroidR3Harness(updatesDir: subDir);
+        var metadataCalls = 0;
+        harness.onMetadataGet = (_) async {
+          metadataCalls += 1;
+          if (metadataCalls == 1) {
+            return _androidReleaseApiJson(size: harness.apkBytes.length);
+          }
+          if (mode == 'network') {
+            throw SafeHttpException('模拟网络连接中断');
+          }
+          return '{"tag_name":';
+        };
+
+        final first = await harness.service.checkForUpdates(
+          manual: true,
+          settings: settings,
+        );
+        expect(first.status, UpdateCheckStatus.updateAvailable);
+        final cooldownMs = settings.lastUpdateCheckMs;
+        expect(cooldownMs, greaterThan(0));
+        expect(harness.service.availableUpdate, isNotNull);
+
+        final installFuture = harness.startInstall();
+        await Future.any<void>([
+          harness.resolverStarted.future,
+          installFuture.then((_) {}, onError: (_) {}),
+        ]);
+        expect(harness.installPaths, isEmpty);
+
+        final failedRecheck = await harness.service.checkForUpdates(
+          manual: true,
+          settings: settings,
+        );
+        expect(failedRecheck.status, UpdateCheckStatus.error);
+        expect(harness.service.availableUpdate, isNotNull);
+        expect(
+          UpdateService.isSameReleaseTarget(
+            harness.service.availableUpdate!,
+            harness.releaseA,
+          ),
+          isTrue,
+        );
+        expect(settings.lastUpdateCheckMs, cooldownMs, reason: '失败重查不得写冷却时间');
+
+        harness.releaseResolver.complete();
+        final ok = await installFuture;
+        expect(ok, isTrue, reason: '$mode 重查失败不得误杀正在复验的原目标 A');
+        expect(harness.installPaths, hasLength(1));
+        expect(
+          harness.service.installState.stage,
+          UpdateInstallStage.readyToInstall,
+        );
+        await harness.dispose();
+      }
+    });
+
+    test('Android 越界路径（缓存外真实 .apk 与相对穿越）拒绝启动且外部文件完好未删', () async {
+      final cacheDir = Directory('${tempDir.path}/updates')
+        ..createSync(recursive: true);
+      final outsideDir = Directory('${tempDir.path}/outside')
+        ..createSync(recursive: true);
+      final payload = _fakeApkBytes(64);
+      final apkName = 'DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk';
+      final outsideFile = File('${outsideDir.path}/$apkName');
+      outsideFile.writeAsBytesSync(payload, flush: true);
+      final originalBytes = outsideFile.readAsBytesSync();
+      final installPaths = <String>[];
+
+      final installer = UpdateInstaller(
+        platformOverride: UpdatePlatform.android,
+        updatesDirectoryProvider: () async => cacheDir,
+        sha256Calculator: (_) async => _shaA,
+        androidBridge: _FakeAndroidBridge(
+          canInstall: () => true,
+          onInstall: (path) {
+            installPaths.add(path);
+            return UpdateLaunchResult.launched;
+          },
+        ),
+      );
+      final release = _androidRelease(size: payload.length);
+
+      final traversalPath = '${cacheDir.path}/../outside/$apkName';
+      for (final candidate in <String>[outsideFile.path, traversalPath]) {
+        final pkg = VerifiedUpdatePackage(
+          version: release.version,
+          filePath: candidate,
+          fileName: apkName,
+          fileSize: payload.length,
+          sha256: _shaA,
+          platform: UpdatePlatform.android,
+          releaseSnapshot: release,
+        );
+        await expectLater(
+          installer.installVerifiedPackage(pkg, beforeLaunchCheck: () => true),
+          throwsA(
+            isA<UpdateInstallException>().having(
+              (e) => e.message,
+              'message',
+              contains('复验失败'),
+            ),
+          ),
+        );
+      }
+      expect(installPaths, isEmpty);
+      expect(outsideFile.existsSync(), isTrue);
+      expect(outsideFile.readAsBytesSync(), orderedEquals(originalBytes));
+    });
+
+    test('P2-R3-01：非字符串 tag_name 一律报 error，不写冷却、不清已有更新', () async {
+      final settings = AppSettingsController();
+      await settings.load();
+      addTearDown(settings.dispose);
+
+      var body = _releaseApiJson();
+      final httpClient = SafeHttpClient(
+        dnsLookup: (_) async => [InternetAddress('93.184.216.34')],
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: HttpStatus.ok,
+            chunks: [utf8.encode(body)],
+          ),
+        ),
+      );
+      final service = UpdateService(
+        installer: _FakeDialogInstaller(
+          platform: UpdatePlatform.windows,
+          onDownload: (_, __, ___, ____) => throw StateError('不应下载'),
+          onInstall: (_) async => UpdateLaunchResult.launched,
+        ),
+        httpClient: httpClient,
+        currentVersion: '1.2.0',
+      );
+      addTearDown(service.dispose);
+
+      final first = await service.checkForUpdates(
+        manual: true,
+        settings: settings,
+      );
+      expect(first.status, UpdateCheckStatus.updateAvailable);
+      final existing = service.availableUpdate;
+      expect(existing, isNotNull);
+      final cooldownMs = settings.lastUpdateCheckMs;
+      expect(cooldownMs, greaterThan(0));
+
+      for (final invalidBody in <String>[
+        '{"tag_name":false,"draft":false,"prerelease":false}',
+        '{"tag_name":123,"draft":false,"prerelease":false}',
+      ]) {
+        body = invalidBody;
+        final res = await service.checkForUpdates(
+          manual: true,
+          settings: settings,
+        );
+        expect(res.status, UpdateCheckStatus.error, reason: invalidBody);
+        expect(res.status, isNot(UpdateCheckStatus.upToDate));
+        expect(service.availableUpdate, same(existing));
+        expect(settings.lastUpdateCheckMs, cooldownMs);
+      }
+    });
+
+    test('P2-R3-02：Windows 回退安装目录拒绝相对路径、点段与 UNC，仅放行盘符绝对路径', () {
+      for (final bad in <String>[
+        '.',
+        r'.\sub',
+        r'\\server\share',
+        r'C:\safe\..\escape',
+        r'C:\safe\.\dot',
+      ]) {
+        expect(
+          UpdateInstaller.resolveWindowsUserInstallDir(<String, String>{
+            'LOCALAPPDATA': bad,
+          }),
+          isEmpty,
+          reason: 'LOCALAPPDATA=$bad 不应生成回退目录',
+        );
+        expect(
+          UpdateInstaller.resolveWindowsUserInstallDir(<String, String>{
+            'LOCALAPPDATA': '.',
+            'USERPROFILE': bad,
+          }),
+          isEmpty,
+        );
+      }
+
+      final fallbackArgs = UpdateInstaller.buildWindowsInstallerArgs(
+        const WindowsInstallTarget(installDir: null, isPortable: false),
+        environment: const <String, String>{'LOCALAPPDATA': '.'},
+      );
+      expect(fallbackArgs.where((a) => a.startsWith('/DIR=')), isEmpty);
+
+      for (final badDir in <String>[
+        '.',
+        r'.\sub',
+        r'\\server\share',
+        r'C:\a\..\b',
+        '/tmp/posix',
+      ]) {
+        final args = UpdateInstaller.buildWindowsInstallerArgs(
+          WindowsInstallTarget(installDir: badDir, isPortable: false),
+        );
+        expect(
+          args.where((a) => a.startsWith('/DIR=')),
+          isEmpty,
+          reason: badDir,
+        );
+      }
+
+      expect(
+        UpdateInstaller.resolveWindowsUserInstallDir(const <String, String>{
+          'LOCALAPPDATA': r'C:\Users\Test\AppData\Local',
+        }),
+        r'C:\Users\Test\AppData\Local\Programs\DingXiaoBaoBox',
+      );
+    });
+
+    test('P2-R3-04：多行或逗号拼接 Content-Encoding 明确报不支持的压缩编码，空值按明文读取', () async {
+      const plainText =
+          'a98efeb73989aa6a00ad2010fb8d784c75f59aa7ef2b5c3ad03fdd5a3e422587  app.apk\n';
+      const unsupportedMessage = '官方响应使用了不支持的压缩编码，已中止。';
+
+      Future<String> readWith(Map<String, Object> headers) {
+        final installer = UpdateInstaller(
+          dnsLookup: (_) async => [InternetAddress('93.184.216.34')],
+          httpClientFactory: () => _RoutingStubHttpClient(
+            (_) => _DownloadStubResponse(
+              statusCode: HttpStatus.ok,
+              chunks: [utf8.encode(plainText)],
+              headersMap: headers,
+            ),
+          ),
+        );
+        return installer.downloadTrustedText(
+          _sumsUrl,
+          cancelToken: UpdateCancelToken(),
+          timeout: const Duration(seconds: 5),
+        );
+      }
+
+      for (final headers in <Map<String, Object>>[
+        <String, Object>{
+          'content-encoding': <String>['gzip', 'br'],
+        },
+        <String, Object>{
+          'content-encoding': <String>['gzip', 'gzip'],
+        },
+        <String, Object>{'content-encoding': 'gzip, br'},
+      ]) {
+        await expectLater(
+          readWith(headers),
+          throwsA(
+            isA<UpdateInstallException>().having(
+              (e) => e.message,
+              'message',
+              unsupportedMessage,
+            ),
+          ),
+        );
+      }
+
+      expect(
+        await readWith(<String, Object>{'content-encoding': <String>[]}),
+        plainText,
+      );
+      expect(await readWith(const <String, Object>{}), plainText);
+    });
+  });
 }
 
 /// 记录下载时目标快照的测试安装器：用于验证全链路目标一致性与最终复验拦截。
@@ -3698,7 +4280,7 @@ class _DownloadStubResponse extends Stream<List<int>>
   _DownloadStubResponse({
     required this.statusCode,
     List<List<int>> chunks = const [],
-    Map<String, String> headersMap = const {},
+    Map<String, Object> headersMap = const {},
     int? contentLengthOverride,
   }) : _chunks = chunks,
        _contentLength =
@@ -3782,11 +4364,22 @@ class _StreamDownloadStubResponse extends Stream<List<int>>
 }
 
 class _StubHeaders implements HttpHeaders {
-  _StubHeaders([Map<String, String> initial = const {}]) {
-    initial.forEach((k, v) => _map[k.toLowerCase()] = [v]);
+  _StubHeaders([Map<String, Object> initial = const {}]) {
+    initial.forEach((k, v) {
+      if (v is String) {
+        _map[k.toLowerCase()] = <String>[v];
+      } else if (v is List<String>) {
+        _map[k.toLowerCase()] = List<String>.of(v);
+      } else {
+        _map[k.toLowerCase()] = <String>[v.toString()];
+      }
+    });
   }
 
   final Map<String, List<String>> _map = {};
+
+  @override
+  List<String>? operator [](String name) => _map[name.toLowerCase()];
 
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {
@@ -3803,4 +4396,171 @@ class _StubHeaders implements HttpHeaders {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+String _androidAssetName(String version) =>
+    'DingXiaoBaoBox-v$version-android-arm64-v8a.apk';
+
+UpdateReleaseInfo _androidRelease({
+  String version = '1.2.1',
+  String? sha256 = _shaA,
+  int size = 68,
+}) {
+  final name = _androidAssetName(version);
+  return UpdateReleaseInfo(
+    version: version,
+    tagName: 'v$version',
+    title: 'v$version',
+    notes: 'Codex R3 Android 回归测试',
+    releasePageUrl:
+        'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v$version',
+    recommendedAssetName: name,
+    recommendedAssetUrl:
+        'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v$version/$name',
+    recommendedAssetSize: size,
+    recommendedAssetSha256: sha256,
+  );
+}
+
+String _androidReleaseApiJson({
+  String version = '1.2.1',
+  String? sha256 = _shaA,
+  int size = 68,
+  bool includeAsset = true,
+}) {
+  final name = _androidAssetName(version);
+  return jsonEncode(<String, Object?>{
+    'tag_name': 'v$version',
+    'name': 'v$version',
+    'draft': false,
+    'prerelease': false,
+    'html_url':
+        'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v$version',
+    'body': 'Codex R3 Android 回归测试',
+    'assets': <Map<String, Object?>>[
+      if (includeAsset)
+        <String, Object?>{
+          'name': name,
+          'size': size,
+          if (sha256 != null) 'digest': 'sha256:$sha256',
+          'browser_download_url':
+              'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v$version/$name',
+        },
+    ],
+  });
+}
+
+class _StubReleaseHttpClient extends SafeHttpClient {
+  _StubReleaseHttpClient(this.onGetText);
+
+  final Future<String> Function(String rawUrl) onGetText;
+
+  @override
+  Future<SafeHttpResponse> getText(
+    String rawUrl, {
+    bool allowLan = false,
+    bool Function()? allowLanProvider,
+    Map<String, String> headers = const <String, String>{},
+    Duration timeout = SafeHttpClient.defaultTimeout,
+  }) async {
+    final body = await onGetText(rawUrl);
+    return SafeHttpResponse(
+      statusCode: HttpStatus.ok,
+      finalUri: Uri.parse(rawUrl),
+      body: body,
+      headers: const <String, String>{},
+    );
+  }
+}
+
+class _AndroidR3Harness {
+  _AndroidR3Harness({required this.updatesDir}) {
+    installer = UpdateInstaller(
+      platformOverride: UpdatePlatform.android,
+      dnsLookup: (_) async => [InternetAddress('93.184.216.34')],
+      updatesDirectoryProvider: () async => updatesDir,
+      sha256Calculator: (_) async {
+        events.add('hash');
+        return _shaA;
+      },
+      canonicalPathResolver: (path) async {
+        events.add('resolve');
+        resolverCalls += 1;
+        if (resolverCalls == 1) {
+          if (!resolverStarted.isCompleted) resolverStarted.complete();
+          await releaseResolver.future;
+        }
+        return lastResolvedCanonical = await File(path).resolveSymbolicLinks();
+      },
+      androidBridge: _FakeAndroidBridge(
+        canInstall: () => true,
+        onInstall: (path) {
+          events.add('install');
+          installPaths.add(path);
+          return UpdateLaunchResult.launched;
+        },
+      ),
+      httpClientFactory: () {
+        packageHttpRequests += 1;
+        return _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: HttpStatus.ok,
+            chunks: [apkBytes],
+          ),
+        );
+      },
+    );
+    service = UpdateService(
+      installer: installer,
+      httpClient: _StubReleaseHttpClient((url) => onMetadataGet(url)),
+      currentVersion: '1.2.0',
+      preferredAssetSuffixOverride: 'android-arm64-v8a.apk',
+    );
+  }
+
+  final Directory updatesDir;
+  final List<int> apkBytes = _fakeApkBytes(64);
+  final List<String> installPaths = <String>[];
+  final List<String> events = <String>[];
+  final Completer<void> resolverStarted = Completer<void>();
+  final Completer<void> releaseResolver = Completer<void>();
+  final List<Future<bool>> trackedInstalls = <Future<bool>>[];
+
+  int resolverCalls = 0;
+  int packageHttpRequests = 0;
+  String? lastResolvedCanonical;
+  bool _disposed = false;
+
+  Future<String> Function(String rawUrl) onMetadataGet = (_) async =>
+      _androidReleaseApiJson();
+
+  late final UpdateInstaller installer;
+  late final UpdateService service;
+
+  UpdateReleaseInfo get releaseA =>
+      _androidRelease(size: apkBytes.length, sha256: _shaA);
+
+  File seedCache() {
+    final file = File('${updatesDir.path}/${releaseA.recommendedAssetName}');
+    file.writeAsBytesSync(apkBytes, flush: true);
+    return file;
+  }
+
+  Future<bool> startInstall([UpdateReleaseInfo? release]) {
+    final future = service.startInAppUpdate(release: release ?? releaseA);
+    trackedInstalls.add(future);
+    return future;
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    if (!releaseResolver.isCompleted) releaseResolver.complete();
+    for (final future in trackedInstalls) {
+      try {
+        await future;
+      } catch (_) {}
+    }
+    service.dispose();
+  }
 }

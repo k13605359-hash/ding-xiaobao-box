@@ -569,9 +569,13 @@ class _UpdateDialogState extends State<UpdateDialog>
         _buildFallbackButton(context, isWindows),
         FilledButton.icon(
           key: const ValueKey('update_in_app_action'),
-          onPressed: () => unawaited(
-            service.installReadyUpdate(onBeforeAppExit: widget.onBeforeAppExit),
-          ),
+          onPressed: service.checking
+              ? null
+              : () => unawaited(
+                  service.installReadyUpdate(
+                    onBeforeAppExit: widget.onBeforeAppExit,
+                  ),
+                ),
           icon: Icon(
             isWindows
                 ? Icons.restart_alt_rounded
@@ -640,12 +644,14 @@ class _UpdateDialogState extends State<UpdateDialog>
       _buildFallbackButton(context, isWindows),
       FilledButton.icon(
         key: const ValueKey('update_in_app_action'),
-        onPressed: () => unawaited(
-          service.startInAppUpdate(
-            release: widget.release,
-            onBeforeAppExit: widget.onBeforeAppExit,
-          ),
-        ),
+        onPressed: service.checking
+            ? null
+            : () => unawaited(
+                service.startInAppUpdate(
+                  release: widget.release,
+                  onBeforeAppExit: widget.onBeforeAppExit,
+                ),
+              ),
         icon: Icon(
           isWindows
               ? Icons.system_update_alt_rounded

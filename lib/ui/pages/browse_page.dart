@@ -151,6 +151,9 @@ class _BrowsePageState extends State<BrowsePage> {
 
   @override
   void dispose() {
+    _shelfSeq += 1;
+    _shelvesForceRefreshing = false;
+    _shelvesPendingVisibilitySync = false;
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _historyScroll.dispose();
@@ -745,7 +748,7 @@ class _BrowsePageState extends State<BrowsePage> {
           _shelvesLoading = false;
         });
       } finally {
-        if (forceRefresh && shelfSeq == _shelfSeq) {
+        if (mounted && forceRefresh && shelfSeq == _shelfSeq) {
           _shelvesForceRefreshing = false;
           // 强制刷新在途期间货架可见性发生过变化：补载一次新开启的货架。
           if (_shelvesPendingVisibilitySync) {

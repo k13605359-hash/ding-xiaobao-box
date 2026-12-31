@@ -597,7 +597,7 @@ class UpdateService extends ChangeNotifier {
     UpdateReleaseInfo? release,
     Future<void> Function()? onBeforeAppExit,
   }) async {
-    if (_disposed || _installState.isBusy || _installing) {
+    if (_disposed || _checking || _installState.isBusy || _installing) {
       return false;
     }
     final target = release ?? _availableUpdate;
@@ -1004,7 +1004,11 @@ class UpdateService extends ChangeNotifier {
       // 合法 Release 对象明确表示暂无公开正式版，才视为无可用更新。
       return null;
     }
-    final tagName = map['tag_name']?.toString().trim() ?? '';
+    final rawTag = map['tag_name'];
+    if (rawTag is! String) {
+      throw const FormatException('官方更新元数据缺少字符串 tag_name。');
+    }
+    final tagName = rawTag.trim();
     final version = normalizeVersion(tagName);
     if (version.isEmpty) {
       throw const FormatException('官方更新元数据缺少有效 tag_name。');
