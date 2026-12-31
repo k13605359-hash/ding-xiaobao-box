@@ -651,7 +651,7 @@ class _WebDavPageState extends State<WebDavPage> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
@@ -735,7 +735,7 @@ class _WebDavPageState extends State<WebDavPage> {
                         child: Text(
                           '双端手动同步（视频源 / 观看进度 / 收藏 / 追更）',
                           style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
@@ -838,7 +838,7 @@ class _WebDavPageState extends State<WebDavPage> {
                     Text(
                       '还没有配置 WebDAV 网盘或家庭 NAS',
                       style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     const SizedBox(height: 6),
@@ -917,7 +917,7 @@ class _WebDavPageState extends State<WebDavPage> {
                           Text(
                             _dirError!.title,
                             style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w700,
+                              fontWeight: FontWeight.w600,
                               color: colorScheme.error,
                             ),
                           ),

@@ -37,6 +37,7 @@ class _VodPosterCardState extends State<VodPosterCard> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final tokens = AppThemeTokens.of(context);
     final highlight = _hovered || _focused;
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
@@ -50,7 +51,7 @@ class _VodPosterCardState extends State<VodPosterCard> {
         curve: AppTheme.curve,
         decoration: BoxDecoration(
           color: colorScheme.surface,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(tokens.panelRadius),
           boxShadow: highlight
               ? [
                   BoxShadow(
@@ -128,8 +129,14 @@ class _VodPosterCardState extends State<VodPosterCard> {
                                     height: 48,
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
-                                      color: const Color(0xBA07121D),
-                                      border: Border.all(color: Colors.white70),
+                                      color: tokens.playerScrimBase.withValues(
+                                        alpha: .78,
+                                      ),
+                                      border: Border.all(
+                                        color: tokens.playerText.withValues(
+                                          alpha: .72,
+                                        ),
+                                      ),
                                       boxShadow: const [
                                         BoxShadow(
                                           color: Colors.black38,
@@ -137,10 +144,10 @@ class _VodPosterCardState extends State<VodPosterCard> {
                                         ),
                                       ],
                                     ),
-                                    child: const Icon(
+                                    child: Icon(
                                       Icons.play_arrow_rounded,
                                       size: 30,
-                                      color: Colors.white,
+                                      color: tokens.playerText,
                                     ),
                                   ),
                                 ),
@@ -198,26 +205,29 @@ class _PosterLabel extends StatelessWidget {
   final String text;
   final Alignment alignment;
   @override
-  Widget build(BuildContext context) => Align(
-    alignment: alignment,
-    child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-      decoration: BoxDecoration(
-        color: const Color(0xCE050B14),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        text,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
+  Widget build(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
+    return Align(
+      alignment: alignment,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        decoration: BoxDecoration(
+          color: tokens.playerScrimBase.withValues(alpha: .82),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Text(
+          text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: tokens.playerText,
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// 无封面或封面加载失败时的深海渐变片名排版卡。
@@ -229,15 +239,14 @@ class _CoverFallback extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final colors = switch (title.runes.fold<int>(0, (sum, c) => sum + c) % 3) {
-      1 => const [Color(0xFF103339), Color(0xFF175866), Color(0xFF08171F)],
-      2 => const [Color(0xFF272743), Color(0xFF4A436C), Color(0xFF111429)],
-      _ =>
-        isDark
-            ? const [Color(0xFF0C1E33), Color(0xFF14314F), Color(0xFF091321)]
-            : const [Color(0xFF1C3B5A), Color(0xFF274D73), Color(0xFF132942)],
-    };
+    final tokens = AppThemeTokens.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final shift = title.runes.fold<int>(0, (sum, c) => sum + c) % 3;
+    final colors = [
+      Color.lerp(tokens.playerSurface, scheme.primary, 0.10 + shift * 0.04)!,
+      Color.lerp(tokens.bannerSurface, scheme.primary, 0.18 + shift * 0.05)!,
+      tokens.playerSurface,
+    ];
 
     return ExcludeSemantics(
       child: DecoratedBox(
@@ -261,9 +270,9 @@ class _CoverFallback extends StatelessWidget {
                   text: TextSpan(
                     text: title,
                     style: Theme.of(context).textTheme.titleSmall!.copyWith(
-                      color: const Color(0xFFF3F6FA),
+                      color: tokens.playerText,
                       fontSize: 14,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w600,
                       height: 1.35,
                       letterSpacing: 0.2,
                     ),
@@ -291,7 +300,7 @@ class _CoverFallback extends StatelessWidget {
                     text: TextSpan(
                       text: typeName.trim(),
                       style: Theme.of(context).textTheme.labelSmall!.copyWith(
-                        color: const Color(0xFFD6E9F8),
+                        color: tokens.playerText,
                         fontSize: 11,
                       ),
                     ),

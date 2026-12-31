@@ -2202,7 +2202,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                                       style: TextStyle(
                                         color: tokens.bannerTagText,
                                         fontSize: 12,
-                                        fontWeight: FontWeight.w700,
+                                        fontWeight: FontWeight.w600,
                                       ),
                                     ),
                                   ),
@@ -2217,11 +2217,11 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                                           .join('  ·  '),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: Color(0xFFE4EEF8),
+                                      style: TextStyle(
+                                        color: tokens.playerText,
                                         fontSize: 13,
                                         fontWeight: FontWeight.w600,
-                                        shadows: [Shadow(blurRadius: 5)],
+                                        shadows: const [Shadow(blurRadius: 5)],
                                       ),
                                     ),
                                   ),
@@ -2245,7 +2245,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                                           ?.copyWith(
                                             color: Colors.white,
                                             fontSize: widget.isWide ? 36 : 25,
-                                            fontWeight: FontWeight.w700,
+                                            fontWeight: FontWeight.w600,
                                             letterSpacing: widget.isWide
                                                 ? .9
                                                 : .45,
@@ -2591,7 +2591,7 @@ class _ContinueCard extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),

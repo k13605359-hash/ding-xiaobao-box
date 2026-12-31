@@ -321,7 +321,7 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                   Text(
                     '本地播放',
                     style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w800,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ],
@@ -416,7 +416,7 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                     Text(
                       '还没有加载本地视频',
                       style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     const SizedBox(height: 6),
@@ -445,7 +445,7 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                     child: Text(
                       '播放列表（共 ${_playlist.length} 项）',
                       style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
@@ -467,8 +467,8 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontWeight: _playingIndex == i
-                              ? FontWeight.w700
-                              : FontWeight.w500,
+                              ? FontWeight.w600
+                              : FontWeight.w400,
                         ),
                       ),
                       subtitle: _formatSize(_playlist[i].sizeBytes).isNotEmpty

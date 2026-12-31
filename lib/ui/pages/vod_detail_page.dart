@@ -956,9 +956,17 @@ class _VodDetailPageState extends State<VodDetailPage> {
                             allowLanProvider: () =>
                                 widget.settingsController.allowLanSources,
                             fit: BoxFit.cover,
-                            fallback: const ColoredBox(
-                              color: Color(0x22000000),
-                              child: Icon(Icons.movie_outlined, size: 18),
+                            fallback: ColoredBox(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .surfaceContainerHigh,
+                              child: Icon(
+                                Icons.movie_outlined,
+                                size: 18,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                              ),
                             ),
                           ),
                         ),
@@ -1440,7 +1448,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.titleMedium?.copyWith(
-                                  fontWeight: FontWeight.w800,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
                             ),
@@ -1671,7 +1679,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                     Text(
                       '线路与选集',
                       style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -1847,7 +1855,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
                       Text(
                         detail.name,
                         style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                       const SizedBox(height: 8),
@@ -1999,8 +2007,8 @@ class _EpisodeGridTile extends StatelessWidget {
                         style: theme.textTheme.labelMedium?.copyWith(
                           color: fgColor,
                           fontWeight: selected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
+                              ? FontWeight.w600
+                              : FontWeight.w400,
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),

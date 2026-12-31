@@ -66,12 +66,12 @@ void main() {
     expect(find.byKey(const ValueKey('top_source_switcher')), findsOneWidget);
     expect(find.byKey(const ValueKey('top_profile_button')), findsOneWidget);
 
-    // 点右上角「我」→ 切白天主题 → 打开「修改播放器名称与图标」并改名。
+    // 点右上角「我」→ 切浅色主题 → 打开「修改播放器名称与图标」并改名。
     await tester.tap(find.byKey(const ValueKey('top_profile_button')));
     await tester.pumpAndSettle();
     expect(find.text('修改播放器名称与图标'), findsOneWidget);
 
-    await tester.tap(find.text('白天'));
+    await tester.tap(find.text('浅色'));
     await tester.pumpAndSettle();
     appWidget = tester.widget<MaterialApp>(find.byType(MaterialApp));
     expect(appWidget.themeMode, ThemeMode.light);

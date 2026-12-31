@@ -262,7 +262,7 @@ class _UpdateDialogState extends State<UpdateDialog>
                     pct,
                     style: theme.textTheme.labelMedium?.copyWith(
                       color: colorScheme.primary,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
               ],
@@ -716,7 +716,7 @@ class _UpdateDialogState extends State<UpdateDialog>
                       '最新 v${widget.release.version}',
                       style: TextStyle(
                         color: colorScheme.primary,
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     visualDensity: VisualDensity.compact,
@@ -737,7 +737,7 @@ class _UpdateDialogState extends State<UpdateDialog>
               Text(
                 '更新内容',
                 style: theme.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
               const SizedBox(height: 6),

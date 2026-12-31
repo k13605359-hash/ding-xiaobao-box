@@ -285,7 +285,7 @@ class DisclaimerGatePage extends StatelessWidget {
                                         settingsController.displayAppName,
                                         style: theme.textTheme.headlineSmall
                                             ?.copyWith(
-                                          fontWeight: FontWeight.w700,
+                                          fontWeight: FontWeight.w600,
                                         ),
                                       ),
                                       const SizedBox(height: 2),
@@ -305,7 +305,7 @@ class DisclaimerGatePage extends StatelessWidget {
                             Text(
                               '开源合规免责声明',
                               style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                             const SizedBox(height: 12),

@@ -38,7 +38,7 @@ enum SubtitleColorPreset {
 enum AppThemePreset {
   inkCinema('墨夜影院', '深炭金 · 夜间追剧'),
   warmPaper('暖纸书房', '奶油暖 · 白天护眼'),
-  classic('经典青蓝', '深海青 · 原版配色');
+  classic('经典', '深海青 · 原版配色');
 
   const AppThemePreset(this.label, this.description);
 
