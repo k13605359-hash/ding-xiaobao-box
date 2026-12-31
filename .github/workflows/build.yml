@@ -177,8 +177,8 @@ jobs:
               if proc.returncode != 0:
                   print(output, file=sys.stderr)
                   sys.exit(proc.returncode)
-              digest = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)", output)
-              dn = re.search(r"Signer #1 certificate DN:\s*(.+)", output)
+              digest = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", output)
+              dn = re.search(r"certificate DN:\s*(.+)", output)
               if not digest or not dn:
                   print(f"ERROR: unable to read signer certificate for {apk.name}.\n{output}", file=sys.stderr)
                   sys.exit(1)
