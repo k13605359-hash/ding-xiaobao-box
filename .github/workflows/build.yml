@@ -158,7 +158,10 @@ jobs:
               sys.exit(1)
           candidates = sorted(
               (pathlib.Path(sdk) / "build-tools").glob("*/apksigner"),
-              key=lambda p: [int(x) if x.isdigit() else x for x in re.split(r"[.-]", p.parent.name)],
+              key=lambda p: [
+                  (0, int(x), "") if x.isdigit() else (1, 0, x)
+                  for x in re.split(r"[.-]", p.parent.name)
+              ],
           )
           if not candidates:
               print("ERROR: apksigner was not found in Android SDK build-tools.", file=sys.stderr)

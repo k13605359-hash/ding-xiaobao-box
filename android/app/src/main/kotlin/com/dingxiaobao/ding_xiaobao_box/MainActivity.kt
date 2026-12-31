@@ -17,6 +17,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : FlutterActivity() {
@@ -26,8 +27,21 @@ class MainActivity : FlutterActivity() {
         private const val MAX_UPDATE_BYTES = 200L * 1024L * 1024L
     }
 
+    private class PendingHashTask(
+        val future: Future<*>,
+        private val replyOnce: (String?) -> Unit,
+    ) {
+        fun cancel(): Boolean {
+            val cancelled = future.cancel(true)
+            if (cancelled) {
+                replyOnce(null)
+            }
+            return cancelled
+        }
+    }
+
     private val hashExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val activeHashTasks = ConcurrentHashMap<String, Future<*>>()
+    private val activeHashTasks = ConcurrentHashMap<String, PendingHashTask>()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -64,30 +78,37 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     try {
-                        val futureRef = AtomicReference<Future<*>?>()
-                        val future = hashExecutor.submit {
-                            try {
-                                val digestHex = computeSha256Hex(trusted)
+                        val replied = AtomicBoolean(false)
+                        val replyOnce: (String?) -> Unit = { value ->
+                            if (replied.compareAndSet(false, true)) {
                                 runOnUiThread {
                                     if (isDestroyed || isFinishing) {
                                         return@runOnUiThread
                                     }
                                     try {
-                                        result.success(digestHex)
+                                        result.success(value)
                                     } catch (_: Exception) {
                                     }
                                 }
+                            }
+                        }
+                        val taskRef = AtomicReference<PendingHashTask?>()
+                        val future = hashExecutor.submit {
+                            try {
+                                val digestHex = computeSha256Hex(trusted)
+                                replyOnce(digestHex)
                             } finally {
-                                futureRef.get()?.let { running ->
+                                taskRef.get()?.let { running ->
                                     activeHashTasks.remove(taskId, running)
                                 }
                             }
                         }
-                        futureRef.set(future)
-                        activeHashTasks[taskId] = future
+                        val pending = PendingHashTask(future, replyOnce)
+                        taskRef.set(pending)
+                        activeHashTasks[taskId] = pending
                         // 极短任务可能在登记前完成，补一次精准清理避免残留。
                         if (future.isDone) {
-                            activeHashTasks.remove(taskId, future)
+                            activeHashTasks.remove(taskId, pending)
                         }
                     } catch (_: RejectedExecutionException) {
                         result.success(null)
@@ -96,8 +117,8 @@ class MainActivity : FlutterActivity() {
 
                 "cancelSha256" -> {
                     val taskId = call.argument<String>("taskId")?.trim().orEmpty()
-                    val future = if (taskId.isEmpty()) null else activeHashTasks[taskId]
-                    result.success(future?.cancel(true) ?: false)
+                    val removed = if (taskId.isEmpty()) null else activeHashTasks.remove(taskId)
+                    result.success(removed?.cancel() ?: false)
                 }
 
                 "installApk" -> {
@@ -132,7 +153,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        activeHashTasks.values.forEach { it.cancel(true) }
+        activeHashTasks.values.forEach { it.future.cancel(true) }
         activeHashTasks.clear()
         hashExecutor.shutdownNow()
         super.onDestroy()

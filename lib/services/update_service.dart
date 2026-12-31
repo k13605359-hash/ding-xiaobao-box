@@ -357,12 +357,13 @@ class UpdateService extends ChangeNotifier {
 
   static bool _sameReleaseTarget(UpdateReleaseInfo a, UpdateReleaseInfo b) {
     if (a.version != b.version ||
-        a.recommendedAssetName != b.recommendedAssetName) {
+        a.recommendedAssetName != b.recommendedAssetName ||
+        a.recommendedAssetUrl != b.recommendedAssetUrl ||
+        a.recommendedAssetSize != b.recommendedAssetSize ||
+        a.checksumAssetUrl != b.checksumAssetUrl) {
       return false;
     }
-    final aSha = _normalizedReleaseSha256(a);
-    final bSha = _normalizedReleaseSha256(b);
-    return aSha == null || bSha == null || aSha == bSha;
+    return _normalizedReleaseSha256(a) == _normalizedReleaseSha256(b);
   }
 
   bool _packageMatchesRelease(
@@ -591,9 +592,16 @@ class UpdateService extends ChangeNotifier {
       return false;
     }
 
-    // 测试及兼容调用可显式传入目标；一旦完成过权威重查，则绝不恢复已撤回的旧目标。
+    // 测试及兼容调用可显式传入目标；一旦完成过权威重查，则绝不恢复已撤回或已过期的旧目标。
     if (release != null && !_hasAuthoritativeUpdateCheck) {
       _availableUpdate = release;
+    }
+    if (_hasAuthoritativeUpdateCheck &&
+        (_availableUpdate == null ||
+            !_sameReleaseTarget(_availableUpdate!, target))) {
+      _verifiedPackage = null;
+      _setInstallState(UpdateInstallState.idle);
+      return false;
     }
 
     // 若同一有效目标已校验安装包仍在本地就绪且无旧任务收尾，直接进入安装避免重复下载。

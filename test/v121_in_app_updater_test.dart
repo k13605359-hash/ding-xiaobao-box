@@ -1302,6 +1302,12 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       expect(service.installState.stage, UpdateInstallStage.idle);
 
       // P1-3：failed 态不应短路手动检查更新，允许再次请求接口并可 resetInstallState
+      final failedService = UpdateService(
+        installer: installer,
+        currentVersion: '1.2.0',
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+      );
+      addTearDown(failedService.dispose);
       final failedRelease = UpdateReleaseInfo(
         version: '1.2.1',
         tagName: 'v1.2.1',
@@ -1311,11 +1317,14 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
         recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
         recommendedAssetUrl: _winUrl,
       );
-      expect(await service.startInAppUpdate(release: failedRelease), isFalse);
-      expect(service.installState.stage, UpdateInstallStage.failed);
-      expect(service.installState.shouldResumeDialogOnCheck, isFalse);
-      service.resetInstallState();
-      expect(service.installState.stage, UpdateInstallStage.idle);
+      expect(
+        await failedService.startInAppUpdate(release: failedRelease),
+        isFalse,
+      );
+      expect(failedService.installState.stage, UpdateInstallStage.failed);
+      expect(failedService.installState.shouldResumeDialogOnCheck, isFalse);
+      failedService.resetInstallState();
+      expect(failedService.installState.stage, UpdateInstallStage.idle);
     });
 
     test(
@@ -1842,11 +1851,13 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
     test('P1-01：下载期间官方撤回版本时，校验完成后仍拒绝安装并归位 idle', () async {
       final started = Completer<void>();
       final releaseDownload = Completer<void>();
+      var downloadCount = 0;
       var launchCount = 0;
       final installer = _FakeDialogInstaller(
         platform: UpdatePlatform.windows,
         onDownload: (release, cancelToken, onProgress, onVerifying) async {
-          started.complete();
+          downloadCount += 1;
+          if (!started.isCompleted) started.complete();
           await releaseDownload.future;
           return VerifiedUpdatePackage(
             version: release.version,
@@ -1891,6 +1902,13 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       releaseDownload.complete();
       expect(await pending, isFalse);
       expect(service.installState.stage, UpdateInstallStage.idle);
+      expect(launchCount, 0);
+      // 权威重查确认撤回后，再次传入旧 release 必须入口秒拒、不再浪费带宽重下。
+      expect(
+        await service.startInAppUpdate(release: _windowsRelease()),
+        isFalse,
+      );
+      expect(downloadCount, 1);
       expect(launchCount, 0);
     });
 
