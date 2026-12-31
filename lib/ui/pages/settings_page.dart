@@ -117,7 +117,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _checkUpdatesNow() async {
     final existing = widget.updateService.availableUpdate;
-    if (existing != null && widget.updateService.installState.isActive) {
+    if (existing != null &&
+        widget.updateService.installState.shouldResumeDialogOnCheck) {
       await UpdateDialog.show(
         context,
         currentVersion: widget.updateService.currentVersion,
@@ -912,18 +913,14 @@ class _SettingsPageState extends State<SettingsPage> {
                                 '每 12 小时静默对比 GitHub Releases 最新正式版，不上传任何个人或设备信息。',
                               ),
                             ),
-                            ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              leading: const Icon(
-                                Icons.system_update_alt_rounded,
-                              ),
-                              title: Text(
-                                widget.updateService.availableUpdate != null
+                            LayoutBuilder(
+                              builder: (context, constraints) {
+                                final titleText =
+                                    widget.updateService.availableUpdate != null
                                     ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
-                                    : '版本更新检查',
-                              ),
-                              subtitle: Text(
-                                widget.updateService.installState.isActive
+                                    : '版本更新检查';
+                                final subtitleText =
+                                    widget.updateService.installState.isActive
                                     ? (widget
                                               .updateService
                                               .installState
@@ -934,33 +931,57 @@ class _SettingsPageState extends State<SettingsPage> {
                                               .errorMessage ??
                                           '正在更新…')
                                     : (widget.updateService.lastStatusMessage ??
-                                          '当前版本 v${AppMeta.appVersion}'),
-                              ),
-                              trailing: FilledButton.tonal(
-                                onPressed: widget.updateService.checking
-                                    ? null
-                                    : _checkUpdatesNow,
-                                child: Text(
-                                  widget.updateService.checking
-                                      ? '检查中…'
-                                      : (widget
-                                                .updateService
-                                                .installState
-                                                .isBusy
-                                            ? '查看进度'
-                                            : (widget
-                                                      .updateService
-                                                      .installState
-                                                      .hasReadyPackage
-                                                  ? '安装更新'
-                                                  : (widget
-                                                                .updateService
-                                                                .availableUpdate !=
-                                                            null
-                                                        ? '立即更新'
-                                                        : '检查更新'))),
-                                ),
-                              ),
+                                          '当前版本 v${AppMeta.appVersion}');
+                                final buttonText = widget.updateService.checking
+                                    ? '检查中…'
+                                    : (widget.updateService.installState.isBusy
+                                          ? '查看进度'
+                                          : (widget
+                                                    .updateService
+                                                    .installState
+                                                    .hasReadyPackage
+                                                ? '安装更新'
+                                                : (widget
+                                                              .updateService
+                                                              .availableUpdate !=
+                                                          null
+                                                      ? '立即更新'
+                                                      : '检查更新')));
+                                final actionButton = FilledButton.tonal(
+                                  onPressed: widget.updateService.checking
+                                      ? null
+                                      : _checkUpdatesNow,
+                                  child: Text(buttonText),
+                                );
+                                final isNarrow = constraints.maxWidth < 420;
+                                if (isNarrow) {
+                                  return Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      ListTile(
+                                        contentPadding: EdgeInsets.zero,
+                                        leading: const Icon(
+                                          Icons.system_update_alt_rounded,
+                                        ),
+                                        title: Text(titleText),
+                                        subtitle: Text(subtitleText),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      actionButton,
+                                    ],
+                                  );
+                                }
+                                return ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(
+                                    Icons.system_update_alt_rounded,
+                                  ),
+                                  title: Text(titleText),
+                                  subtitle: Text(subtitleText),
+                                  trailing: actionButton,
+                                );
+                              },
                             ),
                             const Divider(height: 24),
                             const _InfoRow(

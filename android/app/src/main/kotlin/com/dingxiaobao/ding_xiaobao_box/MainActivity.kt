@@ -13,6 +13,7 @@ import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -50,18 +51,25 @@ class MainActivity : FlutterActivity() {
                 "computeSha256" -> {
                     val rawPath = call.argument<String>("path")
                     val trusted = resolveTrustedUpdateFile(rawPath, allowPart = true)
-                    if (trusted == null) {
+                    if (trusted == null || isDestroyed || isFinishing) {
                         result.success(null)
                         return@setMethodCallHandler
                     }
-                    hashExecutor.execute {
-                        val digestHex = computeSha256Hex(trusted)
-                        runOnUiThread {
-                            try {
-                                result.success(digestHex)
-                            } catch (_: Exception) {
+                    try {
+                        hashExecutor.execute {
+                            val digestHex = computeSha256Hex(trusted)
+                            runOnUiThread {
+                                if (isDestroyed || isFinishing) {
+                                    return@runOnUiThread
+                                }
+                                try {
+                                    result.success(digestHex)
+                                } catch (_: Exception) {
+                                }
                             }
                         }
+                    } catch (_: RejectedExecutionException) {
+                        result.success(null)
                     }
                 }
 
@@ -121,17 +129,26 @@ class MainActivity : FlutterActivity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return true
         }
-        return try {
+        val pkgUri = Uri.parse("package:$packageName")
+        try {
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:$packageName"),
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
+                pkgUri,
+            )
             startActivity(intent)
-            true
+            return true
         } catch (_: Exception) {
-            false
+            // 部分定制系统缺少未知来源直达页，降级打开本应用详情页供用户授权。
+            return try {
+                val fallback = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    pkgUri,
+                )
+                startActivity(fallback)
+                true
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -164,12 +181,23 @@ class MainActivity : FlutterActivity() {
         return try {
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(64 * 1024)
+            var totalRead = 0L
             FileInputStream(file).use { input ->
                 while (true) {
+                    if (Thread.currentThread().isInterrupted) {
+                        return null
+                    }
                     val read = input.read(buffer)
                     if (read <= 0) break
+                    totalRead += read.toLong()
+                    if (totalRead > MAX_UPDATE_BYTES) {
+                        return null
+                    }
                     digest.update(buffer, 0, read)
                 }
+            }
+            if (totalRead <= 0L) {
+                return null
             }
             val bytes = digest.digest()
             val sb = StringBuilder(bytes.size * 2)

@@ -694,7 +694,12 @@ class _BrowsePageState extends State<BrowsePage> {
 
       if (!mounted || shelfSeq != _shelfSeq) return;
       final live = widget.sourceRepository.findById(source.id);
-      if (live == null || live.url != source.url) return;
+      if (live == null || live.url != source.url) {
+        if (_shelvesLoading) {
+          setState(() => _shelvesLoading = false);
+        }
+        return;
+      }
       setState(() {
         _channelShelves = Map<BrowseChannel, List<VodSummary>>.unmodifiable(
           fetched,
@@ -778,7 +783,10 @@ class _BrowsePageState extends State<BrowsePage> {
       ),
     );
     if (!mounted) return;
-    _maybeLoadHomeShelves(active, _directory, forceRefresh: false);
+    final latestActive = _activeSource;
+    if (latestActive != null && _directory.hasStructuredChannels) {
+      _maybeLoadHomeShelves(latestActive, _directory, forceRefresh: false);
+    }
   }
 
   void _openDetail(

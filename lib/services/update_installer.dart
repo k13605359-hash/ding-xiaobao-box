@@ -1,6 +1,7 @@
 import 'dart:async';
-import 'dart:convert' show latin1;
+import 'dart:convert' show latin1, utf8;
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' show AppExitType;
 
 import 'package:flutter/foundation.dart';
@@ -38,6 +39,12 @@ typedef UpdateProgressCallback = void Function(
 
 /// OS 原生 SHA-256 计算函数签名（零手写加密算法，便于单测注入）。
 typedef FileSha256Calculator = Future<String?> Function(String filePath);
+
+/// 支持取消令牌的 OS 原生 SHA-256 计算函数签名（用于测试验证校验期取消即时终止）。
+typedef CancellableFileSha256Calculator = Future<String?> Function(
+  String filePath,
+  UpdateCancelToken? cancelToken,
+);
 
 /// Windows 安装器进程启动器签名（便于单测注入）。
 typedef WindowsProcessLauncher = Future<void> Function(
@@ -116,8 +123,11 @@ class WindowsInstallTarget {
   /// 若当前运行目录可写且路径安全，则原地覆盖升级；否则交由 Inno Setup 使用默认用户目录。
   final String? installDir;
 
-  /// 是否为便携绿色版（同目录不存在 `unins000.exe`）。
+  /// 是否为便携绿色版（同目录不存在 `uninsXXX.exe`）。
   final bool isPortable;
+
+  /// 当前运行目录不可写或路径不安全，将回退至当前用户默认目录安装。
+  bool get fallbackToUserDir => installDir == null;
 }
 
 /// 已下载并完成完整性校验的官方安装包描述符。
@@ -195,9 +205,9 @@ class AndroidUpdaterBridge {
 
 /// 安全跨平台应用内自更新下载与安装执行器（零新增第三方依赖）：
 /// - 仅允许官方 GitHub Releases 初始直链及官方 CDN 域名（`github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`）HTTPS 重定向；
-/// - 每跳强制 `allowLan: false`、`SecurityGuard`、`NetworkProxyRuntime` 统一裁决，直连强制 Fail-Closed DNS + 固定 IP 拨号（保留 TLS SNI 与证书校验）；
-/// - 200 MB 硬上限、精确体积核对、二进制魔数校验（`MZ` / `PK`）、强制 OS 原生 SHA-256 核验（Windows `System32\certutil.exe` / Android `MessageDigest`）；
-/// - 写入 `.part` 临时文件并校验通过后再原子落盘；拉起安装前再次复验防止 TOCTOU 篡改。
+/// - 每跳强制 `allowLan: false`、`SecurityGuard`、`NetworkProxyRuntime` 统一裁决，直连强制可取消 Fail-Closed DNS + 固定 IP 拨号（保留 TLS SNI 与证书校验）；
+/// - 严格仅接受 HTTP 200、200 MB 硬上限、精确体积核对、二进制魔数校验（`MZ` / `PK`）、强制 OS 原生 SHA-256 核验（支持取消立即终止 `certutil.exe`）；
+/// - 写入 `.part` 临时文件并校验通过后再原子落盘；拉起安装前再次以规范路径复验防 TOCTOU 篡改。
 class UpdateInstaller {
   UpdateInstaller({
     HostLookup? dnsLookup,
@@ -206,6 +216,7 @@ class UpdateInstaller {
     UpdateSecureSocketUpgrader? secureSocketUpgrader,
     Future<Directory> Function()? updatesDirectoryProvider,
     FileSha256Calculator? sha256Calculator,
+    CancellableFileSha256Calculator? cancellableSha256Calculator,
     WindowsProcessLauncher? windowsLauncher,
     WindowsInstallTarget Function()? windowsTargetResolver,
     AndroidUpdaterBridge? androidBridge,
@@ -220,6 +231,7 @@ class UpdateInstaller {
             ((socket, host) => SecureSocket.secure(socket, host: host)),
         _updatesDirectoryProvider = updatesDirectoryProvider,
         _sha256CalculatorOverride = sha256Calculator,
+        _cancellableSha256Override = cancellableSha256Calculator,
         _windowsLauncher = windowsLauncher ?? _defaultWindowsLauncher,
         _windowsTargetResolver =
             windowsTargetResolver ?? detectWindowsInstallTarget,
@@ -229,8 +241,10 @@ class UpdateInstaller {
         _clock = clock ?? DateTime.now;
 
   static const int maxDownloadBytes = 200 * 1024 * 1024; // 200 MB 硬上限
+  static const int maxChecksumsTextBytes = 64 * 1024; // SHA256SUMS.txt 上限 64 KB
   static const int maxRedirects = 5;
   static const Duration connectTimeout = Duration(seconds: 20);
+  static const Duration checksumDownloadTimeout = Duration(seconds: 15);
   static const Duration chunkIdleTimeout = Duration(seconds: 30);
   static const Duration totalDownloadTimeout = Duration(minutes: 10);
   static const Duration sha256Timeout = Duration(seconds: 45);
@@ -247,6 +261,10 @@ class UpdateInstaller {
     r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)',
     caseSensitive: false,
   );
+  static final RegExp _innoUninstallerRegex = RegExp(
+    r'^unins\d{3}\.exe$',
+    caseSensitive: false,
+  );
 
   final HostLookup _dnsLookup;
   final HttpClient Function() _httpClientFactory;
@@ -254,6 +272,7 @@ class UpdateInstaller {
   final UpdateSecureSocketUpgrader _secureSocketUpgrader;
   final Future<Directory> Function()? _updatesDirectoryProvider;
   final FileSha256Calculator? _sha256CalculatorOverride;
+  final CancellableFileSha256Calculator? _cancellableSha256Override;
   final WindowsProcessLauncher _windowsLauncher;
   final WindowsInstallTarget Function() _windowsTargetResolver;
   final AndroidUpdaterBridge _androidBridge;
@@ -273,6 +292,10 @@ class UpdateInstaller {
       currentPlatform == UpdatePlatform.windows ||
       currentPlatform == UpdatePlatform.android;
 
+  /// 查询当前 Windows 安装目录与便携版状态（用于 UI 提前提示只读目录回退）。
+  WindowsInstallTarget resolveWindowsInstallTarget() =>
+      _windowsTargetResolver();
+
   static bool isValidSha256Hex(String? raw) {
     if (raw == null) return false;
     return _sha256HexRegex.hasMatch(raw.trim());
@@ -288,7 +311,7 @@ class UpdateInstaller {
     return hex.toLowerCase();
   }
 
-  /// 解析官方 `SHA256SUMS.txt` 中匹配指定文件名的 64 位 SHA-256 摘要。
+  /// 解析官方 `SHA256SUMS.txt` 中匹配指定末段文件名的 64 位 SHA-256 摘要。
   static String? parseSha256SumsText(String content, String targetFileName) {
     final target = targetFileName.trim();
     if (target.isEmpty) return null;
@@ -394,8 +417,8 @@ class UpdateInstaller {
     }
     final dir = File(exe).parent;
     final dirPath = dir.path;
-    final isPortable =
-        !File('$dirPath${Platform.pathSeparator}unins000.exe').existsSync();
+    final hasUninstaller = _hasInnoUninstaller(dir);
+    final isPortable = !hasUninstaller;
     if (dirPath.isEmpty ||
         dirPath.contains('"') ||
         dirPath.contains('\r') ||
@@ -408,6 +431,22 @@ class UpdateInstaller {
       installDir: writable ? dirPath : null,
       isPortable: isPortable,
     );
+  }
+
+  static bool _hasInnoUninstaller(Directory dir) {
+    try {
+      for (final entity in dir.listSync(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.path.split(RegExp(r'[/\\]')).last;
+        if (_innoUninstallerRegex.hasMatch(name)) {
+          return true;
+        }
+      }
+      return false;
+    } catch (_) {
+      return File('${dir.path}${Platform.pathSeparator}unins000.exe')
+          .existsSync();
+    }
   }
 
   static bool _probeDirectoryWritable(Directory dir) {
@@ -475,6 +514,16 @@ class UpdateInstaller {
     }
   }
 
+  /// 解析 Windows `SystemRoot` / `WINDIR` 环境变量（跳过空字符串，兜底 `C:\Windows`）。
+  static String resolveWindowsSystemRoot([Map<String, String>? env]) {
+    final source = env ?? Platform.environment;
+    for (final key in const ['SystemRoot', 'WINDIR']) {
+      final v = source[key]?.trim() ?? '';
+      if (v.isNotEmpty) return v;
+    }
+    return r'C:\Windows';
+  }
+
   Future<Directory> resolveUpdatesDirectory() async {
     if (_updatesDirectoryProvider != null) {
       final dir = await _updatesDirectoryProvider();
@@ -507,10 +556,27 @@ class UpdateInstaller {
     return dir;
   }
 
-  /// 计算本地文件 SHA-256（完全委托 OS 原生工具，零手写加密算法）。
-  Future<String?> computeFileSha256(String filePath) async {
+  /// 计算本地文件 SHA-256（完全委托 OS 原生工具，零手写加密算法；支持取消立即终止 `certutil.exe`）。
+  Future<String?> computeFileSha256(
+    String filePath, {
+    UpdateCancelToken? cancelToken,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      throw UpdateInstallException('已取消更新下载。', cancelled: true);
+    }
+    if (_cancellableSha256Override != null) {
+      final raw = await _cancellableSha256Override(filePath, cancelToken);
+      if (cancelToken?.isCancelled ?? false) {
+        throw UpdateInstallException('已取消更新下载。', cancelled: true);
+      }
+      final normalized = raw?.trim().toLowerCase() ?? '';
+      return isValidSha256Hex(normalized) ? normalized : null;
+    }
     if (_sha256CalculatorOverride != null) {
       final raw = await _sha256CalculatorOverride(filePath);
+      if (cancelToken?.isCancelled ?? false) {
+        throw UpdateInstallException('已取消更新下载。', cancelled: true);
+      }
       final normalized = raw?.trim().toLowerCase() ?? '';
       return isValidSha256Hex(normalized) ? normalized : null;
     }
@@ -524,27 +590,46 @@ class UpdateInstaller {
       return _androidBridge.computeSha256(filePath);
     }
     if (currentPlatform == UpdatePlatform.windows) {
-      return _computeWindowsCertutilSha256(filePath);
+      return _computeWindowsCertutilSha256(filePath, cancelToken: cancelToken);
     }
     return null;
   }
 
-  static Future<String?> _computeWindowsCertutilSha256(String filePath) async {
-    final systemRoot = (Platform.environment['SystemRoot'] ??
-            Platform.environment['WINDIR'] ??
-            r'C:\Windows')
-        .trim();
+  static Future<String?> _computeWindowsCertutilSha256(
+    String filePath, {
+    UpdateCancelToken? cancelToken,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      throw UpdateInstallException('已取消更新下载。', cancelled: true);
+    }
+    final systemRoot = resolveWindowsSystemRoot();
     final certutilPath = '$systemRoot\\System32\\certutil.exe';
     if (!File(certutilPath).existsSync()) {
       return null;
     }
     Process? process;
+    var killedByCancel = false;
+    void onCancel() {
+      killedByCancel = true;
+      try {
+        process?.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+    }
+
+    cancelToken?.addListener(onCancel);
     try {
+      if (cancelToken?.isCancelled ?? false) {
+        throw UpdateInstallException('已取消更新下载。', cancelled: true);
+      }
       process = await Process.start(
         certutilPath,
         ['-hashfile', filePath, 'SHA256'],
         runInShell: false,
       );
+      if (killedByCancel || (cancelToken?.isCancelled ?? false)) {
+        process.kill(ProcessSignal.sigkill);
+        throw UpdateInstallException('已取消更新下载。', cancelled: true);
+      }
       final stdoutFuture = latin1.decodeStream(process.stdout);
       final stderrDrain = process.stderr.drain<void>();
       final exitCode = await process.exitCode.timeout(
@@ -556,13 +641,23 @@ class UpdateInstaller {
       );
       final stdoutText = await stdoutFuture;
       await stderrDrain;
+      if (killedByCancel || (cancelToken?.isCancelled ?? false)) {
+        throw UpdateInstallException('已取消更新下载。', cancelled: true);
+      }
       if (exitCode != 0) return null;
       return parseCertutilSha256Output(stdoutText);
+    } on UpdateInstallException {
+      rethrow;
     } catch (_) {
       try {
         process?.kill(ProcessSignal.sigkill);
       } catch (_) {}
+      if (killedByCancel || (cancelToken?.isCancelled ?? false)) {
+        throw UpdateInstallException('已取消更新下载。', cancelled: true);
+      }
       return null;
+    } finally {
+      cancelToken?.removeListener(onCancel);
     }
   }
 
@@ -573,9 +668,7 @@ class UpdateInstaller {
       if (!dir.existsSync()) return;
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is! File) continue;
-        final name = entity.uri.pathSegments.isEmpty
-            ? ''
-            : entity.uri.pathSegments.last;
+        final name = entity.path.split(RegExp(r'[/\\]')).last;
         if (keepFileName != null && name == keepFileName) continue;
         if (name.endsWith('.part') ||
             name.endsWith('.exe') ||
@@ -588,7 +681,147 @@ class UpdateInstaller {
     } catch (_) {}
   }
 
-  /// 下载并强制校验官方安装包（大小 + 魔数 + SHA-256），返回可直接安装的已验证包描述。
+  /// 安全拉取官方 Release 中的小型文本文件（例如 `SHA256SUMS.txt`）：
+  /// 与安装包下载复用同一套逐跳白名单、代理裁决、可取消 DNS、固定 IP 拨号与严格 HTTP 200 防线。
+  Future<String> downloadTrustedText(
+    String rawUrl, {
+    required UpdateCancelToken cancelToken,
+    int maxBytes = maxChecksumsTextBytes,
+    Duration timeout = checksumDownloadTimeout,
+  }) async {
+    final safeUrl = UpdateService.sanitizeAssetDownloadUrl(rawUrl);
+    if (safeUrl == null) {
+      throw UpdateInstallException('校验清单链接未通过官方域名校验，已拒绝读取。');
+    }
+    final overallDeadline = _clock().add(timeout);
+    var currentUrl = safeUrl;
+
+    for (var hop = 0; hop <= maxRedirects; hop++) {
+      _throwIfCancelled(cancelToken);
+      final urlCheck = SecurityGuard.checkUrl(currentUrl, allowLan: false);
+      if (!urlCheck.allowed || urlCheck.normalizedUri == null) {
+        throw UpdateInstallException('校验清单地址未通过安全校验：${urlCheck.message}');
+      }
+      final uri = urlCheck.normalizedUri!;
+      if (hop == 0) {
+        if (UpdateService.sanitizeAssetDownloadUrl(uri.toString()) == null) {
+          throw UpdateInstallException('校验清单初始地址不属于官方 GitHub 仓库。');
+        }
+      } else if (!isTrustedAssetRedirectUri(uri)) {
+        throw UpdateInstallException('校验清单重定向指向非官方域名，已拦截。');
+      }
+
+      final proxyResolution = NetworkProxyRuntime.resolveFor(uri);
+      var resolvedAddresses = const <InternetAddress>[];
+      if (!proxyResolution.isProxied && !SecurityGuard.isIpLiteral(uri.host)) {
+        final dnsTimeout = _minDuration(
+          timeout,
+          _remainingOverall(overallDeadline),
+        );
+        final addresses = await _lookupHostCancellable(
+          uri.host,
+          dnsTimeout,
+          cancelToken,
+        );
+        final ipCheck = SafeHttpClient.checkResolvedAddresses(
+          addresses,
+          allowLan: false,
+        );
+        if (!ipCheck.allowed) {
+          throw UpdateInstallException('校验清单域名解析到非公网地址，已拦截。');
+        }
+        resolvedAddresses = List<InternetAddress>.unmodifiable(addresses);
+      }
+
+      final client = _httpClientFactory();
+      void abortClient() {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+      }
+
+      cancelToken.addListener(abortClient);
+      try {
+        _configureClient(
+          client: client,
+          uri: uri,
+          proxyResolution: proxyResolution,
+          resolvedAddresses: resolvedAddresses,
+          cancelToken: cancelToken,
+          overallDeadline: overallDeadline,
+          stepTimeout: timeout,
+        );
+
+        final connBudget = _minDuration(
+          timeout,
+          _remainingOverall(overallDeadline),
+        );
+        final request = await client.getUrl(uri).timeout(connBudget);
+        request.followRedirects = false;
+        request.headers.set(
+          HttpHeaders.userAgentHeader,
+          AppMeta.defaultBrowserUserAgent,
+        );
+        request.headers.set(
+          HttpHeaders.acceptHeader,
+          'text/plain, application/octet-stream, */*',
+        );
+
+        final response = await request.close().timeout(connBudget);
+        _throwIfCancelled(cancelToken);
+        final statusCode = response.statusCode;
+
+        if (_isRedirectStatus(statusCode)) {
+          currentUrl = _resolveNextRedirectUrl(
+            currentUri: uri,
+            statusCode: statusCode,
+            location: response.headers.value(HttpHeaders.locationHeader),
+            hop: hop,
+          );
+          continue;
+        }
+
+        if (statusCode != HttpStatus.ok) {
+          throw UpdateInstallException('读取官方校验清单失败（HTTP $statusCode）。');
+        }
+        if (response.contentLength > maxBytes) {
+          throw UpdateInstallException('官方校验清单超过体积安全上限，已中止。');
+        }
+
+        final bytes = await _readResponseBytesBounded(
+          response: response,
+          maxBytes: maxBytes,
+          overallDeadline: overallDeadline,
+          cancelToken: cancelToken,
+        );
+        var text = utf8.decode(bytes, allowMalformed: true);
+        if (text.startsWith('\uFEFF')) {
+          text = text.substring(1);
+        }
+        return text;
+      } on UpdateInstallException {
+        rethrow;
+      } on TimeoutException {
+        throw UpdateInstallException('读取官方校验清单超时，请稍后重试。');
+      } on HandshakeException {
+        throw UpdateInstallException('读取官方校验清单时 HTTPS 证书校验失败。');
+      } on TlsException {
+        throw UpdateInstallException('读取官方校验清单时安全传输握手失败。');
+      } catch (_) {
+        if (cancelToken.isCancelled) {
+          throw UpdateInstallException('已取消更新下载。', cancelled: true);
+        }
+        throw UpdateInstallException('读取官方校验清单失败，请检查网络连接。');
+      } finally {
+        cancelToken.removeListener(abortClient);
+        abortClient();
+      }
+    }
+
+    throw UpdateInstallException('校验清单重定向次数超过上限（最多 $maxRedirects 次）。');
+  }
+
+  /// 下载并强制校验官方安装包（严格 HTTP 200 + 大小 + 魔数 + SHA-256），返回可直接安装的已验证包描述。
   Future<VerifiedUpdatePackage> downloadAndVerify({
     required UpdateReleaseInfo release,
     required String expectedSha256,
@@ -638,6 +871,7 @@ class UpdateInstaller {
         expectedSha256: normalizedSha,
         platform: platform,
         updatesDir: updatesDir,
+        cancelToken: cancelToken,
       );
       if (cancelToken.isCancelled) {
         throw UpdateInstallException('已取消更新下载。', cancelled: true);
@@ -685,17 +919,11 @@ class UpdateInstaller {
           connectTimeout,
           _remainingOverall(overallDeadline),
         );
-        List<InternetAddress> addresses;
-        try {
-          addresses = await _dnsLookup(uri.host).timeout(dnsTimeout);
-        } on TimeoutException {
-          throw UpdateInstallException('解析官方下载域名超时，请检查网络连接。');
-        } catch (e) {
-          throw UpdateInstallException(
-            '域名解析失败：${LogSanitizer.sanitize(uri.host)}',
-          );
-        }
-        _throwIfCancelled(cancelToken);
+        final addresses = await _lookupHostCancellable(
+          uri.host,
+          dnsTimeout,
+          cancelToken,
+        );
         final ipCheck = SafeHttpClient.checkResolvedAddresses(
           addresses,
           allowLan: false,
@@ -715,42 +943,20 @@ class UpdateInstaller {
 
       cancelToken.addListener(abortClient);
       try {
-        try {
-          client.findProxy = (_) => proxyResolution.findProxyDirective;
-        } catch (e) {
-          throw UpdateInstallException(
-            '网络代理规则写入失败，已中止下载：${LogSanitizer.sanitize(e.toString())}',
-          );
-        }
-        if (resolvedAddresses.isNotEmpty) {
-          try {
-            client.connectionFactory = (targetUri, proxyHost, proxyPort) async {
-              if (proxyHost != null || !_isSameOrigin(targetUri, uri)) {
-                throw UpdateInstallException('直连目标发生异常偏移，已中止下载。');
-              }
-              return _pinnedConnection(
-                targetUri,
-                resolvedAddresses,
-                cancelToken,
-                () => _minDuration(
-                  connectTimeout,
-                  _remainingOverall(overallDeadline),
-                ),
-              );
-            };
-          } catch (e) {
-            throw UpdateInstallException(
-              '安全连接绑定失败，已中止下载：${LogSanitizer.sanitize(e.toString())}',
-            );
-          }
-        }
-        client.autoUncompress = false;
+        _configureClient(
+          client: client,
+          uri: uri,
+          proxyResolution: proxyResolution,
+          resolvedAddresses: resolvedAddresses,
+          cancelToken: cancelToken,
+          overallDeadline: overallDeadline,
+          stepTimeout: connectTimeout,
+        );
+
         final connBudget = _minDuration(
           connectTimeout,
           _remainingOverall(overallDeadline),
         );
-        client.connectionTimeout = connBudget;
-
         final request = await client.getUrl(uri).timeout(connBudget);
         request.followRedirects = false;
         request.headers.set(
@@ -767,27 +973,17 @@ class UpdateInstaller {
         final statusCode = response.statusCode;
 
         if (_isRedirectStatus(statusCode)) {
-          if (hop >= maxRedirects) {
-            throw UpdateInstallException('下载重定向次数超过上限（最多 $maxRedirects 次）。');
-          }
-          final location =
-              response.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
-          if (location.isEmpty) {
-            throw UpdateInstallException('服务器返回重定向（HTTP $statusCode），缺少目标地址。');
-          }
-          if (location.contains('..') ||
-              location.toLowerCase().contains('%2e')) {
-            throw UpdateInstallException('下载重定向路径包含非法穿越字符，已拦截。');
-          }
-          final nextUri = uri.resolve(location);
-          if (!isTrustedAssetRedirectUri(nextUri)) {
-            throw UpdateInstallException('下载重定向指向非官方域名，已拦截。');
-          }
-          currentUrl = nextUri.toString();
+          currentUrl = _resolveNextRedirectUrl(
+            currentUri: uri,
+            statusCode: statusCode,
+            location: response.headers.value(HttpHeaders.locationHeader),
+            hop: hop,
+          );
           continue;
         }
 
-        if (statusCode < 200 || statusCode >= 300) {
+        // 未发送 Range 头，严格仅接受 HTTP 200 OK（拒绝 206 Partial Content 等不完整响应）。
+        if (statusCode != HttpStatus.ok) {
           throw UpdateInstallException('下载官方安装包失败（HTTP $statusCode），请稍后重试。');
         }
 
@@ -833,7 +1029,7 @@ class UpdateInstaller {
         throw UpdateInstallException(
           '网络连接中断：${LogSanitizer.sanitize(e.message)}',
         );
-      } catch (e) {
+      } catch (_) {
         await _safeDelete(partFile);
         if (cancelToken.isCancelled) {
           throw UpdateInstallException('已取消更新下载。', cancelled: true);
@@ -861,7 +1057,10 @@ class UpdateInstaller {
         throw UpdateInstallException('安装包文件头校验失败（非有效安装程序），已自动删除。');
       }
 
-      final actualSha = await computeFileSha256(partFile.path);
+      final actualSha = await computeFileSha256(
+        partFile.path,
+        cancelToken: cancelToken,
+      );
       _throwIfCancelled(cancelToken);
       if (actualSha == null) {
         throw UpdateInstallException(
@@ -893,44 +1092,53 @@ class UpdateInstaller {
     );
   }
 
-  /// 复验本地安装包：严格校验目录归属（防路径穿越）、体积、魔数与 SHA-256；通过返回文件字节数，否则返回 null。
+  /// 复验本地安装包：严格以规范路径校验目录归属（防路径穿越/符号链接混用）、体积、魔数与 SHA-256；通过返回文件字节数，否则返回 null。
   Future<int?> verifyLocalPackageFile({
     required String filePath,
     required int? expectedSize,
     required String expectedSha256,
     required UpdatePlatform platform,
     Directory? updatesDir,
+    UpdateCancelToken? cancelToken,
   }) async {
     try {
       final rootDir = updatesDir ?? await resolveUpdatesDirectory();
       final rootCanonical = rootDir.resolveSymbolicLinksSync();
-      final file = File(filePath);
-      if (!file.existsSync()) return null;
-      final fileCanonical = file.resolveSymbolicLinksSync();
-      final parentCanonical = File(fileCanonical).parent.path;
+      final rawFile = File(filePath);
+      if (!rawFile.existsSync()) return null;
+      final fileCanonical = rawFile.resolveSymbolicLinksSync();
+      final canonicalFile = File(fileCanonical);
+      final parentCanonical = canonicalFile.parent.path;
       if (!_pathsEqualForPlatform(parentCanonical, rootCanonical)) {
         return null;
       }
-      final fileName = File(fileCanonical).uri.pathSegments.last;
+      final fileName = fileCanonical.split(RegExp(r'[/\\]')).last;
       if (sanitizeAssetFileName(fileName, platform: platform) == null) {
         return null;
       }
-      final length = await file.length();
+      final length = await canonicalFile.length();
       if (length <= 0 || length > maxDownloadBytes) return null;
       if (expectedSize != null && length != expectedSize) return null;
-      if (!await verifyMagicHeader(file, platform: platform)) return null;
-      final actualSha = await computeFileSha256(fileCanonical);
+      if (!await verifyMagicHeader(canonicalFile, platform: platform)) {
+        return null;
+      }
+      final actualSha = await computeFileSha256(
+        fileCanonical,
+        cancelToken: cancelToken,
+      );
       if (actualSha == null ||
           actualSha.toLowerCase() != expectedSha256.trim().toLowerCase()) {
         return null;
       }
       return length;
+    } on UpdateInstallException {
+      rethrow;
     } catch (_) {
       return null;
     }
   }
 
-  /// 启动本地安装流程：拉起前强制复验包完整性（防 TOCTOU）。
+  /// 启动本地安装流程：Windows 先温和停播再于拉起前最终复验（缩小本地替换窗口），Android 复验后检查权限并调起系统安装器。
   Future<UpdateLaunchResult> installVerifiedPackage(
     VerifiedUpdatePackage pkg, {
     Future<void> Function()? onBeforeAppExit,
@@ -938,6 +1146,31 @@ class UpdateInstaller {
     final platform = currentPlatform;
     if (platform != pkg.platform || !supportsInAppUpdate) {
       throw UpdateInstallException('当前平台不支持应用内安装，请前往官方发布页下载。');
+    }
+
+    if (platform == UpdatePlatform.android) {
+      final verifiedSize = await verifyLocalPackageFile(
+        filePath: pkg.filePath,
+        expectedSize: pkg.fileSize,
+        expectedSha256: pkg.sha256,
+        platform: platform,
+      );
+      if (verifiedSize == null) {
+        await _safeDelete(File(pkg.filePath));
+        throw UpdateInstallException('安装前复验失败：安装包已变动或损坏，已自动删除，请重新下载。');
+      }
+      final canInstall = await _androidBridge.canRequestPackageInstalls();
+      if (!canInstall) {
+        return UpdateLaunchResult.permissionRequired;
+      }
+      return _androidBridge.installApk(pkg.filePath);
+    }
+
+    // Windows：先温和停止播放/释放媒体句柄，再紧邻启动前做最终复验，最小化本地 TOCTOU 窗口。
+    if (onBeforeAppExit != null) {
+      try {
+        await onBeforeAppExit();
+      } catch (_) {}
     }
 
     final verifiedSize = await verifyLocalPackageFile(
@@ -949,21 +1182,6 @@ class UpdateInstaller {
     if (verifiedSize == null) {
       await _safeDelete(File(pkg.filePath));
       throw UpdateInstallException('安装前复验失败：安装包已变动或损坏，已自动删除，请重新下载。');
-    }
-
-    if (platform == UpdatePlatform.android) {
-      final canInstall = await _androidBridge.canRequestPackageInstalls();
-      if (!canInstall) {
-        return UpdateLaunchResult.permissionRequired;
-      }
-      return _androidBridge.installApk(pkg.filePath);
-    }
-
-    // Windows：先温和停止播放/释放视频内核句柄，再脱离启动静默安装器，最后退出旧进程以便自动覆盖并重启。
-    if (onBeforeAppExit != null) {
-      try {
-        await onBeforeAppExit();
-      } catch (_) {}
     }
 
     final target = _windowsTargetResolver();
@@ -980,12 +1198,198 @@ class UpdateInstaller {
     return UpdateLaunchResult.launched;
   }
 
+  Future<bool> canAndroidRequestPackageInstalls() async {
+    if (currentPlatform != UpdatePlatform.android) return false;
+    try {
+      return await _androidBridge.canRequestPackageInstalls();
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<bool> openAndroidInstallPermissionSettings() async {
     if (currentPlatform != UpdatePlatform.android) return false;
     try {
       return await _androidBridge.openInstallPermissionSettings();
     } catch (_) {
       return false;
+    }
+  }
+
+  void _configureClient({
+    required HttpClient client,
+    required Uri uri,
+    required ProxyResolution proxyResolution,
+    required List<InternetAddress> resolvedAddresses,
+    required UpdateCancelToken cancelToken,
+    required DateTime overallDeadline,
+    required Duration stepTimeout,
+  }) {
+    try {
+      client.findProxy = (_) => proxyResolution.findProxyDirective;
+    } catch (e) {
+      throw UpdateInstallException(
+        '网络代理规则写入失败，已中止下载：${LogSanitizer.sanitize(e.toString())}',
+      );
+    }
+    if (resolvedAddresses.isNotEmpty) {
+      try {
+        client.connectionFactory = (targetUri, proxyHost, proxyPort) async {
+          if (proxyHost != null || !_isSameOrigin(targetUri, uri)) {
+            throw UpdateInstallException('直连目标发生异常偏移，已中止下载。');
+          }
+          return _pinnedConnection(
+            targetUri,
+            resolvedAddresses,
+            cancelToken,
+            () => _minDuration(
+              stepTimeout,
+              _remainingOverall(overallDeadline),
+            ),
+          );
+        };
+      } catch (e) {
+        throw UpdateInstallException(
+          '安全连接绑定失败，已中止下载：${LogSanitizer.sanitize(e.toString())}',
+        );
+      }
+    }
+    client.autoUncompress = false;
+    client.connectionTimeout = _minDuration(
+      stepTimeout,
+      _remainingOverall(overallDeadline),
+    );
+  }
+
+  String _resolveNextRedirectUrl({
+    required Uri currentUri,
+    required int statusCode,
+    required String? location,
+    required int hop,
+  }) {
+    if (hop >= maxRedirects) {
+      throw UpdateInstallException('下载重定向次数超过上限（最多 $maxRedirects 次）。');
+    }
+    final trimmed = location?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      throw UpdateInstallException('服务器返回重定向（HTTP $statusCode），缺少目标地址。');
+    }
+    if (trimmed.contains('..') || trimmed.toLowerCase().contains('%2e')) {
+      throw UpdateInstallException('下载重定向路径包含非法穿越字符，已拦截。');
+    }
+    final nextUri = currentUri.resolve(trimmed);
+    if (!isTrustedAssetRedirectUri(nextUri)) {
+      throw UpdateInstallException('下载重定向指向非官方域名，已拦截。');
+    }
+    return nextUri.toString();
+  }
+
+  Future<List<InternetAddress>> _lookupHostCancellable(
+    String host,
+    Duration timeout,
+    UpdateCancelToken cancelToken,
+  ) async {
+    _throwIfCancelled(cancelToken);
+    final completer = Completer<List<InternetAddress>>();
+
+    void onCancel() {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          UpdateInstallException('已取消更新下载。', cancelled: true),
+        );
+      }
+    }
+
+    cancelToken.addListener(onCancel);
+    try {
+      unawaited(
+        _dnsLookup(host).timeout(timeout).then(
+          (addrs) {
+            if (!completer.isCompleted) {
+              completer.complete(addrs);
+            }
+          },
+          onError: (Object err) {
+            if (completer.isCompleted) return;
+            if (err is TimeoutException) {
+              completer.completeError(
+                UpdateInstallException('解析官方下载域名超时，请检查网络连接。'),
+              );
+            } else {
+              completer.completeError(
+                UpdateInstallException('域名解析失败：${LogSanitizer.sanitize(host)}'),
+              );
+            }
+          },
+        ),
+      );
+      return await completer.future;
+    } finally {
+      cancelToken.removeListener(onCancel);
+    }
+  }
+
+  Future<Uint8List> _readResponseBytesBounded({
+    required HttpClientResponse response,
+    required int maxBytes,
+    required DateTime overallDeadline,
+    required UpdateCancelToken cancelToken,
+  }) async {
+    final completer = Completer<Uint8List>();
+    final builder = BytesBuilder(copy: false);
+    StreamSubscription<List<int>>? sub;
+    Timer? overallTimer;
+    var received = 0;
+    var finished = false;
+
+    void finishError(Object err) {
+      if (finished) return;
+      finished = true;
+      overallTimer?.cancel();
+      if (sub != null) unawaited(sub.cancel());
+      if (!completer.isCompleted) completer.completeError(err);
+    }
+
+    void onCancel() {
+      finishError(UpdateInstallException('已取消更新下载。', cancelled: true));
+    }
+
+    overallTimer = Timer(_remainingOverall(overallDeadline), () {
+      finishError(UpdateInstallException('读取官方校验清单超时，请稍后重试。'));
+    });
+    cancelToken.addListener(onCancel);
+
+    sub = response.listen(
+      (chunk) {
+        if (finished) return;
+        if (cancelToken.isCancelled) {
+          onCancel();
+          return;
+        }
+        received += chunk.length;
+        if (received > maxBytes) {
+          finishError(UpdateInstallException('官方校验清单超过体积安全上限，已中止。'));
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: finishError,
+      onDone: () {
+        if (finished) return;
+        finished = true;
+        overallTimer?.cancel();
+        if (!completer.isCompleted) {
+          completer.complete(builder.takeBytes());
+        }
+      },
+      cancelOnError: true,
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      cancelToken.removeListener(onCancel);
+      overallTimer.cancel();
     }
   }
 
@@ -1085,7 +1489,7 @@ class UpdateInstaller {
           if (!completer.isCompleted) {
             completer.complete(received);
           }
-        } catch (e) {
+        } catch (_) {
           if (!completer.isCompleted) {
             completer.completeError(
               UpdateInstallException('写入安装包失败，请检查磁盘空间。'),

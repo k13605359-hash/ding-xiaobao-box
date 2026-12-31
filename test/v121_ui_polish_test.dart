@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:ding_xiaobao_box/app.dart';
@@ -159,6 +160,33 @@ class _MultiLineCatalogue extends _Catalogue {
       ),
     ],
   );
+}
+
+class _SlowShelfCatalogue extends _MultiLineCatalogue {
+  _SlowShelfCatalogue(this._shelfFuture);
+  final Future<VodPageResult> _shelfFuture;
+
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) {
+    if (typeId == '2') return _shelfFuture;
+    return super.fetchPage(
+      source,
+      typeId: typeId,
+      page: page,
+      allowLan: allowLan,
+      allowLanProvider: allowLanProvider,
+      forceRefresh: forceRefresh,
+      timeout: timeout,
+    );
+  }
 }
 
 // 保留真实 Video、全屏路由和 Flutter 手势树，仅替代原生纹理、解码和时钟。
@@ -806,6 +834,63 @@ void main() {
     expect(find.textContaining('非直链'), findsWidgets);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('P2-4：首页货架加载期间删除当前源不会残留加载状态', (tester) async {
+    final shelfGate = Completer<VodPageResult>();
+    final slowCat = _SlowShelfCatalogue(shelfGate.future);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final prefsSource = jsonEncode([
+      {
+        'id': 's1',
+        'name': '主力源',
+        'type': 'standardJson',
+        'url': 'https://example.com/api1',
+        'createdAt': '2026-01-01T00:00:00Z',
+      },
+    ]);
+    SharedPreferences.setMockInitialValues({
+      AppMeta.sourcesPrefsKey: prefsSource,
+    });
+
+    await tester.pumpWidget(
+      DingXiaoBaoApp(
+        initialDisclaimerAccepted: true,
+        enableNativePlayer: false,
+        enableAutoUpdateCheck: false,
+        vodService: slowCat,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // 货架请求尚在挂起时进入「视频源」删除该源，再放行挂起的货架请求，确认不残留加载态且零异常。
+    await tester.tap(find.text('视频源').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除').last);
+    await tester.pumpAndSettle();
+
+    shelfGate.complete(
+      const VodPageResult(
+        page: 1,
+        pageCount: 1,
+        limit: 16,
+        total: 1,
+        categories: [VodCategory(id: '2', name: '国产动漫')],
+        items: [VodSummary(id: 'ani1', name: '山海动画', typeId: '2')],
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('首页').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   test('无媒体不能切换伪造轨或外部地址', () async {

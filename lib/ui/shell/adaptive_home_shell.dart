@@ -204,7 +204,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
 
   Future<void> _manualCheckUpdates() async {
     final existing = widget.updateService.availableUpdate;
-    if (existing != null && widget.updateService.installState.isActive) {
+    if (existing != null &&
+        widget.updateService.installState.shouldResumeDialogOnCheck) {
       await UpdateDialog.show(
         context,
         currentVersion: widget.updateService.currentVersion,
@@ -249,7 +250,12 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       return '正在下载更新$pct…';
     }
     if (st.stage == UpdateInstallStage.verifying) return '正在校验安装包…';
+    if (st.stage == UpdateInstallStage.permissionRequired) {
+      return '待开启安装权限，点击继续';
+    }
     if (st.hasReadyPackage) return '更新已就绪，点击安装';
+    if (st.stage == UpdateInstallStage.installing) return '正在安装更新…';
+    if (st.stage == UpdateInstallStage.failed) return '更新失败，点击重新检查';
     if (service.availableUpdate != null) {
       return '发现新版本 v${service.availableUpdate!.version}';
     }

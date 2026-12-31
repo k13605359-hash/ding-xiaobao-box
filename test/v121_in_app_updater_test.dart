@@ -513,9 +513,19 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
 
       final installer = UpdateInstaller(
         dnsLookup: (_) async => publicIp,
-        httpClientFactory: () => _RoutingStubHttpClient(
-          (_) => _DownloadStubResponse(statusCode: 200, chunks: [payload]),
-        ),
+        httpClientFactory: () => _RoutingStubHttpClient((uri) {
+          if (uri.path.endsWith('SHA256SUMS.txt')) {
+            return _DownloadStubResponse(
+              statusCode: 200,
+              chunks: [
+                utf8.encode(
+                  '$_shaA  DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe\n',
+                ),
+              ],
+            );
+          }
+          return _DownloadStubResponse(statusCode: 200, chunks: [payload]);
+        }),
         updatesDirectoryProvider: () async => tempDir,
         sha256Calculator: (_) async => _shaA,
         windowsLauncher: (_, __) async => launchCount += 1,
@@ -524,19 +534,6 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       );
 
       final service = UpdateService(
-        httpClient: SafeHttpClient(
-          dnsLookup: (_) async => publicIp,
-          httpClientFactory: () => _RoutingStubHttpClient(
-            (_) => _DownloadStubResponse(
-              statusCode: 200,
-              chunks: [
-                utf8.encode(
-                  '$_shaA  DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe\n',
-                ),
-              ],
-            ),
-          ),
-        ),
         installer: installer,
         currentVersion: '1.2.0',
       );
@@ -629,7 +626,9 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       final second = await service.installReadyUpdate();
       expect(second, isTrue);
       expect(installInvocations, 1);
-      expect(service.installState.stage, UpdateInstallStage.installing);
+      expect(service.installState.stage, UpdateInstallStage.readyToInstall);
+      expect(service.installState.message, contains('已调起'));
+      expect(service.installState.shouldResumeDialogOnCheck, isTrue);
     });
 
     test('下载中途取消立刻中止并清理 .part，状态回到 idle', () async {
@@ -862,8 +861,523 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(launched, isTrue);
-      expect(find.byKey(const ValueKey('update_status_panel')), findsOneWidget);
+      // Android 调起安装器后回到 readyToInstall（无无限转圈），保留重新调起安装与重新检查入口。
+      expect(find.byKey(const ValueKey('update_ready_panel')), findsOneWidget);
+      expect(find.text('重新调起安装'), findsOneWidget);
+      expect(find.byKey(const ValueKey('update_recheck_button')), findsOneWidget);
+      expect(find.text('复制下载页链接'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('P1-2 & P2-2 & P2-3 & P2-7 & P2-9：跨版本忙碌提示、只读目录提示、回前台自动续装与 360px 1.5x 大字无溢出', (tester) async {
+      final gateA = Completer<VerifiedUpdatePackage>();
+      var granted = false;
+      var autoResumedInstall = false;
+
+      // 1) 正在后台下载 v1.2.1 时，打开 v1.2.2 弹窗显示旧任务提示并可直接取消
+      final installerA = _FakeDialogInstaller(
+        platform: UpdatePlatform.windows,
+        windowsTarget: const WindowsInstallTarget(
+          installDir: null,
+          isPortable: true,
+        ),
+        onDownload: (release, cancelToken, onProgress, onVerifying) {
+          cancelToken.addListener(() {
+            if (!gateA.isCompleted) {
+              gateA.completeError(
+                UpdateInstallException('已取消更新下载。', cancelled: true),
+              );
+            }
+          });
+          onProgress?.call(100, 1000);
+          return gateA.future;
+        },
+        onInstall: (_) async => UpdateLaunchResult.launched,
+      );
+      final settings = AppSettingsController();
+      await settings.load();
+      addTearDown(settings.dispose);
+      final winService = UpdateService(
+        installer: installerA,
+        currentVersion: '1.2.0',
+      );
+      addTearDown(winService.dispose);
+
+      const relA = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: '版本 A',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+        recommendedAssetSize: 1000,
+        recommendedAssetSha256: _shaA,
+      );
+      const relB = UpdateReleaseInfo(
+        version: '1.2.2',
+        tagName: 'v1.2.2',
+        title: 'v1.2.2',
+        notes: '版本 B',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.2-windows-x64-setup.exe',
+        recommendedAssetUrl:
+            'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.2/DingXiaoBaoBox-v1.2.2-windows-x64-setup.exe',
+        recommendedAssetSize: 1000,
+        recommendedAssetSha256: _shaB,
+      );
+
+      unawaited(winService.startInAppUpdate(release: relA));
+      await tester.pump();
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 740);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(
+            body: UpdateDialog(
+              currentVersion: '1.2.0',
+              release: relB,
+              settingsController: settings,
+              updateService: winService,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('update_readonly_dir_hint')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('update_other_version_busy_panel')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(
+        find.byKey(const ValueKey('update_cancel_other_version_button')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('立即更新并重启'), findsOneWidget);
+
+      // 2) Android 权限页打开失败给出 SnackBar；切回前台已授权时自动续装
+      final androidInstaller = _FakeDialogInstaller(
+        platform: UpdatePlatform.android,
+        canAndroidInstall: () async => granted,
+        onOpenSettings: () async => false,
+        onDownload: (release, cancelToken, onProgress, onVerifying) async =>
+            VerifiedUpdatePackage(
+              version: release.version,
+              filePath: '/cache/updates/${release.recommendedAssetName}',
+              fileName: release.recommendedAssetName!,
+              fileSize: 68,
+              sha256: _shaB,
+              platform: UpdatePlatform.android,
+            ),
+        onInstall: (_) async {
+          if (!granted) return UpdateLaunchResult.permissionRequired;
+          autoResumedInstall = true;
+          return UpdateLaunchResult.launched;
+        },
+      );
+      final andService = UpdateService(
+        installer: androidInstaller,
+        currentVersion: '1.2.0',
+      );
+      addTearDown(andService.dispose);
+      const andRel = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'Android 回前台续装测试。',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk',
+        recommendedAssetUrl: _apkUrl,
+        recommendedAssetSize: 68,
+        recommendedAssetSha256: _shaB,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(
+            body: UpdateDialog(
+              currentVersion: '1.2.0',
+              release: andRel,
+              settingsController: settings,
+              updateService: andService,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('update_in_app_action')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('update_permission_panel')),
+        findsOneWidget,
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('update_open_permission_button')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('无法直接打开系统权限页'), findsOneWidget);
+
+      granted = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(autoResumedInstall, isTrue);
+      expect(find.byKey(const ValueKey('update_ready_panel')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('R1 审计 P1/P2 专项回归 · 串行取消重下、新版本中断、206 拒绝、DNS/SHA256SUMS 取消与边界', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('dxb_r1_reg_');
+    });
+
+    tearDown(() async {
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('P1-1：取消后立刻重新下载严格串行等待旧任务清理，校验期取消立即通知取消令牌且不损坏新包', () async {
+      final payload = _fakePeBytes(64);
+      final verifyStarted = Completer<void>();
+      final verifyRelease = Completer<void>();
+      var cancelCallbackFired = false;
+      var verifyCallCount = 0;
+      var launchCount = 0;
+
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 200,
+            chunks: [payload],
+            contentLengthOverride: payload.length,
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        cancellableSha256Calculator: (path, cancelToken) async {
+          verifyCallCount += 1;
+          if (verifyCallCount == 1) {
+            cancelToken?.addListener(() {
+              cancelCallbackFired = true;
+            });
+            if (!verifyStarted.isCompleted) verifyStarted.complete();
+            await verifyRelease.future;
+            return _shaA;
+          }
+          return _shaA;
+        },
+        windowsLauncher: (_, __) async => launchCount += 1,
+        appExiter: () async {},
+        platformOverride: UpdatePlatform.windows,
+      );
+
+      final service = UpdateService(
+        installer: installer,
+        currentVersion: '1.2.0',
+      );
+      addTearDown(service.dispose);
+
+      final release = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'serial cancel',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+        recommendedAssetSize: payload.length,
+        recommendedAssetSha256: _shaA,
+      );
+
+      final first = service.startInAppUpdate(release: release);
+      await verifyStarted.future;
+      expect(service.installState.stage, UpdateInstallStage.verifying);
+
+      service.cancelInAppUpdate();
+      expect(cancelCallbackFired, isTrue);
+      expect(service.installState.stage, UpdateInstallStage.idle);
+
+      // 立刻重下：新任务应等待旧任务收尾后再继续，避免共用 .part 被旧任务误删
+      final second = service.startInAppUpdate(release: release);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(verifyCallCount, 1);
+
+      verifyRelease.complete();
+      expect(await first, isFalse);
+      expect(await second, isTrue);
+      expect(verifyCallCount, greaterThanOrEqualTo(2));
+      expect(launchCount, 1);
+    });
+
+    test('P1-2：下载旧版本 A 期间 checkForUpdates 发现新版 B，A 完成后不自动安装且复位', () async {
+      final payload = _fakePeBytes(48);
+      final holdDownload = Completer<void>();
+      var launchCount = 0;
+
+      final apiB = jsonEncode({
+        'tag_name': 'v1.2.2',
+        'name': 'v1.2.2',
+        'draft': false,
+        'prerelease': false,
+        'html_url': _releasePage,
+        'body': '更新版本 B',
+        'assets': [
+          {
+            'name': 'DingXiaoBaoBox-v1.2.2-windows-x64-setup.exe',
+            'size': payload.length,
+            'digest': 'sha256:$_shaB',
+            'browser_download_url':
+                'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.2/DingXiaoBaoBox-v1.2.2-windows-x64-setup.exe',
+          },
+        ],
+      });
+
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(statusCode: 200, chunks: [payload]),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        cancellableSha256Calculator: (_, __) async {
+          await holdDownload.future;
+          return _shaA;
+        },
+        windowsLauncher: (_, __) async => launchCount += 1,
+        appExiter: () async {},
+        platformOverride: UpdatePlatform.windows,
+      );
+
+      final service = UpdateService(
+        httpClient: SafeHttpClient(
+          dnsLookup: (_) async => publicIp,
+          httpClientFactory: () => _RoutingStubHttpClient(
+            (_) => _DownloadStubResponse(
+              statusCode: 200,
+              chunks: [utf8.encode(apiB)],
+            ),
+          ),
+        ),
+        installer: installer,
+        currentVersion: '1.2.0',
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+      );
+      addTearDown(service.dispose);
+
+      final relA = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'A',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+        recommendedAssetSize: payload.length,
+        recommendedAssetSha256: _shaA,
+      );
+
+      final dlA = service.startInAppUpdate(release: relA);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final checkB = await service.checkForUpdates(manual: true);
+      expect(checkB.release?.version, '1.2.2');
+
+      holdDownload.complete();
+      expect(await dlA, isFalse);
+      expect(launchCount, 0);
+      expect(service.installState.stage, UpdateInstallStage.idle);
+
+      // P1-3：failed 态不应短路手动检查更新，允许再次请求接口并可 resetInstallState
+      final failedRelease = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'missing hash',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+      );
+      expect(await service.startInAppUpdate(release: failedRelease), isFalse);
+      expect(service.installState.stage, UpdateInstallStage.failed);
+      expect(service.installState.shouldResumeDialogOnCheck, isFalse);
+      service.resetInstallState();
+      expect(service.installState.stage, UpdateInstallStage.idle);
+    });
+
+    test('P2-1 / P2-11 / P2-12：拒绝 206 响应、拒绝超限分块流、拒绝 >5 跳重定向、支持 DNS 与 SHA256SUMS 取消', () async {
+      final payload = _fakePeBytes(64);
+      final release = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'edge',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+        recommendedAssetSize: payload.length,
+        recommendedAssetSha256: _shaA,
+      );
+
+      // 1) 拒绝 HTTP 206 Partial Content
+      final status206Installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(statusCode: 206, chunks: [payload]),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        platformOverride: UpdatePlatform.windows,
+      );
+      await expectLater(
+        status206Installer.downloadAndVerify(
+          release: release,
+          expectedSha256: _shaA,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('HTTP 206'),
+          ),
+        ),
+      );
+
+      // 2) 无 Content-Length 的分块流超出 expectedSize 时中止并删除 .part
+      final oversizedInstaller = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 200,
+            chunks: [payload, const [1, 2, 3]],
+            contentLengthOverride: -1,
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        platformOverride: UpdatePlatform.windows,
+      );
+      await expectLater(
+        oversizedInstaller.downloadAndVerify(
+          release: release,
+          expectedSha256: _shaA,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(isA<UpdateInstallException>()),
+      );
+      expect(tempDir.listSync(), isEmpty);
+
+      // 3) 超过 5 次重定向被拒
+      final loopRedirectInstaller = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 302,
+            headersMap: {
+              'location':
+                  'https://release-assets.githubusercontent.com/hop?n=1',
+            },
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        platformOverride: UpdatePlatform.windows,
+      );
+      await expectLater(
+        loopRedirectInstaller.downloadAndVerify(
+          release: release,
+          expectedSha256: _shaA,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('重定向次数'),
+          ),
+        ),
+      );
+
+      // 4) DNS 查询挂起期间取消立刻退出（不傻等 20s 超时）
+      final neverDns = Completer<List<InternetAddress>>();
+      final dnsCancelInstaller = UpdateInstaller(
+        dnsLookup: (_) => neverDns.future,
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        platformOverride: UpdatePlatform.windows,
+      );
+      final dnsToken = UpdateCancelToken();
+      final dnsFuture = dnsCancelInstaller.downloadAndVerify(
+        release: release,
+        expectedSha256: _shaA,
+        cancelToken: dnsToken,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      dnsToken.cancel();
+      await expectLater(
+        dnsFuture,
+        throwsA(predicate<UpdateInstallException>((e) => e.cancelled)),
+      );
+
+      // 5) SHA256SUMS.txt 走同一套逐跳白名单，恶意跳转直接被拦
+      final evilSumsInstaller = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 302,
+            headersMap: {'location': 'https://evil.example.com/SHA256SUMS.txt'},
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        platformOverride: UpdatePlatform.windows,
+      );
+      await expectLater(
+        evilSumsInstaller.downloadTrustedText(
+          _sumsUrl,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(isA<UpdateInstallException>()),
+      );
+    });
+
+    test('P2-6 & P2-10：兼容 unins001.exe 安装版探测，且 SystemRoot 为空串时正确回退', () async {
+      final uninsFile = File('${tempDir.path}${Platform.pathSeparator}unins001.exe');
+      uninsFile.writeAsBytesSync(const [0x4D, 0x5A]);
+      final fakeExe = File('${tempDir.path}${Platform.pathSeparator}app.exe');
+      fakeExe.writeAsBytesSync(const [0x4D, 0x5A]);
+
+      final detected = UpdateInstaller.detectWindowsInstallTarget(
+        executablePath: fakeExe.path,
+      );
+      expect(detected.isPortable, isFalse);
+      expect(detected.fallbackToUserDir, isFalse);
+
+      expect(
+        UpdateInstaller.resolveWindowsSystemRoot(const {
+          'SystemRoot': '   ',
+          'WINDIR': r'D:\WinOS',
+        }),
+        r'D:\WinOS',
+      );
+      expect(
+        UpdateInstaller.resolveWindowsSystemRoot(const {
+          'SystemRoot': '',
+          'WINDIR': '',
+        }),
+        r'C:\Windows',
+      );
     });
   });
 }
@@ -874,7 +1388,14 @@ class _FakeDialogInstaller extends UpdateInstaller {
     required this.onDownload,
     required this.onInstall,
     this.onOpenSettings,
-  }) : super(platformOverride: platform);
+    this.canAndroidInstall,
+    WindowsInstallTarget? windowsTarget,
+  }) : super(
+         platformOverride: platform,
+         windowsTargetResolver: windowsTarget == null
+             ? null
+             : () => windowsTarget,
+       );
 
   final Future<VerifiedUpdatePackage> Function(
     UpdateReleaseInfo release,
@@ -885,6 +1406,7 @@ class _FakeDialogInstaller extends UpdateInstaller {
   final Future<UpdateLaunchResult> Function(VerifiedUpdatePackage pkg)
       onInstall;
   final Future<bool> Function()? onOpenSettings;
+  final Future<bool> Function()? canAndroidInstall;
 
   @override
   Future<VerifiedUpdatePackage> downloadAndVerify({
@@ -900,6 +1422,10 @@ class _FakeDialogInstaller extends UpdateInstaller {
     VerifiedUpdatePackage pkg, {
     Future<void> Function()? onBeforeAppExit,
   }) => onInstall(pkg);
+
+  @override
+  Future<bool> canAndroidRequestPackageInstalls() async =>
+      (await canAndroidInstall?.call()) ?? false;
 
   @override
   Future<bool> openAndroidInstallPermissionSettings() async =>
