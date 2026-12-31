@@ -307,6 +307,88 @@ class _ForcedShelfRefreshCatalogue extends _MultiLineCatalogue {
   }
 }
 
+// R2 P2-R2-04：强制刷新只在「仍可见」的国产剧货架上挂起，动漫货架补载走非强制路径。
+class _PendingVisibilityShelfCatalogue extends _MultiLineCatalogue {
+  final Completer<void> forcedShelfStarted = Completer<void>();
+  Completer<VodPageResult>? _forcedShelfGate;
+
+  bool get forceGatePending =>
+      _forcedShelfGate != null && !_forcedShelfGate!.isCompleted;
+
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) {
+    if (typeId == '1' && forceRefresh) {
+      final gate = Completer<VodPageResult>();
+      _forcedShelfGate = gate;
+      if (!forcedShelfStarted.isCompleted) forcedShelfStarted.complete();
+      return gate.future;
+    }
+    if (typeId == '1') {
+      return Future.value(
+        const VodPageResult(
+          page: 1,
+          pageCount: 1,
+          limit: 16,
+          total: 1,
+          categories: [
+            VodCategory(id: '1', name: '国产剧'),
+            VodCategory(id: '2', name: '国产动漫'),
+          ],
+          items: [VodSummary(id: 'series-initial', name: '初始国产剧', typeId: '1')],
+        ),
+      );
+    }
+    if (typeId == '2') {
+      return Future.value(
+        const VodPageResult(
+          page: 1,
+          pageCount: 1,
+          limit: 16,
+          total: 1,
+          categories: [
+            VodCategory(id: '1', name: '国产剧'),
+            VodCategory(id: '2', name: '国产动漫'),
+          ],
+          items: [VodSummary(id: 'anime-reloaded', name: '补载动漫', typeId: '2')],
+        ),
+      );
+    }
+    return super.fetchPage(
+      source,
+      typeId: typeId,
+      page: page,
+      allowLan: allowLan,
+      allowLanProvider: allowLanProvider,
+      forceRefresh: forceRefresh,
+      timeout: timeout,
+    );
+  }
+
+  void completeForcedRefresh() {
+    _forcedShelfGate?.complete(
+      const VodPageResult(
+        page: 1,
+        pageCount: 1,
+        limit: 16,
+        total: 1,
+        categories: [
+          VodCategory(id: '1', name: '国产剧'),
+          VodCategory(id: '2', name: '国产动漫'),
+        ],
+        items: [VodSummary(id: 'series-forced', name: '强制刷新国产剧', typeId: '1')],
+      ),
+    );
+  }
+}
+
 // 保留真实 Video、全屏路由和 Flutter 手势树，仅替代原生纹理、解码和时钟。
 class _Streams extends Fake implements PlayerStream {
   @override
@@ -921,59 +1003,100 @@ void main() {
     tester.view.physicalSize = const Size(720, 600);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    SharedPreferences.setMockInitialValues({
-      AppMeta.sourcesPrefsKey: jsonEncode([
-        {
-          'id': 's1',
-          'name': '主力源',
-          'type': 'standardJson',
-          'url': 'https://example.com/api1',
-          'createdAt': '2026-01-01T00:00:00Z',
-        },
-        {
-          'id': 's2',
-          'name': '备用源',
-          'type': 'standardJson',
-          'url': 'https://example.com/api2',
-          'createdAt': '2026-01-02T00:00:00Z',
-        },
-      ]),
-    });
 
-    await tester.pumpWidget(
-      DingXiaoBaoApp(
-        initialDisclaimerAccepted: true,
-        enableNativePlayer: false,
-        enableAutoUpdateCheck: false,
-        vodService: _MultiLineCatalogue(),
+    // R2 P2-R2-07：直接 pump 详情页，不再经由整应用首页跳转，减少脆弱依赖。
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final history = WatchHistoryRepository();
+    final favorites = FavoritesRepository();
+    final player = AppPlayerController(enableNativePlayer: false);
+    addTearDown(() async {
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      history.dispose();
+      favorites.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      history.load(),
+      favorites.load(),
+    ]);
+    await sources.addSource(
+      VideoSource(
+        id: 's1',
+        name: '主力源',
+        url: 'https://example.com/api1',
+        createdAt: DateTime.utc(2026, 1, 1),
       ),
     );
-    await tester.pumpAndSettle();
+    await sources.addSource(
+      VideoSource(
+        id: 's2',
+        name: '备用源',
+        url: 'https://example.com/api2',
+        createdAt: DateTime.utc(2026, 1, 2),
+      ),
+    );
+    await settings.setActiveSourceId('s1');
 
-    // 首页货架管理芯片可打开并隐藏指定频道货架
-    await tester.tap(_key('manage_home_shelves_chip'));
-    await tester.pumpAndSettle();
-    expect(_key('shelf_toggle_anime'), findsOneWidget);
-    await tester.tap(_key('shelf_toggle_anime'));
-    await tester.pumpAndSettle();
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    expect(find.text('频道货架（隐 1）'), findsOneWidget);
-
-    await tester.tap(find.text('立即观看').first);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(),
+        home: Scaffold(
+          body: VodDetailPage(
+            source: sources.findById('s1')!,
+            summary: _movie,
+            vodService: _MultiLineCatalogue(),
+            playerController: player,
+            settingsController: settings,
+            historyRepository: history,
+            favoritesRepository: favorites,
+            sourceRepository: sources,
+          ),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('选集'));
     await tester.pumpAndSettle();
 
-    // 多线路与非直链提示真实点击生效。
+    // 多线路与非直链提示真实点击生效（消除假断言：点击前不得出现提示，点击后必须精确命中）。
     expect(_key('sheet_episode_reverse_toggle'), findsOneWidget);
     expect(_key('sheet_switch_source_btn'), findsOneWidget);
     expect(_key('sheet_line_chip_1'), findsOneWidget);
+    const nonDirectHint = '该线路为网页分享线，暂不支持直链播放。';
+    expect(find.text(nonDirectHint), findsNothing);
+    expect(
+      tester.widget<ChoiceChip>(_key('sheet_line_chip_0')).selected,
+      isTrue,
+      reason: '默认必须选中直链线路',
+    );
+
     await tester.tap(_key('sheet_line_chip_1'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('非直链'), findsWidgets);
+    expect(
+      tester.widget<ChoiceChip>(_key('sheet_line_chip_1')).selected,
+      isTrue,
+      reason: '点击后目标线路 ChoiceChip 必须真正选中',
+    );
+    expect(tester.widget<ChoiceChip>(_key('sheet_line_chip_0')).selected, isFalse);
+    expect(find.text(nonDirectHint), findsOneWidget);
+    expect(_key('episodes_1_false'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: _key('episodes_1_false'),
+        matching: find.text('第1集'),
+      ),
+      findsOneWidget,
+      reason: '非直链线路对应的选集项必须可见',
+    );
+
     await tester.tap(_key('sheet_line_chip_0'));
     await tester.pumpAndSettle();
+    expect(tester.widget<ChoiceChip>(_key('sheet_line_chip_0')).selected, isTrue);
+    expect(find.text(nonDirectHint), findsNothing);
 
     // 实际点击倒序：第2集必须移动到第1集之前。
     expect(_key('episodes_0_false'), findsNWidgets(2));
@@ -1004,6 +1127,123 @@ void main() {
       find.byType(VodDetailPage),
     );
     expect(switchedDetail.source.id, 's2');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P2-R2-07：真实全屏路由下换源，全屏路由不被破坏且选集与控制键可用', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(720, 600);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final history = WatchHistoryRepository();
+    final favorites = FavoritesRepository();
+    // 真实 Video + 真实全屏路由：仅替代原生纹理、解码与时钟。
+    final player = _Playback();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const channel = MethodChannel('com.alexmercerind/media_kit_video');
+    messenger.setMockMethodCallHandler(channel, (method) async => null);
+    addTearDown(() async {
+      messenger.setMockMethodCallHandler(channel, null);
+      player.videoController.notifier.dispose();
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      history.dispose();
+      favorites.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      history.load(),
+      favorites.load(),
+    ]);
+    await sources.addSource(
+      VideoSource(
+        id: 's1',
+        name: '主力源',
+        url: 'https://example.com/api1',
+        createdAt: DateTime.utc(2026, 1, 1),
+      ),
+    );
+    await sources.addSource(
+      VideoSource(
+        id: 's2',
+        name: '备用源',
+        url: 'https://example.com/api2',
+        createdAt: DateTime.utc(2026, 1, 2),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(),
+        home: Scaffold(
+          body: VodDetailPage(
+            source: sources.findById('s1')!,
+            summary: _movie,
+            vodService: _MultiLineCatalogue(),
+            playerController: player,
+            settingsController: settings,
+            historyRepository: history,
+            favoritesRepository: favorites,
+            sourceRepository: sources,
+            autoPlayOnOpen: false,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 进入真实全屏路由。
+    await tester.tap(find.byTooltip('全屏'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenInheritedWidget), findsOneWidget);
+    expect(_key('player_fullscreen_bottom_scrim'), findsOneWidget);
+
+    // 全屏内打开选集并发起换源：必须先安全退出全屏，再弹出换源候选。
+    final genBeforeSwitch = player.playbackGeneration;
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    expect(_key('sheet_switch_source_btn'), findsOneWidget);
+    await tester.tap(_key('sheet_switch_source_btn'));
+    await tester.pump();
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenInheritedWidget), findsNothing);
+    expect(find.textContaining('备用源'), findsWidgets);
+    await tester.tap(find.textContaining('备用源').first);
+    await tester.pumpAndSettle();
+    final switchedDetail = tester.widget<VodDetailPage>(
+      find.byType(VodDetailPage),
+    );
+    expect(switchedDetail.source.id, 's2');
+    expect(find.byTooltip('选集'), findsOneWidget);
+    expect(
+      player.playbackGeneration,
+      greaterThan(genBeforeSwitch),
+      reason: '换源后必须在新来源上真正开播',
+    );
+
+    // 换源后真实全屏路由仍可重新进入，选集与控制键保持可用。
+    await tester.tap(find.byTooltip('全屏'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenInheritedWidget), findsOneWidget);
+    expect(find.byTooltip('退出全屏'), findsOneWidget);
+    expect(find.byTooltip('选集'), findsOneWidget);
+    expect(_key('player_lock').hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    expect(_key('sheet_line_chip_1'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('退出全屏'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenInheritedWidget), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -1381,6 +1621,145 @@ void main() {
     expect(find.byType(VodPosterCard), findsWidgets);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('P2-R2-04：强制刷新期间重新开启货架，刷新结束后按新可见性补载', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final sources = SourceRepository();
+    final settings = AppSettingsController();
+    final history = WatchHistoryRepository();
+    final favorites = FavoritesRepository();
+    final player = AppPlayerController(enableNativePlayer: false);
+    final refreshSignal = ValueNotifier<int>(0);
+    final service = _PendingVisibilityShelfCatalogue();
+    addTearDown(() async {
+      await player.disposeOnce();
+      sources.dispose();
+      settings.dispose();
+      history.dispose();
+      favorites.dispose();
+      refreshSignal.dispose();
+    });
+    await Future.wait([
+      sources.load(),
+      settings.load(),
+      history.load(),
+      favorites.load(),
+    ]);
+    await sources.addSource(
+      VideoSource(
+        id: 's1',
+        name: '主力源',
+        url: 'https://example.com/api1',
+        createdAt: DateTime.utc(2026, 1, 1),
+      ),
+    );
+    await settings.setActiveSourceId('s1');
+    // 先隐藏动漫货架：强制刷新期间只请求仍可见的国产剧货架。
+    await settings.setHomeShelfHidden('anime', true);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(),
+        home: Scaffold(
+          body: BrowsePage(
+            sourceRepository: sources,
+            settingsController: settings,
+            vodService: service,
+            playerController: player,
+            historyRepository: history,
+            favoritesRepository: favorites,
+            refreshSignal: refreshSignal,
+            onOpenSources: () {},
+            onOpenBatchImport: () {},
+            onOpenHistory: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('初始国产剧'), findsOneWidget);
+    expect(find.text('补载动漫'), findsNothing);
+
+    refreshSignal.value += 1;
+    await tester.pump();
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    expect(
+      service.forcedShelfStarted.isCompleted,
+      isTrue,
+      reason: '强制刷新必须真正挂起在仍可见的国产剧货架上',
+    );
+    expect(service.forceGatePending, isTrue);
+
+    // 强制刷新在途期间重新开启动漫货架并关闭底栏：补载必须排队到刷新收尾。
+    await tester.tap(_key('manage_home_shelves_chip'));
+    await tester.pump();
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    expect(find.text('首页频道货架'), findsOneWidget);
+    await tester.tap(_key('shelf_toggle_anime'));
+    await tester.pump();
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    expect(service.forceGatePending, isTrue, reason: '底栏开关不得误杀强制刷新');
+    expect(find.text('补载动漫'), findsNothing, reason: '刷新未收尾前不得提前补载');
+    await tester.binding.handlePopRoute();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.text('首页频道货架'), findsNothing);
+
+    service.completeForcedRefresh();
+    await tester.pump();
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+
+    expect(find.text('强制刷新国产剧'), findsOneWidget);
+    expect(find.text('补载动漫'), findsOneWidget, reason: '刷新收尾后必须按新可见性补载');
+    expect(find.byType(LoadingPreview), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  // R2 P2-R2-05：footer 判定与工具栏内部换行阈值必须同口径（可用宽度 = 画布宽 - 24）。
+  for (final width in <int>[607, 608, 612, 615, 616]) {
+    testWidgets('P2-R2-05：全屏 ${width}px 进度条衬底与底部工具栏零几何重叠', (tester) async {
+      await _viewport(tester, Size(width.toDouble(), 320));
+      await tester.tap(find.byTooltip('全屏'));
+      await tester.pumpAndSettle();
+
+      final seekRect = tester.getRect(_key('player_fullscreen_seek_scrim'));
+      final toolbarRect = tester.getRect(
+        _key('player_fullscreen_bottom_scrim'),
+      );
+      expect(
+        seekRect.bottom,
+        lessThanOrEqualTo(toolbarRect.top),
+        reason: '${width}px 全屏进度条衬底与底部工具栏必须零几何重叠',
+      );
+      if (width < 616) {
+        expect(
+          toolbarRect.height,
+          greaterThan(52),
+          reason: '${width}px 工具栏可用宽度不足 592，必须判定为双行',
+        );
+      } else {
+        expect(
+          toolbarRect.height,
+          lessThanOrEqualTo(52),
+          reason: '${width}px 工具栏可用宽度恰为 592，必须判定为单行',
+        );
+      }
+      expect(find.byTooltip('退出全屏'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   test('无媒体不能切换伪造轨或外部地址', () async {
     final player = AppPlayerController(enableNativePlayer: false);

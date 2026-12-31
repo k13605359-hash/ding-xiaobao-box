@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ding_xiaobao_box/core/constants/app_meta.dart';
 import 'package:ding_xiaobao_box/core/network/proxy_config.dart';
 import 'package:ding_xiaobao_box/core/network/safe_http_client.dart';
 import 'package:ding_xiaobao_box/services/settings_service.dart';
@@ -28,6 +29,8 @@ const _releasePage =
     'https://github.com/k13605359-hash/ding-xiaobao-box/releases/tag/v1.2.1';
 const _apiUrl =
     'https://api.github.com/repos/k13605359-hash/ding-xiaobao-box/releases/latest';
+const _sumsUrlV2 =
+    'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.1/SHA256SUMS-v2.txt';
 
 List<int> _fakePeBytes([int extraLen = 64]) => <int>[
   0x4D, 0x5A, 0x90, 0x00, // MZ header
@@ -88,6 +91,35 @@ String _releaseApiJson({
   });
 }
 
+UpdateReleaseInfo _withReleaseFields(
+  UpdateReleaseInfo base, {
+  String? version,
+  String? recommendedAssetName,
+  String? recommendedAssetUrl,
+  int? recommendedAssetSize,
+  String? recommendedAssetSha256,
+  bool clearSha256 = false,
+  String? checksumAssetUrl,
+  bool clearChecksumUrl = false,
+}) {
+  return UpdateReleaseInfo(
+    version: version ?? base.version,
+    tagName: base.tagName,
+    title: base.title,
+    notes: base.notes,
+    releasePageUrl: base.releasePageUrl,
+    recommendedAssetName: recommendedAssetName ?? base.recommendedAssetName,
+    recommendedAssetUrl: recommendedAssetUrl ?? base.recommendedAssetUrl,
+    recommendedAssetSize: recommendedAssetSize ?? base.recommendedAssetSize,
+    recommendedAssetSha256: clearSha256
+        ? null
+        : (recommendedAssetSha256 ?? base.recommendedAssetSha256),
+    checksumAssetUrl: clearChecksumUrl
+        ? null
+        : (checksumAssetUrl ?? base.checksumAssetUrl),
+  );
+}
+
 void main() {
   final publicIp = [InternetAddress('140.82.121.6')];
   final lanIp = [InternetAddress('192.168.1.25')];
@@ -99,7 +131,10 @@ void main() {
     NetworkProxyRuntime.apply(
       const NetworkProxySettings(mode: NetworkProxyMode.off),
     );
-    SharedPreferences.setMockInitialValues({});
+    // 显式写入代理模式：防止任何 settings.load() 用空存储把 NetworkProxyRuntime 覆写回 system。
+    SharedPreferences.setMockInitialValues({
+      AppMeta.proxyModePrefsKey: NetworkProxyMode.off.name,
+    });
   });
 
   tearDown(() {
@@ -2503,6 +2538,817 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('Codex R2 P1-R2-01 · 全链路更新目标一致性（6 字段严格比对）', () {
+    test('isSameReleaseTarget 严格比对版本/文件名/下载地址/体积/清单地址/归一化摘要', () {
+      final base = _windowsRelease();
+      expect(UpdateService.isSameReleaseTarget(base, _windowsRelease()), isTrue);
+
+      expect(
+        UpdateService.isSameReleaseTarget(
+          base,
+          _withReleaseFields(base, recommendedAssetSize: 999),
+        ),
+        isFalse,
+        reason: '仅官方体积变化必须判定为不同目标',
+      );
+      expect(
+        UpdateService.isSameReleaseTarget(
+          base,
+          _withReleaseFields(
+            base,
+            recommendedAssetUrl:
+                'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.1/DingXiaoBaoBox-v1.2.1-windows-x64-setup-mirror.exe',
+          ),
+        ),
+        isFalse,
+        reason: '仅下载地址变化必须判定为不同目标',
+      );
+
+      final baseWithSums = _withReleaseFields(base, checksumAssetUrl: _sumsUrl);
+      expect(
+        UpdateService.isSameReleaseTarget(
+          baseWithSums,
+          _withReleaseFields(baseWithSums, clearSha256: true),
+        ),
+        isFalse,
+        reason: '直接摘要消失（回退校验清单）必须判定为不同目标',
+      );
+
+      final baseNoDigest = _withReleaseFields(
+        base,
+        clearSha256: true,
+        checksumAssetUrl: _sumsUrl,
+      );
+      expect(
+        UpdateService.isSameReleaseTarget(
+          baseNoDigest,
+          _withReleaseFields(baseNoDigest, checksumAssetUrl: _sumsUrlV2),
+        ),
+        isFalse,
+        reason: '仅校验清单地址变化必须判定为不同目标',
+      );
+
+      expect(
+        UpdateService.isSameReleaseTarget(
+          base,
+          _withReleaseFields(base, version: '1.2.2'),
+        ),
+        isFalse,
+      );
+      expect(
+        UpdateService.isSameReleaseTarget(
+          base,
+          _withReleaseFields(base, recommendedAssetSha256: _shaB),
+        ),
+        isFalse,
+      );
+    });
+
+    Future<void> expectStalePackageRejected({
+      required UpdateReleaseInfo oldRelease,
+      required UpdateReleaseInfo newRelease,
+      String? checksumsText,
+    }) async {
+      var downloadCount = 0;
+      var installCount = 0;
+      final installer = _SnapshotInstaller(
+        platform: UpdatePlatform.windows,
+        checksumsText: checksumsText,
+        onDownload: (release) async {
+          downloadCount += 1;
+          if (downloadCount > 1) {
+            throw UpdateInstallException('模拟重新下载失败');
+          }
+          return VerifiedUpdatePackage(
+            version: release.version,
+            filePath: 'C:\\fake\\${release.recommendedAssetName}',
+            fileName: release.recommendedAssetName!,
+            fileSize: release.recommendedAssetSize ?? 0,
+            sha256: release.recommendedAssetSha256 ?? _shaA,
+            platform: UpdatePlatform.windows,
+            releaseSnapshot: release,
+          );
+        },
+        onInstall: (_) async {
+          installCount += 1;
+          return UpdateLaunchResult.launched;
+        },
+      );
+      final service = UpdateService(
+        installer: installer,
+        currentVersion: '1.2.0',
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+      );
+      addTearDown(service.dispose);
+
+      expect(await service.startInAppUpdate(release: oldRelease), isTrue);
+      expect(downloadCount, 1);
+      expect(installCount, 1);
+
+      // 官方元数据仅单字段变化：旧包必须立即失效，绝不允许静默复用安装。
+      expect(await service.startInAppUpdate(release: newRelease), isFalse);
+      expect(downloadCount, 2, reason: '旧包失效后必须重新下载');
+      expect(installCount, 1, reason: '旧包绝不得被复用安装');
+    }
+
+    test('仅官方体积变化：旧包立即失效且不得复用安装', () async {
+      final oldRelease = _windowsRelease();
+      await expectStalePackageRejected(
+        oldRelease: oldRelease,
+        newRelease: _withReleaseFields(
+          oldRelease,
+          recommendedAssetSize: oldRelease.recommendedAssetSize! + 1,
+        ),
+      );
+    });
+
+    test('仅下载地址变化：旧包立即失效且不得复用安装', () async {
+      final oldRelease = _windowsRelease();
+      await expectStalePackageRejected(
+        oldRelease: oldRelease,
+        newRelease: _withReleaseFields(
+          oldRelease,
+          recommendedAssetUrl:
+              'https://github.com/k13605359-hash/ding-xiaobao-box/releases/download/v1.2.1/DingXiaoBaoBox-v1.2.1-windows-x64-setup-mirror.exe',
+        ),
+      );
+    });
+
+    test('直接摘要消失并回退校验清单：旧包立即失效且不得复用安装', () async {
+      final oldRelease = _withReleaseFields(
+        _windowsRelease(),
+        checksumAssetUrl: _sumsUrl,
+      );
+      await expectStalePackageRejected(
+        oldRelease: oldRelease,
+        newRelease: _withReleaseFields(oldRelease, clearSha256: true),
+        checksumsText:
+            '$_shaA  DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe\n',
+      );
+    });
+
+    test('仅校验清单地址变化：旧包立即失效且不得复用安装', () async {
+      final oldRelease = _withReleaseFields(
+        _windowsRelease(),
+        clearSha256: true,
+        checksumAssetUrl: _sumsUrl,
+      );
+      await expectStalePackageRejected(
+        oldRelease: oldRelease,
+        newRelease: _withReleaseFields(
+          oldRelease,
+          checksumAssetUrl: _sumsUrlV2,
+        ),
+        checksumsText:
+            '$_shaA  DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe\n',
+      );
+    });
+
+    test('最终复验期间官方换包：beforeLaunchCheck 拦截，绝不启动安装', () async {
+      var downloadCount = 0;
+      var installCount = 0;
+      var swapped = false;
+      late UpdateService service;
+      final installer = _SnapshotInstaller(
+        platform: UpdatePlatform.windows,
+        onDownload: (release) async {
+          downloadCount += 1;
+          return VerifiedUpdatePackage(
+            version: release.version,
+            filePath: 'C:\\fake\\${release.recommendedAssetName}',
+            fileName: release.recommendedAssetName!,
+            fileSize: release.recommendedAssetSize ?? 0,
+            sha256: release.recommendedAssetSha256 ?? _shaA,
+            platform: UpdatePlatform.windows,
+            releaseSnapshot: release,
+          );
+        },
+        onInstall: (_) async {
+          installCount += 1;
+          return UpdateLaunchResult.launched;
+        },
+        onBeforeLaunchCheck: () async {
+          if (swapped) return;
+          swapped = true;
+          await service.checkForUpdates(manual: true);
+        },
+      );
+      service = UpdateService(
+        httpClient: SafeHttpClient(
+          dnsLookup: (_) async => publicIp,
+          httpClientFactory: () => _RoutingStubHttpClient(
+            (_) => _DownloadStubResponse(
+              statusCode: 200,
+              chunks: [utf8.encode(_releaseApiJson(size: 999))],
+            ),
+          ),
+        ),
+        installer: installer,
+        currentVersion: '1.2.0',
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+      );
+      addTearDown(service.dispose);
+
+      expect(await service.startInAppUpdate(release: _windowsRelease()), isFalse);
+      expect(swapped, isTrue, reason: '最终复验前官方元数据已换包');
+      expect(downloadCount, 1);
+      expect(installCount, 0, reason: '最终复验发现换包后绝不得启动安装');
+      expect(service.availableUpdate?.recommendedAssetSize, 999);
+    });
+
+    testWidgets('弹窗重查仅官方体积变化时同步刷新为最新 release', (tester) async {
+      final installer = _FakeDialogInstaller(
+        platform: UpdatePlatform.windows,
+        onDownload: (release, cancelToken, onProgress, onVerifying) async =>
+            throw UpdateInstallException('模拟下载失败'),
+        onInstall: (_) async => UpdateLaunchResult.launched,
+      );
+      final service = UpdateService(
+        httpClient: SafeHttpClient(
+          dnsLookup: (_) async => publicIp,
+          httpClientFactory: () => _RoutingStubHttpClient(
+            (_) => _DownloadStubResponse(
+              statusCode: 200,
+              chunks: [utf8.encode(_releaseApiJson(size: 999))],
+            ),
+          ),
+        ),
+        installer: installer,
+        currentVersion: '1.2.0',
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+      );
+      addTearDown(service.dispose);
+      final settings = AppSettingsController();
+      await settings.load();
+      addTearDown(settings.dispose);
+      final oldRelease = _windowsRelease();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => FilledButton(
+                onPressed: () => UpdateDialog.show(
+                  context,
+                  currentVersion: '1.2.0',
+                  release: oldRelease,
+                  settingsController: settings,
+                  updateService: service,
+                ),
+                child: const Text('打开更新'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开更新'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('update_in_app_action')));
+      await tester.pumpAndSettle();
+      final recheckButton = tester.widget<TextButton>(
+        find.byKey(const ValueKey('update_recheck_button')),
+      );
+      expect(recheckButton.onPressed, isNotNull);
+      recheckButton.onPressed!();
+      await tester.runAsync(() async {
+        for (var i = 0; i < 100 && service.checking; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+      });
+      await tester.pumpAndSettle();
+
+      final dialog = tester.widget<UpdateDialog>(find.byType(UpdateDialog));
+      expect(dialog.release.recommendedAssetSize, 999);
+      expect(dialog.release.version, oldRelease.version);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Codex R2 P1-R2-02 · 官方响应编码裁决与解析严格化', () {
+    test('合法 gzip 压缩的官方元数据被正确解压，且请求头显式声明 identity', () async {
+      final body = _releaseApiJson();
+      final gz = gzip.encode(utf8.encode(body));
+      final client = _RoutingStubHttpClient(
+        (_) => _DownloadStubResponse(
+          statusCode: 200,
+          chunks: [gz],
+          headersMap: {'content-encoding': 'gzip'},
+          contentLengthOverride: gz.length,
+        ),
+      );
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => client,
+      );
+
+      final text = await installer.downloadTrustedText(
+        _apiUrl,
+        cancelToken: UpdateCancelToken(),
+        maxBytes: 256 * 1024,
+        extraAllowedHosts: const {'api.github.com'},
+      );
+      expect(text, body);
+      expect(client.requests, hasLength(1));
+      expect(
+        client.requests.single.headers.value(HttpHeaders.acceptEncodingHeader),
+        'identity',
+      );
+    });
+
+    test('gzip 压缩体很小但解压后超过上限时被有界拦截拒绝', () async {
+      final plain = List<int>.filled(256 * 1024 + 1, 0x41);
+      final gz = gzip.encode(plain);
+      expect(gz.length, lessThan(8192), reason: '压缩体本身必须很小');
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 200,
+            chunks: [gz],
+            headersMap: {'content-encoding': 'gzip'},
+            contentLengthOverride: gz.length,
+          ),
+        ),
+      );
+
+      await expectLater(
+        installer.downloadTrustedText(
+          _apiUrl,
+          cancelToken: UpdateCancelToken(),
+          maxBytes: 256 * 1024,
+          extraAllowedHosts: const {'api.github.com'},
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('超过体积安全上限'),
+          ),
+        ),
+      );
+    });
+
+    test('未知压缩编码（br / deflate）被明确拒绝，绝不把压缩体当明文解析', () async {
+      for (final encoding in <String>['br', 'deflate']) {
+        final installer = UpdateInstaller(
+          dnsLookup: (_) async => publicIp,
+          httpClientFactory: () => _RoutingStubHttpClient(
+            (_) => _DownloadStubResponse(
+              statusCode: 200,
+              chunks: [utf8.encode('{}')],
+              headersMap: {'content-encoding': encoding},
+            ),
+          ),
+        );
+        await expectLater(
+          installer.downloadTrustedText(
+            _apiUrl,
+            cancelToken: UpdateCancelToken(),
+            maxBytes: 256 * 1024,
+            extraAllowedHosts: const {'api.github.com'},
+          ),
+          throwsA(
+            predicate<UpdateInstallException>(
+              (e) => e.message.contains('不支持的压缩编码'),
+            ),
+          ),
+          reason: encoding,
+        );
+      }
+    });
+
+    test('非 UTF-8 官方响应体被明确拒绝而非静默容错', () async {
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 200,
+            chunks: [
+              <int>[0xC3, 0x28, 0x41, 0x42],
+            ],
+          ),
+        ),
+      );
+      await expectLater(
+        installer.downloadTrustedText(
+          _apiUrl,
+          cancelToken: UpdateCancelToken(),
+          maxBytes: 256 * 1024,
+          extraAllowedHosts: const {'api.github.com'},
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('解码失败'),
+          ),
+        ),
+      );
+    });
+
+    test('非法 JSON / 非对象根节点 / 缺少有效 tag_name 一律报错，绝不谎报已是最新版', () async {
+      final installer = _FakeDialogInstaller(
+        platform: UpdatePlatform.windows,
+        onDownload: (release, cancelToken, onProgress, onVerifying) async =>
+            throw UpdateInstallException('模拟下载失败'),
+        onInstall: (_) async => UpdateLaunchResult.launched,
+      );
+      for (final body in <String>[
+        '这不是 JSON',
+        '[]',
+        '{"draft":false,"prerelease":false}',
+        '{"tag_name":"   ","draft":false,"prerelease":false}',
+      ]) {
+        final service = UpdateService(
+          httpClient: SafeHttpClient(
+            dnsLookup: (_) async => publicIp,
+            httpClientFactory: () => _RoutingStubHttpClient(
+              (_) => _DownloadStubResponse(
+                statusCode: 200,
+                chunks: [utf8.encode(body)],
+              ),
+            ),
+          ),
+          installer: installer,
+          currentVersion: '1.2.0',
+          preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+        );
+        final res = await service.checkForUpdates(manual: true);
+        expect(res.status, UpdateCheckStatus.error, reason: body);
+        expect(res.message, isNot(contains('当前已是最新版本')), reason: body);
+        expect(service.availableUpdate, isNull, reason: body);
+        expect(
+          service.lastStatusMessage,
+          isNot(contains('当前已是最新版本')),
+          reason: body,
+        );
+        service.dispose();
+      }
+    });
+
+    test('合法 Release 对象明确 draft / prerelease 时才视为无可用更新', () async {
+      final installer = _FakeDialogInstaller(
+        platform: UpdatePlatform.windows,
+        onDownload: (release, cancelToken, onProgress, onVerifying) async =>
+            throw UpdateInstallException('模拟下载失败'),
+        onInstall: (_) async => UpdateLaunchResult.launched,
+      );
+      for (final flag in <String>['draft', 'prerelease']) {
+        final body = jsonEncode(<String, Object?>{
+          'tag_name': 'v1.2.1',
+          'name': 'v1.2.1',
+          'draft': flag == 'draft',
+          'prerelease': flag == 'prerelease',
+          'html_url': _releasePage,
+          'body': 'Codex 回归测试',
+          'assets': <Object?>[],
+        });
+        final service = UpdateService(
+          httpClient: SafeHttpClient(
+            dnsLookup: (_) async => publicIp,
+            httpClientFactory: () => _RoutingStubHttpClient(
+              (_) => _DownloadStubResponse(
+                statusCode: 200,
+                chunks: [utf8.encode(body)],
+              ),
+            ),
+          ),
+          installer: installer,
+          currentVersion: '1.2.0',
+          preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+        );
+        final res = await service.checkForUpdates(manual: true);
+        expect(res.status, UpdateCheckStatus.upToDate, reason: flag);
+        expect(res.message, contains('当前已是最新版本'), reason: flag);
+        service.dispose();
+      }
+    });
+
+    test('解析失败绝不清空已有可用更新、绝不写自动检查冷却时间', () async {
+      final installer = _FakeDialogInstaller(
+        platform: UpdatePlatform.windows,
+        onDownload: (release, cancelToken, onProgress, onVerifying) async =>
+            throw UpdateInstallException('模拟下载失败'),
+        onInstall: (_) async => UpdateLaunchResult.launched,
+      );
+      var body = _releaseApiJson();
+      final service = UpdateService(
+        httpClient: SafeHttpClient(
+          dnsLookup: (_) async => publicIp,
+          httpClientFactory: () => _RoutingStubHttpClient(
+            (_) => _DownloadStubResponse(
+              statusCode: 200,
+              chunks: [utf8.encode(body)],
+            ),
+          ),
+        ),
+        installer: installer,
+        currentVersion: '1.2.0',
+        preferredAssetSuffixOverride: 'windows-x64-setup.exe',
+      );
+      addTearDown(service.dispose);
+      final settings = AppSettingsController();
+      await settings.load();
+      addTearDown(settings.dispose);
+
+      final first = await service.checkForUpdates(
+        manual: true,
+        settings: settings,
+      );
+      expect(first.status, UpdateCheckStatus.updateAvailable);
+      expect(service.availableUpdate?.version, '1.2.1');
+      final cooldownMs = settings.lastUpdateCheckMs;
+      expect(cooldownMs, greaterThan(0));
+
+      body = '{"tag_name": ';
+      final second = await service.checkForUpdates(
+        manual: true,
+        settings: settings,
+      );
+      expect(second.status, UpdateCheckStatus.error);
+      expect(second.message, isNot(contains('当前已是最新版本')));
+      expect(
+        service.availableUpdate?.version,
+        '1.2.1',
+        reason: '解析失败绝不清空已有可用更新',
+      );
+      expect(
+        settings.lastUpdateCheckMs,
+        cooldownMs,
+        reason: '解析失败绝不写自动检查冷却时间',
+      );
+      expect(service.lastStatusMessage, isNot(contains('当前已是最新版本')));
+    });
+  });
+
+  group('Codex R2 P1-R2-03 / P2-R2-01 / P2-R2-03 · 安装清理边界、回退目录守卫与打开 .part 预算', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('dxb_r2_guard_');
+    });
+
+    tearDown(() async {
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('越界安装包路径（含相对穿越）一律拒绝启动，且绝不触碰缓存目录外的真实文件', () async {
+      final outsideDir = await Directory.systemTemp.createTemp('dxb_r2_outside_');
+      addTearDown(() async {
+        if (outsideDir.existsSync()) {
+          await outsideDir.delete(recursive: true);
+        }
+      });
+      final originalBytes = _fakePeBytes(48);
+      final outsideFile = File(
+        '${outsideDir.path}${Platform.pathSeparator}'
+        'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+      );
+      outsideFile.writeAsBytesSync(originalBytes);
+
+      var launchCount = 0;
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 200,
+            chunks: [originalBytes],
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        windowsLauncher: (_, __) async => launchCount += 1,
+        appExiter: () async {},
+        platformOverride: UpdatePlatform.windows,
+        windowsTargetResolver: () =>
+            const WindowsInstallTarget(installDir: r'D:\MyApp', isPortable: false),
+      );
+
+      final paths = <String>[
+        outsideFile.path,
+        '${tempDir.path}${Platform.pathSeparator}..'
+            '${Platform.pathSeparator}${outsideDir.path.split(Platform.pathSeparator).last}'
+            '${Platform.pathSeparator}${outsideFile.uri.pathSegments.last}',
+      ];
+
+      for (final rawPath in paths) {
+        final pkg = VerifiedUpdatePackage(
+          version: '1.2.1',
+          filePath: rawPath,
+          fileName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+          fileSize: originalBytes.length,
+          sha256: _shaA,
+          platform: UpdatePlatform.windows,
+        );
+        await expectLater(
+          installer.installVerifiedPackage(pkg),
+          throwsA(
+            predicate<UpdateInstallException>(
+              (e) => e.message.contains('复验失败'),
+            ),
+          ),
+          reason: rawPath,
+        );
+      }
+
+      expect(launchCount, 0, reason: '越界路径绝不得启动安装器');
+      expect(outsideFile.existsSync(), isTrue, reason: '越界文件绝不得被删除');
+      expect(outsideFile.readAsBytesSync(), originalBytes);
+    });
+
+    test('回退用户目录但环境变量缺失时拒绝启动：绝不省略 /DIR 静默安装，且不误删合规包', () async {
+      final payload = _fakePeBytes(32);
+      var launchCount = 0;
+      var exitCount = 0;
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(statusCode: 200, chunks: [payload]),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        windowsLauncher: (_, __) async => launchCount += 1,
+        appExiter: () async => exitCount += 1,
+        platformOverride: UpdatePlatform.windows,
+        windowsTargetResolver: () =>
+            const WindowsInstallTarget(installDir: null, isPortable: false),
+        windowsEnvironmentOverride: const <String, String>{},
+      );
+      final release = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'test',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+        recommendedAssetSize: payload.length,
+        recommendedAssetSha256: _shaA,
+      );
+      final pkg = await installer.downloadAndVerify(
+        release: release,
+        expectedSha256: _shaA,
+        cancelToken: UpdateCancelToken(),
+      );
+
+      await expectLater(
+        installer.installVerifiedPackage(pkg),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('无法确定当前用户可写安装目录'),
+          ),
+        ),
+      );
+      expect(launchCount, 0, reason: '绝不省略 /DIR 启动 Inno Setup');
+      expect(exitCount, 0);
+      expect(File(pkg.filePath).existsSync(), isTrue, reason: '合规包不得被误删');
+    });
+
+    test('打开 .part 期间超出剩余总预算：立即关闭句柄并抛超时异常', () async {
+      final payload = _fakePeBytes(32);
+      final raf = _FakeRandomAccessFile(onWrite: (_) async {});
+      var now = DateTime.utc(2026, 1, 1, 12);
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(statusCode: 200, chunks: [payload]),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        platformOverride: UpdatePlatform.windows,
+        clock: () => now,
+        partFileOpener: (_) async {
+          now = now.add(const Duration(minutes: 11));
+          return raf;
+        },
+      );
+      final release = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'test',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+        recommendedAssetSize: payload.length,
+        recommendedAssetSha256: _shaA,
+      );
+
+      await expectLater(
+        installer.downloadAndVerify(
+          release: release,
+          expectedSha256: _shaA,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('下载总耗时超出限制'),
+          ),
+        ),
+      );
+      expect(raf.closeCount, 1, reason: '已打开的 raf 必须被立刻关闭');
+      expect(tempDir.listSync(), isEmpty);
+    });
+
+    test('打开 .part 期间被取消：立即关闭句柄并抛取消异常', () async {
+      final payload = _fakePeBytes(32);
+      final raf = _FakeRandomAccessFile(onWrite: (_) async {});
+      final token = UpdateCancelToken();
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(statusCode: 200, chunks: [payload]),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        sha256Calculator: (_) async => _shaA,
+        platformOverride: UpdatePlatform.windows,
+        partFileOpener: (_) async {
+          token.cancel();
+          return raf;
+        },
+      );
+      final release = UpdateReleaseInfo(
+        version: '1.2.1',
+        tagName: 'v1.2.1',
+        title: 'v1.2.1',
+        notes: 'test',
+        releasePageUrl: _releasePage,
+        recommendedAssetName: 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe',
+        recommendedAssetUrl: _winUrl,
+        recommendedAssetSize: payload.length,
+        recommendedAssetSha256: _shaA,
+      );
+
+      await expectLater(
+        installer.downloadAndVerify(
+          release: release,
+          expectedSha256: _shaA,
+          cancelToken: token,
+        ),
+        throwsA(predicate<UpdateInstallException>((e) => e.cancelled)),
+      );
+      expect(raf.closeCount, 1, reason: '已打开的 raf 必须被立刻关闭');
+      expect(tempDir.listSync(), isEmpty);
+    });
+  });
+}
+
+/// 记录下载时目标快照的测试安装器：用于验证全链路目标一致性与最终复验拦截。
+class _SnapshotInstaller extends UpdateInstaller {
+  _SnapshotInstaller({
+    required UpdatePlatform platform,
+    required this.onDownload,
+    required this.onInstall,
+    this.checksumsText,
+    this.onBeforeLaunchCheck,
+  }) : super(platformOverride: platform);
+
+  final Future<VerifiedUpdatePackage> Function(UpdateReleaseInfo release)
+  onDownload;
+  final Future<UpdateLaunchResult> Function(VerifiedUpdatePackage pkg)
+  onInstall;
+  final String? checksumsText;
+  final Future<void> Function()? onBeforeLaunchCheck;
+
+  @override
+  Future<String> downloadTrustedText(
+    String rawUrl, {
+    required UpdateCancelToken cancelToken,
+    int maxBytes = UpdateInstaller.maxChecksumsTextBytes,
+    Duration timeout = UpdateInstaller.checksumDownloadTimeout,
+    Map<String, String> headers = const {},
+    Set<String> extraAllowedHosts = const {},
+  }) async {
+    final text = checksumsText;
+    if (text == null) {
+      throw UpdateInstallException('模拟官方校验清单不可用');
+    }
+    return text;
+  }
+
+  @override
+  Future<VerifiedUpdatePackage> downloadAndVerify({
+    required UpdateReleaseInfo release,
+    required String expectedSha256,
+    required UpdateCancelToken cancelToken,
+    UpdateProgressCallback? onProgress,
+    VoidCallback? onVerifying,
+  }) => onDownload(release);
+
+  @override
+  Future<UpdateLaunchResult> installVerifiedPackage(
+    VerifiedUpdatePackage pkg, {
+    Future<void> Function()? onBeforeAppExit,
+    bool Function()? beforeLaunchCheck,
+  }) async {
+    await onBeforeLaunchCheck?.call();
+    if (beforeLaunchCheck?.call() == false) {
+      throw UpdateInstallException(
+        '更新目标已变化，安装包已失效，请重新检查更新。',
+        staleTarget: true,
+      );
+    }
+    return onInstall(pkg);
+  }
 }
 
 class _FakeDialogInstaller extends UpdateInstaller {

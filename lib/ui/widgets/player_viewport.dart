@@ -81,6 +81,10 @@ class PlayerViewport extends StatefulWidget {
 class _PlayerViewportState extends State<PlayerViewport> {
   static const double _singleRowWidth = 592;
 
+  /// 全屏底部工具栏外层 left/right 8 + 深色衬底 horizontal 4 的合计水平内缩。
+  /// 必须与 `_toolbar` 内 `LayoutBuilder` 实际拿到的可用宽度口径严格一致。
+  static const double _fullscreenToolbarHorizontalInset = 24.0;
+
   // media_kit 全屏是另一条路由。普通/全屏共用状态，通过 controls 构建同一套画面控件。
   final _surface = ValueNotifier<int>(0);
   Timer? _hideTimer;
@@ -1441,10 +1445,11 @@ class _PlayerViewportState extends State<PlayerViewport> {
         final active = player.hasActiveMedia;
         return LayoutBuilder(
           builder: (context, canvas) {
+            // 双行工具栏占位：与底部工具栏内部 LayoutBuilder 的换行阈值严格同口径。
             final footer = fullscreen
                 ? (canvas.maxWidth -
                               MediaQuery.paddingOf(context).horizontal -
-                              16 <
+                              _fullscreenToolbarHorizontalInset <
                           _singleRowWidth
                       ? 96.0
                       : 52.0)

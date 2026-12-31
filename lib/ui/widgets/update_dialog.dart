@@ -153,14 +153,11 @@ class _UpdateDialogState extends State<UpdateDialog>
     if (res.status == UpdateCheckStatus.updateAvailable &&
         res.release != null) {
       final latest = res.release!;
-      String? normalizedSha(UpdateReleaseInfo release) =>
-          release.recommendedAssetSha256?.trim().toLowerCase();
-      final changed =
-          latest.version != widget.release.version ||
-          latest.recommendedAssetName != widget.release.recommendedAssetName ||
-          latest.recommendedAssetUrl != widget.release.recommendedAssetUrl ||
-          normalizedSha(latest) != normalizedSha(widget.release) ||
-          latest.checksumAssetUrl != widget.release.checksumAssetUrl;
+      // 全链路唯一的目标一致性判定（严格比对含官方体积在内的全部 6 项字段）。
+      final changed = !UpdateService.isSameReleaseTarget(
+        widget.release,
+        latest,
+      );
       if (changed) {
         Navigator.of(context).pop();
         await UpdateDialog.show(

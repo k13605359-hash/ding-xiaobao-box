@@ -355,7 +355,9 @@ class UpdateService extends ChangeNotifier {
     return UpdateInstaller.isValidSha256Hex(raw) ? raw : null;
   }
 
-  static bool _sameReleaseTarget(UpdateReleaseInfo a, UpdateReleaseInfo b) {
+  /// 全链路唯一的更新目标一致性判定：严格比对版本、推荐文件名、推荐下载地址、
+  /// 官方体积、校验清单地址与归一化后的官方摘要共 6 项字段。
+  static bool isSameReleaseTarget(UpdateReleaseInfo a, UpdateReleaseInfo b) {
     if (a.version != b.version ||
         a.recommendedAssetName != b.recommendedAssetName ||
         a.recommendedAssetUrl != b.recommendedAssetUrl ||
@@ -373,6 +375,16 @@ class UpdateService extends ChangeNotifier {
     if (pkg.platform != _installer.currentPlatform ||
         pkg.version != release.version ||
         pkg.fileName != release.recommendedAssetName) {
+      return false;
+    }
+    // 下载时锁定的完整目标快照必须与当前最新元数据逐字段一致：
+    // 即便最新元数据没有直接 digest，只要体积 / 地址 / 校验清单地址或直接摘要有无发生变化，旧包一律失效。
+    final snapshot = pkg.releaseSnapshot;
+    if (snapshot != null && !isSameReleaseTarget(snapshot, release)) {
+      return false;
+    }
+    if (release.recommendedAssetSize != null &&
+        pkg.fileSize != release.recommendedAssetSize) {
       return false;
     }
     final expectedSha = _normalizedReleaseSha256(release);
@@ -505,6 +517,14 @@ class UpdateService extends ChangeNotifier {
         currentVersion: currentVersion,
         message: _lastStatusMessage!,
       );
+    } on FormatException {
+      // 官方响应畸形：绝不置权威标记、绝不清空已有更新、绝不写自动检查冷却、绝不谎报「已是最新版」。
+      _lastStatusMessage = '检查更新失败：官方响应格式异常，请稍后重试。';
+      return UpdateCheckResult(
+        status: UpdateCheckStatus.error,
+        currentVersion: currentVersion,
+        message: _lastStatusMessage!,
+      );
     } on SafeHttpException catch (e) {
       if (e.statusCode == 404) {
         if (!manual && settings != null) {
@@ -598,7 +618,7 @@ class UpdateService extends ChangeNotifier {
     }
     if (_hasAuthoritativeUpdateCheck &&
         (_availableUpdate == null ||
-            !_sameReleaseTarget(_availableUpdate!, target))) {
+            !isSameReleaseTarget(_availableUpdate!, target))) {
       _verifiedPackage = null;
       _setInstallState(UpdateInstallState.idle);
       return false;
@@ -702,7 +722,7 @@ class UpdateService extends ChangeNotifier {
       // 下载完成后同时复核版本、文件名与摘要；撤回、换包或同版本改摘要均不得安装。
       final available = _availableUpdate;
       if (available == null ||
-          !_sameReleaseTarget(available, target) ||
+          !isSameReleaseTarget(available, target) ||
           !_packageMatchesRelease(verified, target) ||
           !_packageMatchesRelease(verified, available)) {
         _verifiedPackage = null;
@@ -973,17 +993,22 @@ class UpdateService extends ChangeNotifier {
     final Object? decoded;
     try {
       decoded = jsonDecode(rawBody);
-    } catch (_) {
-      return null;
+    } on FormatException {
+      throw const FormatException('官方更新元数据不是合法 JSON。');
     }
-    if (decoded is! Map) return null;
+    if (decoded is! Map) {
+      throw const FormatException('官方更新元数据根节点不是对象。');
+    }
     final map = Map<String, dynamic>.from(decoded);
     if (map['draft'] == true || map['prerelease'] == true) {
+      // 合法 Release 对象明确表示暂无公开正式版，才视为无可用更新。
       return null;
     }
     final tagName = map['tag_name']?.toString().trim() ?? '';
     final version = normalizeVersion(tagName);
-    if (version.isEmpty) return null;
+    if (version.isEmpty) {
+      throw const FormatException('官方更新元数据缺少有效 tag_name。');
+    }
 
     final titleRaw = map['name']?.toString().trim() ?? '';
     final title = titleRaw.isEmpty ? tagName : titleRaw;

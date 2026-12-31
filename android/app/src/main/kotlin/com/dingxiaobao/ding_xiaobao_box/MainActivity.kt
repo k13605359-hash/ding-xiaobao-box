@@ -12,10 +12,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -77,41 +79,48 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                         return@setMethodCallHandler
                     }
+                    val replied = AtomicBoolean(false)
+                    val replyOnce: (String?) -> Unit = { value ->
+                        if (replied.compareAndSet(false, true)) {
+                            runOnUiThread {
+                                if (isDestroyed || isFinishing) {
+                                    return@runOnUiThread
+                                }
+                                try {
+                                    result.success(value)
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    }
+                    val pendingRef = AtomicReference<PendingHashTask?>(null)
+                    val futureTask = object : FutureTask<Unit>(
+                        Callable<Unit> {
+                            // 单例串行执行器：只允许在这里真正计算摘要，别的调用点必须先排队再执行。
+                            replyOnce(computeSha256Hex(trusted))
+                        },
+                    ) {
+                        override fun done() {
+                            // 无论计算成功、抛异常还是被取消（含排队中尚未开始就被取消），
+                            // 都必须精确摘除自己这一条；用 remove(key, value) 避免误删同 taskId 下后到的排队任务。
+                            val running = pendingRef.get()
+                            if (running != null) {
+                                activeHashTasks.remove(taskId, running)
+                            }
+                            if (isCancelled) {
+                                replyOnce(null)
+                            }
+                        }
+                    }
+                    val pending = PendingHashTask(futureTask, replyOnce)
+                    pendingRef.set(pending)
+                    // 必须先完成登记再交给执行器：done() 只可能在登记之后触发，绝无登记前完成的窗口。
+                    activeHashTasks[taskId] = pending
                     try {
-                        val replied = AtomicBoolean(false)
-                        val replyOnce: (String?) -> Unit = { value ->
-                            if (replied.compareAndSet(false, true)) {
-                                runOnUiThread {
-                                    if (isDestroyed || isFinishing) {
-                                        return@runOnUiThread
-                                    }
-                                    try {
-                                        result.success(value)
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                            }
-                        }
-                        val taskRef = AtomicReference<PendingHashTask?>()
-                        val future = hashExecutor.submit {
-                            try {
-                                val digestHex = computeSha256Hex(trusted)
-                                replyOnce(digestHex)
-                            } finally {
-                                taskRef.get()?.let { running ->
-                                    activeHashTasks.remove(taskId, running)
-                                }
-                            }
-                        }
-                        val pending = PendingHashTask(future, replyOnce)
-                        taskRef.set(pending)
-                        activeHashTasks[taskId] = pending
-                        // 极短任务可能在登记前完成，补一次精准清理避免残留。
-                        if (future.isDone) {
-                            activeHashTasks.remove(taskId, pending)
-                        }
+                        hashExecutor.execute(futureTask)
                     } catch (_: RejectedExecutionException) {
-                        result.success(null)
+                        activeHashTasks.remove(taskId, pending)
+                        replyOnce(null)
                     }
                 }
 

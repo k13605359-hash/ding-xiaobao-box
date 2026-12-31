@@ -118,6 +118,8 @@ class _BrowsePageState extends State<BrowsePage> {
   Map<BrowseChannel, List<VodSummary>> _channelShelves = const {};
   bool _shelvesLoading = false;
   bool _shelvesForceRefreshing = false;
+  // 强制刷新在途期间若货架可见性发生变化（如重新开启隐藏货架），须在刷新收尾后补载一次。
+  bool _shelvesPendingVisibilitySync = false;
   int _shelfSeq = 0;
   String? _shelvesLoadedSourceKey;
 
@@ -367,6 +369,7 @@ class _BrowsePageState extends State<BrowsePage> {
           _channelShelves = const {};
           _shelvesLoading = false;
           _shelvesForceRefreshing = false;
+          _shelvesPendingVisibilitySync = false;
           _shelvesLoadedSourceKey = null;
           _homeTagFilter = null;
           _crossSourceItems = const [];
@@ -392,6 +395,7 @@ class _BrowsePageState extends State<BrowsePage> {
       _shelfSeq += 1;
       _shelvesLoading = false;
       _shelvesForceRefreshing = false;
+      _shelvesPendingVisibilitySync = false;
       _loadCurrentChannel(
         source: active,
         page: 1,
@@ -633,8 +637,12 @@ class _BrowsePageState extends State<BrowsePage> {
     CategoryChannelDirectory directory, {
     required bool forceRefresh,
   }) {
-    // 已完整缓存不代表进行中的强制刷新已完成；关闭底栏等普通调用不得误杀该代次。
-    if (!forceRefresh && _shelvesForceRefreshing) return;
+    // 已完整缓存不代表进行中的强制刷新已完成；关闭底栏等普通调用不得误杀该代次，
+    // 但必须记住「刷新期间货架可见性发生了变化」，由刷新收尾后补载一次。
+    if (!forceRefresh && _shelvesForceRefreshing) {
+      _shelvesPendingVisibilitySync = true;
+      return;
+    }
     final visibleShelves = directory.availableShelves
         .where(
           (g) => !widget.settingsController.isHomeShelfHidden(g.channel.name),
@@ -645,6 +653,8 @@ class _BrowsePageState extends State<BrowsePage> {
         _shelfSeq += 1;
         setState(() => _shelvesLoading = false);
       }
+      _shelvesForceRefreshing = false;
+      _shelvesPendingVisibilitySync = false;
       return;
     }
 
@@ -660,6 +670,8 @@ class _BrowsePageState extends State<BrowsePage> {
         _shelfSeq += 1;
         setState(() => _shelvesLoading = false);
       }
+      _shelvesForceRefreshing = false;
+      _shelvesPendingVisibilitySync = false;
       return;
     }
 
@@ -673,6 +685,8 @@ class _BrowsePageState extends State<BrowsePage> {
         _shelfSeq += 1;
         setState(() => _shelvesLoading = false);
       }
+      _shelvesForceRefreshing = false;
+      _shelvesPendingVisibilitySync = false;
       return;
     }
 
@@ -733,6 +747,20 @@ class _BrowsePageState extends State<BrowsePage> {
       } finally {
         if (forceRefresh && shelfSeq == _shelfSeq) {
           _shelvesForceRefreshing = false;
+          // 强制刷新在途期间货架可见性发生过变化：补载一次新开启的货架。
+          if (_shelvesPendingVisibilitySync) {
+            _shelvesPendingVisibilitySync = false;
+            final latestActive = _activeSource;
+            if (mounted &&
+                latestActive != null &&
+                _directory.hasStructuredChannels) {
+              _maybeLoadHomeShelves(
+                latestActive,
+                _directory,
+                forceRefresh: false,
+              );
+            }
+          }
         }
       }
     }());
@@ -817,6 +845,8 @@ class _BrowsePageState extends State<BrowsePage> {
       _maybeLoadHomeShelves(latestActive, _directory, forceRefresh: false);
     } else if (_shelvesLoading && !_shelvesForceRefreshing) {
       _shelfSeq += 1;
+      _shelvesForceRefreshing = false;
+      _shelvesPendingVisibilitySync = false;
       setState(() => _shelvesLoading = false);
     }
   }

@@ -133,6 +133,7 @@ class VerifiedUpdatePackage {
     required this.fileSize,
     required this.sha256,
     required this.platform,
+    this.releaseSnapshot,
   });
 
   final String version;
@@ -141,6 +142,9 @@ class VerifiedUpdatePackage {
   final int fileSize;
   final String sha256;
   final UpdatePlatform platform;
+
+  /// 下载时锁定的完整更新目标快照（全链路一致性复验用；为空表示旧构造兼容调用）。
+  final UpdateReleaseInfo? releaseSnapshot;
 }
 
 /// Android 原生 MethodChannel 桥接（FileProvider 安装、安装权限检查、MessageDigest SHA-256）。
@@ -224,6 +228,7 @@ class UpdateInstaller {
     Duration? sha256TimeoutOverride,
     UpdatePlatform? platformOverride,
     DateTime Function()? clock,
+    Map<String, String>? windowsEnvironmentOverride,
   }) : _dnsLookup = dnsLookup ?? InternetAddress.lookup,
        _httpClientFactory = httpClientFactory ?? HttpClient.new,
        _socketConnector = socketConnector ?? Socket.startConnect,
@@ -242,7 +247,8 @@ class UpdateInstaller {
            partFileOpener ?? ((file) => file.open(mode: FileMode.write)),
        _sha256TimeoutOverride = sha256TimeoutOverride,
        _platformOverride = platformOverride,
-       _clock = clock ?? DateTime.now;
+       _clock = clock ?? DateTime.now,
+       _windowsEnvironmentOverride = windowsEnvironmentOverride;
 
   static const int maxDownloadBytes = 200 * 1024 * 1024; // 200 MB 硬上限
   static const int maxChecksumsTextBytes = 64 * 1024; // SHA256SUMS.txt 上限 64 KB
@@ -287,6 +293,9 @@ class UpdateInstaller {
   final Duration? _sha256TimeoutOverride;
   final UpdatePlatform? _platformOverride;
   final DateTime Function() _clock;
+
+  /// 仅供测试注入的 Windows 环境变量快照（缺省使用真实 `Platform.environment`）。
+  final Map<String, String>? _windowsEnvironmentOverride;
 
   UpdatePlatform get currentPlatform {
     if (_platformOverride != null) return _platformOverride;
@@ -892,6 +901,9 @@ class UpdateInstaller {
           HttpHeaders.acceptHeader,
           'text/plain, application/octet-stream, */*',
         );
+        // 显式声明 identity：覆盖 Dart HttpClient 默认自动发送的 `Accept-Encoding: gzip`，
+        // 避免服务器回传压缩体后在严格文本通道被误判为解析失败而谎报「已是最新版」。
+        request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
         headers.forEach((key, value) {
           if (key.trim().isNotEmpty && value.isNotEmpty) {
             request.headers.set(key.trim(), value);
@@ -929,17 +941,36 @@ class UpdateInstaller {
           throw UpdateInstallException('官方校验清单超过体积安全上限，已中止。');
         }
 
-        final bytes = await _readResponseBytesBounded(
-          response: response,
-          maxBytes: maxBytes,
-          overallDeadline: overallDeadline,
-          cancelToken: cancelToken,
-        );
-        var text = utf8.decode(bytes, allowMalformed: true);
-        if (text.startsWith('\uFEFF')) {
-          text = text.substring(1);
+        // 严格按响应头裁决传输编码：空/identity 走有界明文读取；gzip 走有界流式解压；
+        // 任何未知编码（br / deflate 等）一律拒绝，绝不把压缩体当明文解析。
+        final contentEncoding =
+            response.headers.value(HttpHeaders.contentEncodingHeader)?.trim().toLowerCase() ?? '';
+        final Uint8List plainBytes;
+        if (contentEncoding.isEmpty || contentEncoding == 'identity') {
+          plainBytes = await _readResponseBytesBounded(
+            response: response,
+            maxBytes: maxBytes,
+            overallDeadline: overallDeadline,
+            cancelToken: cancelToken,
+          );
+        } else if (contentEncoding == 'gzip') {
+          plainBytes = await _readGzipResponseBytesBounded(
+            response: response,
+            maxBytes: maxBytes,
+            overallDeadline: overallDeadline,
+            cancelToken: cancelToken,
+          );
+        } else {
+          throw UpdateInstallException('官方响应使用了不支持的压缩编码，已中止。');
         }
-        return text;
+
+        final String text;
+        try {
+          text = utf8.decode(plainBytes, allowMalformed: false);
+        } on FormatException {
+          throw UpdateInstallException('官方响应内容解码失败。');
+        }
+        return text.startsWith('\uFEFF') ? text.substring(1) : text;
       } on UpdateInstallException {
         rethrow;
       } on TimeoutException {
@@ -1027,6 +1058,7 @@ class UpdateInstaller {
           fileSize: reused,
           sha256: normalizedSha,
           platform: platform,
+          releaseSnapshot: release,
         );
       }
       await _safeDelete(targetFile);
@@ -1109,6 +1141,8 @@ class UpdateInstaller {
           HttpHeaders.acceptHeader,
           'application/octet-stream, */*',
         );
+        // 安装包体积与 SHA-256 必须按官方声明逐字节核验，显式禁用压缩编码。
+        request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
 
         final headerBudget = _minDuration(
           connectTimeout,
@@ -1234,6 +1268,7 @@ class UpdateInstaller {
       fileSize: receivedBytes,
       sha256: normalizedSha,
       platform: platform,
+      releaseSnapshot: release,
     );
   }
 
@@ -1326,17 +1361,35 @@ class UpdateInstaller {
       } catch (_) {}
     }
 
+    // 先锁定缓存根目录的规范路径：后续所有清理动作都必须在该根目录内进行。
+    final rootDir = await resolveUpdatesDirectory();
+    final rootCanonical = rootDir.resolveSymbolicLinksSync();
+
     final String canonicalPath;
     try {
       canonicalPath = await File(pkg.filePath).resolveSymbolicLinks();
     } catch (_) {
-      await _safeDelete(File(pkg.filePath));
+      await _safeDeleteWithinUpdatesDir(pkg.filePath, rootCanonical);
       throw UpdateInstallException('安装前复验失败：安装包路径无效，已自动清理，请重新下载。');
+    }
+
+    // 在打开共享锁或执行任何删除之前立即核验边界：越界或非法文件名一律拒绝启动，
+    // 绝不触碰、更不删除缓存目录外的任何真实文件。
+    final canonicalName = canonicalPath.split(RegExp(r'[/\\]')).last;
+    if (!_pathsEqualForPlatform(File(canonicalPath).parent.path, rootCanonical) ||
+        sanitizeAssetFileName(canonicalName, platform: platform) == null) {
+      throw UpdateInstallException('安装前复验失败：安装包路径越界，已拒绝启动。');
     }
 
     // 目录探测与参数计算必须位于最终复验之前，复验后不再引入额外探测窗口。
     final target = _windowsTargetResolver();
-    final args = buildWindowsInstallerArgs(target);
+    final environment = _windowsEnvironmentOverride;
+    final userInstallDir = resolveWindowsUserInstallDir(environment);
+    if (target.fallbackToUserDir && !_isSafeWindowsInstallDir(userInstallDir)) {
+      // 绝不省略 /DIR 静默安装到未知目录（也不得改动 installer.iss）。
+      throw UpdateInstallException('无法确定当前用户可写安装目录，请改用浏览器手动下载安装。');
+    }
+    final args = buildWindowsInstallerArgs(target, environment: environment);
     RandomAccessFile? lockRaf;
 
     Future<void> releaseLock() async {
@@ -1370,15 +1423,16 @@ class UpdateInstaller {
         expectedSize: pkg.fileSize,
         expectedSha256: pkg.sha256,
         platform: platform,
+        updatesDir: rootDir,
       );
       if (verifiedSize == null) {
         await releaseLock();
-        await _safeDelete(File(canonicalPath));
+        await _safeDeleteWithinUpdatesDir(canonicalPath, rootCanonical);
         throw UpdateInstallException('安装前复验失败：安装包已变动或损坏，已自动删除，请重新下载。');
       }
       if (beforeLaunchCheck?.call() == false) {
         await releaseLock();
-        await _safeDelete(File(canonicalPath));
+        await _safeDeleteWithinUpdatesDir(canonicalPath, rootCanonical);
         throw UpdateInstallException(
           '更新目标已变化，安装包已失效，请重新检查更新。',
           staleTarget: true,
@@ -1397,7 +1451,7 @@ class UpdateInstaller {
       rethrow;
     } catch (_) {
       await releaseLock();
-      await _safeDelete(File(canonicalPath));
+      await _safeDeleteWithinUpdatesDir(canonicalPath, rootCanonical);
       throw UpdateInstallException('安装前复验失败：无法安全读取安装包，已自动清理，请重新下载。');
     } finally {
       await releaseLock();
@@ -1607,6 +1661,106 @@ class UpdateInstaller {
     }
   }
 
+  /// 流式解压官方 gzip 压缩响应：解压后的明文字节与原始压缩输入均设硬上限，
+  /// 解压后一旦超过 [maxBytes] 立即中止，彻底杜绝 zip-bomb 与无限压缩流。
+  Future<Uint8List> _readGzipResponseBytesBounded({
+    required HttpClientResponse response,
+    required int maxBytes,
+    required DateTime overallDeadline,
+    required UpdateCancelToken cancelToken,
+  }) async {
+    final completer = Completer<Uint8List>();
+    final builder = BytesBuilder(copy: false);
+    StreamSubscription<List<int>>? sub;
+    Timer? overallTimer;
+    var rawReceived = 0;
+    var plainReceived = 0;
+    var rawExceeded = false;
+    var finished = false;
+
+    void finishError(Object err) {
+      if (finished) return;
+      finished = true;
+      overallTimer?.cancel();
+      if (sub != null) unawaited(sub.cancel());
+      if (!completer.isCompleted) completer.completeError(err);
+    }
+
+    void onCancel() {
+      finishError(UpdateInstallException('已取消更新下载。', cancelled: true));
+    }
+
+    overallTimer = Timer(_remainingOverall(overallDeadline), () {
+      finishError(UpdateInstallException('读取官方校验清单超时，请稍后重试。'));
+    });
+    cancelToken.addListener(onCancel);
+
+    // 原始压缩输入同样设上限，防止服务器用无限压缩流拖垮内存。
+    final rawBounded = response.transform(
+      StreamTransformer<List<int>, List<int>>.fromHandlers(
+        handleData: (data, sink) {
+          if (rawExceeded) return;
+          rawReceived += data.length;
+          if (rawReceived > maxBytes) {
+            rawExceeded = true;
+            sink.addError(
+              UpdateInstallException('官方校验清单超过体积安全上限，已中止。'),
+            );
+            return;
+          }
+          sink.add(data);
+        },
+      ),
+    );
+
+    sub = rawBounded.transform(gzip.decoder).listen(
+      (chunk) {
+        if (finished) return;
+        if (cancelToken.isCancelled) {
+          onCancel();
+          return;
+        }
+        plainReceived += chunk.length;
+        if (plainReceived > maxBytes) {
+          finishError(
+            UpdateInstallException('官方校验清单超过体积安全上限，已中止。'),
+          );
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object error) {
+        if (rawExceeded) {
+          finishError(
+            UpdateInstallException('官方校验清单超过体积安全上限，已中止。'),
+          );
+          return;
+        }
+        finishError(
+          error is UpdateInstallException
+              ? error
+              : UpdateInstallException('官方响应内容解码失败。'),
+        );
+      },
+      onDone: () {
+        if (finished) return;
+        finished = true;
+        overallTimer?.cancel();
+        if (!completer.isCompleted) {
+          completer.complete(builder.takeBytes());
+        }
+      },
+      cancelOnError: true,
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      cancelToken.removeListener(onCancel);
+      overallTimer.cancel();
+    }
+  }
+
   Future<int> _streamResponseToPartFile({
     required HttpClientResponse response,
     required File partFile,
@@ -1616,12 +1770,31 @@ class UpdateInstaller {
     required UpdateCancelToken cancelToken,
     UpdateProgressCallback? onProgress,
   }) async {
-    final overallLeft = _remainingOverall(overallDeadline);
+    // 打开 .part 前先确认总预算尚未耗尽，避免已超时仍去创建磁盘句柄。
+    _remainingOverall(overallDeadline);
     final RandomAccessFile raf;
     try {
       raf = await _partFileOpener(partFile);
     } catch (_) {
       throw UpdateInstallException('写入安装包失败，请检查磁盘空间。');
+    }
+
+    // 打开 .part 属于异步磁盘 IO（可能被杀毒扫描拖慢），必须支持打开期取消，
+    // 并把这段耗时计入剩余总预算后再启动 overallTimer。
+    if (cancelToken.isCancelled) {
+      try {
+        await raf.close();
+      } catch (_) {}
+      throw UpdateInstallException('已取消更新下载。', cancelled: true);
+    }
+    final Duration overallLeft;
+    try {
+      overallLeft = _remainingOverall(overallDeadline);
+    } on TimeoutException {
+      try {
+        await raf.close();
+      } catch (_) {}
+      throw UpdateInstallException('下载总耗时超出限制，请稍后重试。');
     }
 
     final completer = Completer<int>();
@@ -1963,6 +2136,26 @@ class UpdateInstaller {
       if (file.existsSync()) {
         await file.delete();
       }
+    } catch (_) {}
+  }
+
+  /// 受缓存根目录严格约束的清理：仅当目标真实父目录规范路径与 [rootCanonical] 完全一致，
+  /// 且该路径不是指向目录外的链接时才执行删除；任何越界路径一律不删除。
+  Future<void> _safeDeleteWithinUpdatesDir(
+    String targetPath,
+    String rootCanonical,
+  ) async {
+    if (targetPath.trim().isEmpty || rootCanonical.trim().isEmpty) return;
+    try {
+      final file = File(targetPath);
+      if (!_pathsEqualForPlatform(file.parent.path, rootCanonical)) return;
+      if (!file.existsSync()) return;
+      // 目标本身若是符号链接，解析后必须仍然落在缓存根目录内，否则拒绝删除。
+      final resolved = file.resolveSymbolicLinksSync();
+      if (!_pathsEqualForPlatform(File(resolved).parent.path, rootCanonical)) {
+        return;
+      }
+      await file.delete();
     } catch (_) {}
   }
 
