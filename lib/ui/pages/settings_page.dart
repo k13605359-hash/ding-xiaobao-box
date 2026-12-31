@@ -18,6 +18,7 @@ import '../../services/update_service.dart';
 import '../../services/webdav_service.dart';
 import '../widgets/app_brand_logo.dart';
 import '../widgets/brand_customize_dialog.dart';
+import '../widgets/cinema_widgets.dart';
 import '../widgets/picked_file.dart';
 import '../widgets/player_viewport.dart';
 import '../widgets/update_dialog.dart';
@@ -105,9 +106,9 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _showSnack(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _checkUpdatesNow() async {
@@ -178,8 +179,9 @@ class _SettingsPageState extends State<SettingsPage> {
             FilledButton.icon(
               onPressed: () async {
                 try {
-                  final path =
-                      await widget.backupService.exportToFile(controller.text);
+                  final path = await widget.backupService.exportToFile(
+                    controller.text,
+                  );
                   if (context.mounted) {
                     Navigator.of(context).pop(path);
                   }
@@ -215,8 +217,9 @@ class _SettingsPageState extends State<SettingsPage> {
         return;
       }
       final report = await widget.backupService.importFromBytes(bytes);
-      await widget.playerController
-          .setRate(widget.settingsController.playbackSpeed);
+      await widget.playerController.setRate(
+        widget.settingsController.playbackSpeed,
+      );
       _showSnack(report.summary);
     } catch (e) {
       _showSnack('导入失败：$e');
@@ -246,7 +249,9 @@ class _SettingsPageState extends State<SettingsPage> {
                   alignment: Alignment.centerLeft,
                   child: OutlinedButton.icon(
                     onPressed: () async {
-                      final clip = await Clipboard.getData(Clipboard.kTextPlain);
+                      final clip = await Clipboard.getData(
+                        Clipboard.kTextPlain,
+                      );
                       if (clip?.text != null && clip!.text!.isNotEmpty) {
                         controller.text = clip.text!;
                         setDialogState(() => errorText = null);
@@ -278,8 +283,9 @@ class _SettingsPageState extends State<SettingsPage> {
             FilledButton.icon(
               onPressed: () async {
                 try {
-                  final res =
-                      await widget.backupService.importJson(controller.text);
+                  final res = await widget.backupService.importJson(
+                    controller.text,
+                  );
                   if (context.mounted) {
                     Navigator.of(context).pop(res);
                   }
@@ -297,8 +303,9 @@ class _SettingsPageState extends State<SettingsPage> {
     controller.dispose();
 
     if (report != null) {
-      await widget.playerController
-          .setRate(widget.settingsController.playbackSpeed);
+      await widget.playerController.setRate(
+        widget.settingsController.playbackSpeed,
+      );
       _showSnack(report.summary);
     }
   }
@@ -369,10 +376,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                 children: [
                                   Text(
                                     '播放器名称与图标',
-                                    style:
-                                        theme.textTheme.titleMedium?.copyWith(
-                                      fontWeight: FontWeight.w700,
-                                    ),
+                                    style: theme.textTheme.titleMedium
+                                        ?.copyWith(fontWeight: FontWeight.w700),
                                   ),
                                   const SizedBox(height: 3),
                                   Text(
@@ -407,11 +412,9 @@ class _SettingsPageState extends State<SettingsPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            const SectionHeading(
+                              Icons.contrast_rounded,
                               '外观主题',
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
                             ),
                             const SizedBox(height: 4),
                             Text(
@@ -425,20 +428,26 @@ class _SettingsPageState extends State<SettingsPage> {
                               segments: const [
                                 ButtonSegment(
                                   value: ThemeMode.system,
-                                  icon: Icon(Icons.brightness_auto_outlined,
-                                      size: 18),
+                                  icon: Icon(
+                                    Icons.brightness_auto_outlined,
+                                    size: 18,
+                                  ),
                                   label: Text('跟随系统'),
                                 ),
                                 ButtonSegment(
                                   value: ThemeMode.light,
-                                  icon:
-                                      Icon(Icons.light_mode_outlined, size: 18),
+                                  icon: Icon(
+                                    Icons.light_mode_outlined,
+                                    size: 18,
+                                  ),
                                   label: Text('白天'),
                                 ),
                                 ButtonSegment(
                                   value: ThemeMode.dark,
-                                  icon:
-                                      Icon(Icons.dark_mode_outlined, size: 18),
+                                  icon: Icon(
+                                    Icons.dark_mode_outlined,
+                                    size: 18,
+                                  ),
                                   label: Text('夜晚'),
                                 ),
                               ],
@@ -460,22 +469,17 @@ class _SettingsPageState extends State<SettingsPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Padding(
-                              padding:
-                                  const EdgeInsets.fromLTRB(18, 10, 18, 6),
-                              child: Text(
+                              padding: const EdgeInsets.fromLTRB(18, 10, 18, 6),
+                              child: const SectionHeading(
+                                Icons.play_circle_outline_rounded,
                                 '播放体验',
-                                style: theme.textTheme.titleMedium?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                ),
                               ),
                             ),
                             SwitchListTile(
                               value: settings.resumePlayback,
                               onChanged: settings.setResumePlayback,
                               title: const Text('断点续播'),
-                              subtitle: const Text(
-                                '自动记录观看进度，再次打开时从上次位置续播。',
-                              ),
+                              subtitle: const Text('自动记录观看进度，再次打开时从上次位置续播。'),
                             ),
                             SwitchListTile(
                               value: settings.autoPlayNext,
@@ -512,15 +516,13 @@ class _SettingsPageState extends State<SettingsPage> {
                               ),
                             ),
                             Padding(
-                              padding:
-                                  const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
                                     '字幕外观',
-                                    style:
-                                        theme.textTheme.bodyMedium?.copyWith(
+                                    style: theme.textTheme.bodyMedium?.copyWith(
                                       fontWeight: FontWeight.w500,
                                     ),
                                   ),
@@ -535,7 +537,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                           label: Text(preset.label),
                                           selected:
                                               settings.subtitleColorPreset ==
-                                                  preset,
+                                              preset,
                                           onSelected: (_) => settings
                                               .setSubtitleColorPreset(preset),
                                         ),
@@ -551,8 +553,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                         ChoiceChip(
                                           label: Text('底条：${bg.label}'),
                                           selected:
-                                              settings.subtitleBgOpacityPreset ==
-                                                  bg,
+                                              settings
+                                                  .subtitleBgOpacityPreset ==
+                                              bg,
                                           onSelected: (_) => settings
                                               .setSubtitleBgOpacityPreset(bg),
                                         ),
@@ -569,15 +572,13 @@ class _SettingsPageState extends State<SettingsPage> {
                               ),
                             ),
                             Padding(
-                              padding:
-                                  const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                              padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
                                     '默认播放倍速',
-                                    style:
-                                        theme.textTheme.bodyMedium?.copyWith(
+                                    style: theme.textTheme.bodyMedium?.copyWith(
                                       fontWeight: FontWeight.w500,
                                     ),
                                   ),
@@ -586,18 +587,21 @@ class _SettingsPageState extends State<SettingsPage> {
                                     spacing: 8,
                                     runSpacing: 8,
                                     children: [
-                                      for (final speed in AppSettingsController
-                                          .supportedSpeeds)
+                                      for (final speed
+                                          in AppSettingsController
+                                              .supportedSpeeds)
                                         ChoiceChip(
-                                          label:
-                                              Text(formatPlaybackSpeed(speed)),
-                                          selected: (settings.playbackSpeed -
-                                                      speed)
+                                          label: Text(
+                                            formatPlaybackSpeed(speed),
+                                          ),
+                                          selected:
+                                              (settings.playbackSpeed - speed)
                                                   .abs() <
                                               0.01,
                                           onSelected: (_) async {
-                                            await settings
-                                                .setPlaybackSpeed(speed);
+                                            await settings.setPlaybackSpeed(
+                                              speed,
+                                            );
                                             await widget.playerController
                                                 .setRate(speed);
                                           },
@@ -632,11 +636,9 @@ class _SettingsPageState extends State<SettingsPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            const SectionHeading(
+                              Icons.inventory_2_outlined,
                               '单文件 JSON 备份与恢复',
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
                             ),
                             const SizedBox(height: 6),
                             Text(
@@ -655,28 +657,35 @@ class _SettingsPageState extends State<SettingsPage> {
                               children: [
                                 FilledButton.icon(
                                   onPressed: _copyBackupJson,
-                                  icon: const Icon(Icons.copy_all_rounded,
-                                      size: 18),
+                                  icon: const Icon(
+                                    Icons.copy_all_rounded,
+                                    size: 18,
+                                  ),
                                   label: const Text('复制备份 JSON'),
                                 ),
                                 if (BackupService.supportsFileIo)
                                   FilledButton.tonalIcon(
                                     onPressed: _exportBackupToFile,
-                                    icon: const Icon(Icons.save_alt_rounded,
-                                        size: 18),
+                                    icon: const Icon(
+                                      Icons.save_alt_rounded,
+                                      size: 18,
+                                    ),
                                     label: const Text('导出 JSON 文件'),
                                   ),
                                 OutlinedButton.icon(
                                   onPressed: _importBackupFromPicker,
-                                  icon: const Icon(Icons.file_open_outlined,
-                                      size: 18),
+                                  icon: const Icon(
+                                    Icons.file_open_outlined,
+                                    size: 18,
+                                  ),
                                   label: const Text('选择文件导入'),
                                 ),
                                 OutlinedButton.icon(
                                   onPressed: _importBackupFromJsonText,
                                   icon: const Icon(
-                                      Icons.content_paste_go_rounded,
-                                      size: 18),
+                                    Icons.content_paste_go_rounded,
+                                    size: 18,
+                                  ),
                                   label: const Text('粘贴 JSON 恢复'),
                                 ),
                               ],
@@ -702,18 +711,16 @@ class _SettingsPageState extends State<SettingsPage> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
+                                  const SectionHeading(
+                                    Icons.cloud_sync_outlined,
                                     'WebDAV 双端手动同步',
-                                    style: theme.textTheme.titleMedium?.copyWith(
-                                      fontWeight: FontWeight.w700,
-                                    ),
                                   ),
                                   const SizedBox(height: 6),
                                   Text(
                                     activeDav == null
                                         ? '尚未配置 WebDAV 连接。支持在电脑与手机间手动同步视频源、历史、收藏与追更（密码仅存本机，不随同步导出）。'
                                         : '当前连接：${activeDav.name} · 同步文件：${activeDav.syncFilePath} · '
-                                            '上次同步：${_formatSyncTime(activeDav.lastSyncAt)}',
+                                              '上次同步：${_formatSyncTime(activeDav.lastSyncAt)}',
                                     style: theme.textTheme.bodySmall?.copyWith(
                                       color: colorScheme.onSurfaceVariant,
                                     ),
@@ -723,25 +730,24 @@ class _SettingsPageState extends State<SettingsPage> {
                                     spacing: 10,
                                     runSpacing: 10,
                                     children: [
-                                      FilledButton.icon(
-                                        onPressed: activeDav == null ||
-                                                _webDavSyncing
+                                      OutlinedButton.icon(
+                                        onPressed:
+                                            activeDav == null || _webDavSyncing
                                             ? null
                                             : () =>
-                                                _runWebDavSync(upload: true),
+                                                  _runWebDavSync(upload: true),
                                         icon: const Icon(
                                           Icons.cloud_upload_outlined,
                                           size: 18,
                                         ),
-                                        label:
-                                            const Text('上传本地记录到 WebDAV'),
+                                        label: const Text('上传本地记录到 WebDAV'),
                                       ),
                                       FilledButton.tonalIcon(
-                                        onPressed: activeDav == null ||
-                                                _webDavSyncing
+                                        onPressed:
+                                            activeDav == null || _webDavSyncing
                                             ? null
                                             : () =>
-                                                _runWebDavSync(upload: false),
+                                                  _runWebDavSync(upload: false),
                                         icon: const Icon(
                                           Icons.cloud_download_outlined,
                                           size: 18,
@@ -787,11 +793,13 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                           const Divider(height: 1),
                           ListTile(
-                            leading:
-                                const Icon(Icons.cleaning_services_outlined),
+                            leading: const Icon(
+                              Icons.cleaning_services_outlined,
+                            ),
                             title: const Text('清除封面内存缓存'),
-                            subtitle:
-                                Text('当前已缓存 $cacheCount 张（约 $cacheKb KB）'),
+                            subtitle: Text(
+                              '当前已缓存 $cacheCount 张（约 $cacheKb KB）',
+                            ),
                             trailing: OutlinedButton(
                               onPressed: () {
                                 CoverImageLoader.instance.clear();
@@ -813,11 +821,9 @@ class _SettingsPageState extends State<SettingsPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            const SectionHeading(
+                              Icons.keyboard_alt_outlined,
                               '快捷键与手势操作',
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
                             ),
                             const SizedBox(height: 10),
                             const _InfoRow(
@@ -859,18 +865,19 @@ class _SettingsPageState extends State<SettingsPage> {
                                     children: [
                                       Text(
                                         '${settings.displayAppName} v${AppMeta.appVersion}',
-                                        style:
-                                            theme.textTheme.titleLarge?.copyWith(
-                                          fontWeight: FontWeight.w800,
-                                        ),
+                                        style: theme.textTheme.titleLarge
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w800,
+                                            ),
                                       ),
                                       const SizedBox(height: 4),
                                       Text(
                                         '${AppMeta.appEnglishName} · 开源跨平台通用标准 JSON 视频播放器',
                                         style: theme.textTheme.bodyMedium
                                             ?.copyWith(
-                                          color: colorScheme.onSurfaceVariant,
-                                        ),
+                                              color:
+                                                  colorScheme.onSurfaceVariant,
+                                            ),
                                       ),
                                     ],
                                   ),
@@ -958,14 +965,17 @@ class _SettingsPageState extends State<SettingsPage> {
                             const SizedBox(height: 8),
                             Text(
                               AppMeta.complianceDisclaimerText,
-                              style: theme.textTheme.bodySmall
-                                  ?.copyWith(height: 1.65),
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                height: 1.65,
+                              ),
                             ),
                             const SizedBox(height: 12),
                             OutlinedButton.icon(
                               onPressed: () => _showDisclaimerDialog(context),
-                              icon:
-                                  const Icon(Icons.article_outlined, size: 18),
+                              icon: const Icon(
+                                Icons.article_outlined,
+                                size: 18,
+                              ),
                               label: const Text('弹窗重阅完整声明'),
                             ),
                           ],
@@ -999,8 +1009,9 @@ class _ProxySettingsCard extends StatefulWidget {
 class _ProxySettingsCardState extends State<_ProxySettingsCard> {
   late NetworkProxySettings _lastObservedProxy = widget.settings.proxy;
   late NetworkProxyMode _draftMode = widget.settings.proxy.mode;
-  late final TextEditingController _hostController =
-      TextEditingController(text: widget.settings.proxy.host);
+  late final TextEditingController _hostController = TextEditingController(
+    text: widget.settings.proxy.host,
+  );
   late final TextEditingController _portController = TextEditingController(
     text: widget.settings.proxy.port > 0
         ? widget.settings.proxy.port.toString()
@@ -1040,9 +1051,9 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
     );
     if (mode == NetworkProxyMode.custom &&
         (safeHost.isEmpty || safePort == 0)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请填写有效的代理主机与端口（1–65535）。')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('请填写有效的代理主机与端口（1–65535）。')));
       return;
     }
     final normalizedNext = NetworkProxySettings(
@@ -1079,12 +1090,7 @@ class _ProxySettingsCardState extends State<_ProxySettingsCard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '网络代理',
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        ),
+        const SectionHeading(Icons.lan_outlined, '网络代理'),
         const SizedBox(height: 4),
         Text(
           '接口、封面与播放拉流共用此配置。URL 与 IP 安全校验（协议白名单、回环/内网地址拦截、重定向逐跳复检）始终生效。'

@@ -272,6 +272,43 @@ class AppPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   int _playbackRequestEpoch = 0;
   int get playbackRequestEpoch => _playbackRequestEpoch;
   int get playbackGeneration => _openGeneration;
+
+  /// 只暴露当前媒体实际枚举的内置轨，不接受来自 UI 的路径或外部 URI。
+  List<AudioTrack> get audioTracks {
+    final player = _player;
+    if (_disposed || !hasActiveMedia || player == null) return const [];
+    return List<AudioTrack>.unmodifiable(
+      player.state.tracks.audio.where(
+        (track) => !track.uri && (int.tryParse(track.id) ?? 0) > 0,
+      ),
+    );
+  }
+
+  AudioTrack? get selectedAudioTrack =>
+      !_disposed && hasActiveMedia ? _player?.state.track.audio : null;
+
+  /// 打开选单后若发生换集、重连或停播，旧选项立即失效。
+  Future<bool> selectAudioTrack(
+    AudioTrack track, {
+    required int generation,
+  }) async {
+    final player = _player;
+    if (player == null || track.uri || generation != _openGeneration) {
+      return false;
+    }
+    final native = audioTracks.where((t) => t.id == track.id).firstOrNull;
+    if (native == null) return false;
+    try {
+      await player.setAudioTrack(native);
+      return !_disposed &&
+          generation == _openGeneration &&
+          hasActiveMedia &&
+          player.state.track.audio.id == native.id;
+    } catch (_) {
+      return false;
+    }
+  }
+
   List<SubtitleTrack> get subtitleTracks =>
       List<SubtitleTrack>.unmodifiable(_subtitleTracks);
   SubtitleTrack get selectedSubtitle => _selectedSubtitle;

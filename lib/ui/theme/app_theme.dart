@@ -1,31 +1,45 @@
 import 'package:flutter/material.dart';
 
-/// 亚马逊 Prime Video 风格双主题令牌（严控 WCAG 对比度，手写 ColorScheme 避免 Material 3 脏偏色）。
+/// 明暗主题共享尺寸和交互反馈。视频画布单独使用深色表面。
 abstract final class AppTheme {
-  // 夜晚模式（Amazon Prime Video 午夜深海蓝黑）
-  static const Color darkCanvas = Color(0xFF00050D);
-  static const Color darkSurface = Color(0xFF0F1724);
-  static const Color darkSurfaceHigh = Color(0xFF192233);
-  static const Color darkBorder = Color(0xFF243147);
-  static const Color darkTextPrimary = Color(0xFFF3F6FA);
-  static const Color darkTextSecondary = Color(0xFF9BA7BC);
-  static const Color primeCyan = Color(0xFF00A8E1);
+  // 显式样式也应继承系统中文字体回退，避免仅继承图标字体。
+  static const fonts = [
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'Noto Sans CJK SC',
+    'Roboto',
+  ];
+  static const double controlRadius = 12;
+  static const double panelRadius = 16;
+  static const double sheetRadius = 22;
+  static const quick = Duration(milliseconds: 160);
+  static const transition = Duration(milliseconds: 240);
+  static const curve = Curves.easeOutCubic;
 
-  // 白天模式（柔和灰白画布 + 纯白卡片 + 深石墨主按钮）
-  static const Color lightCanvas = Color(0xFFF5F5F7);
+  // 夜晚
+  static const Color darkCanvas = Color(0xFF050911);
+  static const Color darkSurface = Color(0xFF101925);
+  static const Color darkSurfaceHigh = Color(0xFF1B2739);
+  static const Color darkBorder = Color(0xFF2A394E);
+  static const Color darkTextPrimary = Color(0xFFF3F6FA);
+  static const Color darkTextSecondary = Color(0xFFADBED2);
+  static const Color primeCyan = Color(0xFF62D9FF);
+
+  // 白天模式（灰白画布、白卡和深蓝主按钮）
+  static const Color lightCanvas = Color(0xFFF3F5F9);
   static const Color lightSurface = Color(0xFFFFFFFF);
   static const Color lightSurfaceHigh = Color(0xFFEAECEF);
-  static const Color lightBorder = Color(0xFFDCDFE6);
+  static const Color lightBorder = Color(0xFFD9E0E9);
   static const Color lightTextPrimary = Color(0xFF1D1D1F);
-  static const Color lightTextSecondary = Color(0xFF5C6470);
-  static const Color primeBlueLight = Color(0xFF0071A4);
+  static const Color lightTextSecondary = Color(0xFF526074);
+  static const Color primeBlueLight = Color(0xFF006898);
 
   static ThemeData dark() {
     const scheme = ColorScheme(
       brightness: Brightness.dark,
       primary: primeCyan,
       onPrimary: Color(0xFF00131C),
-      primaryContainer: Color(0xFF003B52),
+      primaryContainer: Color(0xFF103B50),
       onPrimaryContainer: Color(0xFFBDEEFF),
       secondary: Color(0xFF8BB8D9),
       onSecondary: Color(0xFF081826),
@@ -48,151 +62,13 @@ abstract final class AppTheme {
       onInverseSurface: Color(0xFF0C121C),
       inversePrimary: primeBlueLight,
       surfaceContainerLowest: darkCanvas,
-      surfaceContainerLow: Color(0xFF0A101A),
+      surfaceContainerLow: Color(0xFF0A111C),
       surfaceContainer: darkSurface,
       surfaceContainerHigh: darkSurfaceHigh,
       surfaceContainerHighest: Color(0xFF222E42),
     );
 
-    return ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.dark,
-      colorScheme: scheme,
-      scaffoldBackgroundColor: darkCanvas,
-      canvasColor: darkCanvas,
-      dividerColor: darkBorder,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: Color(0xF000050D),
-        foregroundColor: darkTextPrimary,
-        elevation: 0,
-        scrolledUnderElevation: 0,
-        surfaceTintColor: Colors.transparent,
-        centerTitle: false,
-      ),
-      cardTheme: CardThemeData(
-        color: darkSurface,
-        elevation: 0,
-        surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: darkBorder),
-        ),
-      ),
-      dialogTheme: DialogThemeData(
-        backgroundColor: darkSurface,
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: darkBorder),
-        ),
-      ),
-      bottomSheetTheme: const BottomSheetThemeData(
-        backgroundColor: darkSurface,
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-        ),
-      ),
-      menuTheme: MenuThemeData(
-        style: MenuStyle(
-          backgroundColor: const WidgetStatePropertyAll(darkSurface),
-          surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-          elevation: const WidgetStatePropertyAll(8),
-          shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: const BorderSide(color: darkBorder),
-            ),
-          ),
-        ),
-      ),
-      navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: const Color(0xF5070D17),
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        indicatorColor: primeCyan.withValues(alpha: 0.2),
-        labelTextStyle: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return TextStyle(
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-            color: selected ? darkTextPrimary : darkTextSecondary,
-          );
-        }),
-        iconTheme: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return IconThemeData(
-            color: selected ? primeCyan : darkTextSecondary,
-          );
-        }),
-      ),
-      chipTheme: ChipThemeData(
-        backgroundColor: darkSurfaceHigh,
-        selectedColor: const Color(0xFF0D3347),
-        checkmarkColor: const Color(0xFF9BE7FF),
-        side: WidgetStateBorderSide.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return BorderSide(
-            color: selected ? primeCyan.withValues(alpha: 0.78) : darkBorder,
-            width: selected ? 1.2 : 1,
-          );
-        }),
-        labelStyle: const TextStyle(
-          color: darkTextPrimary,
-          fontSize: 13,
-          fontWeight: FontWeight.w500,
-        ),
-        secondaryLabelStyle: const TextStyle(
-          color: Color(0xFF9BE7FF),
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
-        ),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      ),
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          backgroundColor: primeCyan,
-          foregroundColor: const Color(0xFF00131C),
-          textStyle: const TextStyle(fontWeight: FontWeight.w700),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-        ),
-      ),
-      outlinedButtonTheme: OutlinedButtonThemeData(
-        style: OutlinedButton.styleFrom(
-          foregroundColor: darkTextPrimary,
-          side: const BorderSide(color: Color(0xFF364863)),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-        ),
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: darkSurfaceHigh,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: darkBorder),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: darkBorder),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: primeCyan, width: 1.5),
-        ),
-      ),
-      snackBarTheme: SnackBarThemeData(
-        backgroundColor: const Color(0xFF1B273A),
-        contentTextStyle: const TextStyle(color: darkTextPrimary),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-      ),
-    );
+    return _build(scheme, darkCanvas);
   }
 
   static ThemeData light() {
@@ -229,143 +105,307 @@ abstract final class AppTheme {
       surfaceContainerHighest: Color(0xFFE0E4EB),
     );
 
+    return _build(scheme, lightCanvas);
+  }
+
+  static ThemeData _build(ColorScheme c, Color canvas) {
+    final dark = c.brightness == Brightness.dark;
+    final raised = dark ? c.surfaceContainerHigh : c.surface;
+    final border = dark ? const Color(0xFF425672) : const Color(0xFFBCCADA);
+    final shadow = Colors.black.withValues(alpha: dark ? .36 : .12);
+    RoundedRectangleBorder shape(double radius, [Color? edge]) =>
+        RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: edge == null ? BorderSide.none : BorderSide(color: edge),
+        );
+    bool active(Set<WidgetState> states) =>
+        states.contains(WidgetState.focused) ||
+        states.contains(WidgetState.hovered);
+    final edge = WidgetStateBorderSide.resolveWith(
+      (states) => BorderSide(
+        color: states.contains(WidgetState.disabled)
+            ? c.outlineVariant
+            : active(states) || states.contains(WidgetState.selected)
+            ? c.primary
+            : border,
+      ),
+    );
+    final baseButton = ButtonStyle(
+      minimumSize: const WidgetStatePropertyAll(Size(64, 44)),
+      padding: const WidgetStatePropertyAll(
+        EdgeInsets.symmetric(horizontal: 16),
+      ),
+      shape: WidgetStatePropertyAll(shape(controlRadius)),
+      textStyle: const WidgetStatePropertyAll(
+        TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          fontSize: 14,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      animationDuration: quick,
+    );
+    final panel = shape(panelRadius, c.outlineVariant);
+    OutlineInputBorder input(Color color, [double width = 1]) =>
+        OutlineInputBorder(
+          borderSide: BorderSide(color: color, width: width),
+          borderRadius: BorderRadius.circular(controlRadius),
+        );
     return ThemeData(
       useMaterial3: true,
-      brightness: Brightness.light,
-      colorScheme: scheme,
-      scaffoldBackgroundColor: lightCanvas,
-      canvasColor: lightCanvas,
-      dividerColor: lightBorder,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: Color(0xF5FFFFFF),
-        foregroundColor: lightTextPrimary,
+      fontFamilyFallback: fonts,
+      colorScheme: c,
+      scaffoldBackgroundColor: canvas,
+      canvasColor: canvas,
+      dividerColor: c.outlineVariant,
+      dividerTheme: DividerThemeData(color: c.outlineVariant, thickness: 1),
+      hoverColor: c.primary.withValues(alpha: .08),
+      focusColor: c.primary.withValues(alpha: .15),
+      splashColor: c.primary.withValues(alpha: .12),
+      splashFactory: InkRipple.splashFactory,
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.windows: _CinemaTransition(),
+          TargetPlatform.android: _CinemaTransition(),
+        },
+      ),
+      appBarTheme: AppBarTheme(
+        backgroundColor: dark ? c.surfaceContainerLow : c.surface,
+        foregroundColor: c.onSurface,
+        titleTextStyle: TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          fontSize: 19,
+          fontWeight: FontWeight.w700,
+          color: c.onSurface,
+        ),
         elevation: 0,
-        scrolledUnderElevation: 0,
+        scrolledUnderElevation: 1,
+        shadowColor: shadow,
         surfaceTintColor: Colors.transparent,
         centerTitle: false,
       ),
       cardTheme: CardThemeData(
-        color: lightSurface,
-        elevation: 0,
+        color: c.surface,
+        elevation: 1,
+        shadowColor: shadow,
         surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: lightBorder),
-        ),
+        shape: panel,
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: lightSurface,
+        backgroundColor: c.surface,
         surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: lightBorder),
+        shadowColor: shadow,
+        elevation: 12,
+        shape: shape(sheetRadius, border),
+        titleTextStyle: TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          color: c.onSurface,
+          fontSize: 19,
+          fontWeight: FontWeight.w700,
         ),
+        actionsPadding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       ),
-      bottomSheetTheme: const BottomSheetThemeData(
-        backgroundColor: lightSurface,
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: c.surface,
         surfaceTintColor: Colors.transparent,
-        elevation: 0,
+        elevation: 8,
+        dragHandleColor: c.onSurfaceVariant.withValues(alpha: .55),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          borderRadius: const BorderRadius.vertical(
+            top: Radius.circular(sheetRadius),
+          ),
+          side: BorderSide(color: c.outlineVariant),
         ),
       ),
       menuTheme: MenuThemeData(
         style: MenuStyle(
-          backgroundColor: const WidgetStatePropertyAll(lightSurface),
+          backgroundColor: WidgetStatePropertyAll(c.surface),
           surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-          elevation: const WidgetStatePropertyAll(6),
-          shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: const BorderSide(color: lightBorder),
-            ),
-          ),
+          shadowColor: WidgetStatePropertyAll(shadow),
+          elevation: const WidgetStatePropertyAll(10),
+          padding: const WidgetStatePropertyAll(EdgeInsets.all(6)),
+          shape: WidgetStatePropertyAll(panel),
         ),
       ),
+      menuButtonTheme: MenuButtonThemeData(
+        style: ButtonStyle(
+          shape: WidgetStatePropertyAll(shape(10)),
+          overlayColor: WidgetStatePropertyAll(c.primary.withValues(alpha: .1)),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        shape: panel,
+        color: c.surface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 10,
+        shadowColor: shadow,
+        position: PopupMenuPosition.under,
+      ),
+      tooltipTheme: TooltipThemeData(
+        waitDuration: const Duration(milliseconds: 350),
+        decoration: BoxDecoration(
+          color: c.inverseSurface,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        textStyle: TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          color: c.onInverseSurface,
+          fontSize: 13,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      ),
       navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: lightSurface,
+        height: 72,
+        backgroundColor: dark ? c.surfaceContainerLow : c.surface,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
-        indicatorColor: lightTextPrimary.withValues(alpha: 0.1),
+        indicatorColor: c.primaryContainer,
+        indicatorShape: shape(14),
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
           return TextStyle(
+            fontFamily: 'Roboto',
+            fontFamilyFallback: fonts,
             fontSize: 12,
             fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-            color: selected ? lightTextPrimary : lightTextSecondary,
+            color: selected ? c.primary : c.onSurfaceVariant,
           );
         }),
-        iconTheme: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return IconThemeData(
-            color: selected ? lightTextPrimary : lightTextSecondary,
-          );
-        }),
+        iconTheme: WidgetStateProperty.resolveWith(
+          (states) => IconThemeData(
+            color: states.contains(WidgetState.selected)
+                ? c.primary
+                : c.onSurfaceVariant,
+          ),
+        ),
+      ),
+      listTileTheme: ListTileThemeData(
+        selectedTileColor: c.primary.withValues(alpha: .09),
+        selectedColor: c.primary,
+        iconColor: c.onSurfaceVariant,
       ),
       chipTheme: ChipThemeData(
-        backgroundColor: lightSurface,
-        selectedColor: const Color(0xFFD6EEF9),
-        checkmarkColor: const Color(0xFF005A87),
-        side: WidgetStateBorderSide.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return BorderSide(
-            color: selected ? const Color(0xFF0071A4) : lightBorder,
-            width: selected ? 1.2 : 1,
-          );
-        }),
-        labelStyle: const TextStyle(
-          color: lightTextPrimary,
+        backgroundColor: raised,
+        selectedColor: c.primaryContainer,
+        checkmarkColor: c.onPrimaryContainer,
+        side: edge,
+        labelStyle: TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          color: c.onSurface,
           fontSize: 13,
           fontWeight: FontWeight.w500,
         ),
-        secondaryLabelStyle: const TextStyle(
-          color: Color(0xFF00273B),
+        secondaryLabelStyle: TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          color: c.onPrimaryContainer,
           fontSize: 13,
           fontWeight: FontWeight.w700,
         ),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        shape: shape(controlRadius),
       ),
       filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          backgroundColor: lightTextPrimary,
-          foregroundColor: Colors.white,
-          textStyle: const TextStyle(fontWeight: FontWeight.w700),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
+        style: baseButton.copyWith(
+          elevation: WidgetStateProperty.resolveWith(
+            (states) => active(states) ? 3 : 0,
           ),
+          shadowColor: WidgetStatePropertyAll(c.primary.withValues(alpha: .35)),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
-        style: OutlinedButton.styleFrom(
-          foregroundColor: lightTextPrimary,
-          side: const BorderSide(color: Color(0xFFC5CAD3)),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
+        style: baseButton.copyWith(
+          foregroundColor: WidgetStateProperty.resolveWith(
+            (states) =>
+                states.contains(WidgetState.disabled) ? null : c.onSurface,
           ),
+          backgroundColor: WidgetStatePropertyAll(
+            c.surface.withValues(alpha: .54),
+          ),
+          side: edge,
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          shape: shape(controlRadius),
+          textStyle: const TextStyle(
+            fontFamily: 'Roboto',
+            fontFamilyFallback: fonts,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: SegmentedButton.styleFrom(
+          shape: shape(controlRadius),
+          selectedForegroundColor: c.onPrimaryContainer,
+          selectedBackgroundColor: c.primaryContainer,
+          side: BorderSide(color: border),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: lightSurface,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: lightBorder),
+        fillColor: raised,
+        hintStyle: TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          color: c.onSurfaceVariant,
+          fontSize: 13,
         ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: lightBorder),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: primeBlueLight, width: 1.5),
-        ),
+        border: input(border),
+        enabledBorder: input(border),
+        focusedBorder: input(c.primary, 1.6),
+        errorBorder: input(c.error),
+        focusedErrorBorder: input(c.error, 1.6),
+      ),
+      progressIndicatorTheme: ProgressIndicatorThemeData(
+        color: c.primary,
+        linearTrackColor: c.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(4),
+        stopIndicatorColor: Colors.transparent,
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: lightTextPrimary,
-        contentTextStyle: const TextStyle(color: Colors.white),
+        backgroundColor: dark ? c.surfaceContainerHigh : lightTextPrimary,
+        contentTextStyle: const TextStyle(
+          fontFamily: 'Roboto',
+          fontFamilyFallback: fonts,
+          color: darkTextPrimary,
+          height: 1.45,
+        ),
+        actionTextColor: primeCyan,
+        elevation: 6,
         behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        shape: shape(controlRadius, darkBorder),
+      ),
+    );
+  }
+}
+
+class _CinemaTransition extends PageTransitionsBuilder {
+  const _CinemaTransition();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (route.isFirst || MediaQuery.disableAnimationsOf(context)) return child;
+    final progress = animation.drive(CurveTween(curve: AppTheme.curve));
+    return FadeTransition(
+      opacity: progress,
+      child: SlideTransition(
+        position: Tween(
+          begin: const Offset(0, .018),
+          end: Offset.zero,
+        ).animate(progress),
+        child: child,
       ),
     );
   }

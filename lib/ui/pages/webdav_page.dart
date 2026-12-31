@@ -12,6 +12,7 @@ import '../../services/backup_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
 import '../../services/webdav_service.dart';
+import '../widgets/cinema_widgets.dart';
 import '../widgets/player_viewport.dart';
 
 /// 标准 WebDAV 观影与双端手动同步页面（☁️ 网盘/NAS）：
@@ -43,10 +44,12 @@ class WebDavPage extends StatefulWidget {
 }
 
 class _WebDavPageState extends State<WebDavPage> {
-  final GlobalKey<VideoState> _videoKey =
-      GlobalKey<VideoState>(debugLabel: 'webdav_video');
-  final FocusNode _playerFocusNode =
-      FocusNode(debugLabel: 'webdav_player_focus');
+  final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>(
+    debugLabel: 'webdav_video',
+  );
+  final FocusNode _playerFocusNode = FocusNode(
+    debugLabel: 'webdav_player_focus',
+  );
 
   String _currentPath = '/';
   List<WebDavEntry> _entries = const <WebDavEntry>[];
@@ -73,7 +76,9 @@ class _WebDavPageState extends State<WebDavPage> {
       _currentPath = active.rootPath;
       _lastLoadedConnection = active;
       _loadingDir = true;
-      unawaited(_loadDirectory(active, _currentPath, updateLoadingState: false));
+      unawaited(
+        _loadDirectory(active, _currentPath, updateLoadingState: false),
+      );
     }
   }
 
@@ -180,7 +185,8 @@ class _WebDavPageState extends State<WebDavPage> {
           widget.webDavRepository.activeConnection?.id != connection.id) {
         return;
       }
-      final isLanBlocked = e is WebDavException &&
+      final isLanBlocked =
+          e is WebDavException &&
           e.blockReason == SecurityBlockReason.lanAddressBlocked;
       setState(() {
         _loadingDir = false;
@@ -206,7 +212,8 @@ class _WebDavPageState extends State<WebDavPage> {
       if (!mounted) return;
       setState(() {
         _testing = false;
-        _statusMessage = '连接测试通过：${connection.name}（${connection.sanitizedUrl}）。';
+        _statusMessage =
+            '连接测试通过：${connection.name}（${connection.sanitizedUrl}）。';
       });
     } catch (e) {
       if (!mounted) return;
@@ -297,6 +304,7 @@ class _WebDavPageState extends State<WebDavPage> {
       });
       return false;
     }
+
     final entry = _currentVideos[videoIndex];
     setState(() {
       _playingVideoIndex = videoIndex;
@@ -345,8 +353,8 @@ class _WebDavPageState extends State<WebDavPage> {
       setState(() {
         _playerHint = ok
             ? (target.redirectedCrossOrigin
-                ? '正在播放：${entry.name}（已安全剥离凭据并切换直链）'
-                : '正在播放：${entry.name}')
+                  ? '正在播放：${entry.name}（已安全剥离凭据并切换直链）'
+                  : '正在播放：${entry.name}')
             : widget.playerController.statusText;
       });
       _restorePlayerFocus();
@@ -376,155 +384,158 @@ class _WebDavPageState extends State<WebDavPage> {
     WebDavConnection? saved;
     try {
       saved = await showDialog<WebDavConnection>(
-      context: context,
-      builder: (dialogContext) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              title: Text(editing == null ? '添加 WebDAV 连接' : '编辑 WebDAV 连接'),
-              content: SizedBox(
-                width: 440,
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      TextField(
-                        controller: nameCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '连接名称',
-                          hintText: '例如：家里群晖 NAS / Alist 网盘',
+        context: context,
+        builder: (dialogContext) {
+          return StatefulBuilder(
+            builder: (context, setDialogState) {
+              return AlertDialog(
+                title: Text(editing == null ? '添加 WebDAV 连接' : '编辑 WebDAV 连接'),
+                content: SizedBox(
+                  width: 440,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextField(
+                          controller: nameCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '连接名称',
+                            hintText: '例如：家里群晖 NAS / Alist 网盘',
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: urlCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'WebDAV 地址',
-                          hintText: 'https://example.com/dav 或 http://192.168.1.10:5244/dav',
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: urlCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'WebDAV 地址',
+                            hintText:
+                                'https://example.com/dav 或 http://192.168.1.10:5244/dav',
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: userCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '用户名（可选）',
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: userCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '用户名（可选）',
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: passCtrl,
-                        obscureText: obscurePassword,
-                        decoration: InputDecoration(
-                          labelText: '密码 / 应用专用密码（可选）',
-                          suffixIcon: IconButton(
-                            tooltip: obscurePassword ? '显示密码' : '隐藏密码',
-                            onPressed: () {
-                              setDialogState(() {
-                                obscurePassword = !obscurePassword;
-                              });
-                            },
-                            icon: Icon(
-                              obscurePassword
-                                  ? Icons.visibility_outlined
-                                  : Icons.visibility_off_outlined,
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: passCtrl,
+                          obscureText: obscurePassword,
+                          decoration: InputDecoration(
+                            labelText: '密码 / 应用专用密码（可选）',
+                            suffixIcon: IconButton(
+                              tooltip: obscurePassword ? '显示密码' : '隐藏密码',
+                              onPressed: () {
+                                setDialogState(() {
+                                  obscurePassword = !obscurePassword;
+                                });
+                              },
+                              icon: Icon(
+                                obscurePassword
+                                    ? Icons.visibility_outlined
+                                    : Icons.visibility_off_outlined,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: rootCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '默认根目录',
-                          hintText: '/',
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Icon(
-                            Icons.lock_outline_rounded,
-                            size: 16,
-                            color: Theme.of(context).colorScheme.primary,
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: rootCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '默认根目录',
+                            hintText: '/',
                           ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              '密码仅存本机，不随 JSON 备份导出；跨主机重定向时自动剥离凭据。',
-                              style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(
+                              Icons.lock_outline_rounded,
+                              size: 16,
+                              color: Theme.of(context).colorScheme.primary,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                '密码仅存本机，不随 JSON 备份导出；跨主机重定向时自动剥离凭据。',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (formError != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            formError!,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                              fontSize: 12,
                             ),
                           ),
                         ],
-                      ),
-                      if (formError != null) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          formError!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
-                            fontSize: 12,
-                          ),
-                        ),
                       ],
-                    ],
+                    ),
                   ),
                 ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(),
-                  child: const Text('取消'),
-                ),
-                FilledButton(
-                  onPressed: () {
-                    final rawUrl =
-                        WebDavConnection.stripUserInfoFromUrl(urlCtrl.text);
-                    final parsed = Uri.tryParse(rawUrl);
-                    if (parsed == null ||
-                        !parsed.hasScheme ||
-                        (parsed.scheme.toLowerCase() != 'http' &&
-                            parsed.scheme.toLowerCase() != 'https') ||
-                        parsed.host.isEmpty) {
-                      setDialogState(() {
-                        formError = '请填写有效的 http:// 或 https:// WebDAV 地址。';
-                      });
-                      return;
-                    }
-                    String normalizedRoot;
-                    try {
-                      normalizedRoot =
-                          WebDavConnection.normalizeLogicalPath(rootCtrl.text);
-                    } catch (_) {
-                      setDialogState(() {
-                        formError = '根目录路径无效，不允许包含上级穿越（..）。';
-                      });
-                      return;
-                    }
-                    final conn = WebDavConnection(
-                      id: editing?.id ??
-                          'webdav_${DateTime.now().microsecondsSinceEpoch}',
-                      name: nameCtrl.text.trim().isEmpty
-                          ? parsed.host
-                          : nameCtrl.text.trim(),
-                      url: rawUrl,
-                      username: userCtrl.text.trim(),
-                      password: passCtrl.text,
-                      rootPath: normalizedRoot,
-                      lastSyncAt: editing?.lastSyncAt,
-                    );
-                    Navigator.of(dialogContext).pop(conn);
-                  },
-                  child: const Text('保存'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(dialogContext).pop(),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () {
+                      final rawUrl = WebDavConnection.stripUserInfoFromUrl(
+                        urlCtrl.text,
+                      );
+                      final parsed = Uri.tryParse(rawUrl);
+                      if (parsed == null ||
+                          !parsed.hasScheme ||
+                          (parsed.scheme.toLowerCase() != 'http' &&
+                              parsed.scheme.toLowerCase() != 'https') ||
+                          parsed.host.isEmpty) {
+                        setDialogState(() {
+                          formError = '请填写有效的 http:// 或 https:// WebDAV 地址。';
+                        });
+                        return;
+                      }
+                      String normalizedRoot;
+                      try {
+                        normalizedRoot = WebDavConnection.normalizeLogicalPath(
+                          rootCtrl.text,
+                        );
+                      } catch (_) {
+                        setDialogState(() {
+                          formError = '根目录路径无效，不允许包含上级穿越（..）。';
+                        });
+                        return;
+                      }
+                      final conn = WebDavConnection(
+                        id:
+                            editing?.id ??
+                            'webdav_${DateTime.now().microsecondsSinceEpoch}',
+                        name: nameCtrl.text.trim().isEmpty
+                            ? parsed.host
+                            : nameCtrl.text.trim(),
+                        url: rawUrl,
+                        username: userCtrl.text.trim(),
+                        password: passCtrl.text,
+                        rootPath: normalizedRoot,
+                        lastSyncAt: editing?.lastSyncAt,
+                      );
+                      Navigator.of(dialogContext).pop(conn);
+                    },
+                    child: const Text('保存'),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
     } finally {
       nameCtrl.dispose();
       urlCtrl.dispose();
@@ -571,9 +582,7 @@ class _WebDavPageState extends State<WebDavPage> {
 
   List<({String label, String path})> _buildBreadcrumbs(String logicalPath) {
     final normalized = WebDavConnection.normalizeLogicalPath(logicalPath);
-    final crumbs = <({String label, String path})>[
-      (label: '根目录', path: '/'),
-    ];
+    final crumbs = <({String label, String path})>[(label: '根目录', path: '/')];
     if (normalized == '/') return crumbs;
     final parts = normalized.split('/').where((p) => p.isNotEmpty).toList();
     final acc = StringBuffer();
@@ -599,12 +608,15 @@ class _WebDavPageState extends State<WebDavPage> {
     final connections = widget.webDavRepository.connections;
     final active = widget.webDavRepository.activeConnection;
 
-    final folders = _entries.where((e) => e.isDirectory).toList(growable: false);
+    final folders = _entries
+        .where((e) => e.isDirectory)
+        .toList(growable: false);
     final videos = _currentVideos;
     final otherFilesCount = _entries.length - folders.length - videos.length;
 
     final hasPrev = _playingVideoIndex != null && _playingVideoIndex! > 0;
-    final hasNext = _playingVideoIndex != null &&
+    final hasNext =
+        _playingVideoIndex != null &&
         _playingVideoIndex! + 1 < _currentVideos.length;
 
     return PlayerKeyboardScope(
@@ -612,10 +624,12 @@ class _WebDavPageState extends State<WebDavPage> {
       videoKey: _videoKey,
       playerController: widget.playerController,
       settingsController: widget.settingsController,
-      onPreviousEpisode:
-          hasPrev ? () => unawaited(_playVideoAt(_playingVideoIndex! - 1)) : null,
-      onNextEpisode:
-          hasNext ? () => unawaited(_playVideoAt(_playingVideoIndex! + 1)) : null,
+      onPreviousEpisode: hasPrev
+          ? () => unawaited(_playVideoAt(_playingVideoIndex! - 1))
+          : null,
+      onNextEpisode: hasNext
+          ? () => unawaited(_playVideoAt(_playingVideoIndex! + 1))
+          : null,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
         children: [
@@ -629,7 +643,7 @@ class _WebDavPageState extends State<WebDavPage> {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.cloud_outlined, color: colorScheme.primary),
+                  const MediaGlyph(Icons.cloud_outlined),
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
@@ -647,7 +661,7 @@ class _WebDavPageState extends State<WebDavPage> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  FilledButton.icon(
+                  OutlinedButton.icon(
                     key: const ValueKey('webdav_add_connection_btn'),
                     onPressed: () => _openConnectionDialog(),
                     icon: const Icon(Icons.add_rounded, size: 18),
@@ -732,7 +746,7 @@ class _WebDavPageState extends State<WebDavPage> {
                     active == null
                         ? '添加标准 WebDAV 连接后，可在手机与电脑间一键上传或下载合并观影记录。密码仅存本机，不随 JSON 备份导出。'
                         : '当前连接：${active.name} · 同步文件：${active.syncFilePath} · '
-                            '上次同步：${_formatDateTime(active.lastSyncAt)}（密码仅存本机，不随同步导出）',
+                              '上次同步：${_formatDateTime(active.lastSyncAt)}（密码仅存本机，不随同步导出）',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colorScheme.onSurfaceVariant,
                       height: 1.4,
@@ -743,7 +757,7 @@ class _WebDavPageState extends State<WebDavPage> {
                     spacing: 10,
                     runSpacing: 10,
                     children: [
-                      FilledButton.icon(
+                      FilledButton.tonalIcon(
                         key: const ValueKey('webdav_upload_sync_btn'),
                         onPressed: active == null || _syncing
                             ? null
@@ -756,8 +770,10 @@ class _WebDavPageState extends State<WebDavPage> {
                         onPressed: active == null || _syncing
                             ? null
                             : () => _downloadSync(active),
-                        icon:
-                            const Icon(Icons.cloud_download_outlined, size: 18),
+                        icon: const Icon(
+                          Icons.cloud_download_outlined,
+                          size: 18,
+                        ),
                         label: const Text('从 WebDAV 下载合并'),
                       ),
                     ],
@@ -795,10 +811,12 @@ class _WebDavPageState extends State<WebDavPage> {
               subtitleService: widget.subtitleService,
               statusOverride: _playerHint,
               emptyHint: '点击下方 WebDAV 视频文件即可直接播放',
-              onPreviousEpisode:
-                  hasPrev ? () => unawaited(_playVideoAt(_playingVideoIndex! - 1)) : null,
-              onNextEpisode:
-                  hasNext ? () => unawaited(_playVideoAt(_playingVideoIndex! + 1)) : null,
+              onPreviousEpisode: hasPrev
+                  ? () => unawaited(_playVideoAt(_playingVideoIndex! - 1))
+                  : null,
+              onNextEpisode: hasNext
+                  ? () => unawaited(_playVideoAt(_playingVideoIndex! + 1))
+                  : null,
               onRequestFocus: _restorePlayerFocus,
             ),
             const SizedBox(height: 14),
@@ -809,15 +827,13 @@ class _WebDavPageState extends State<WebDavPage> {
             Card(
               margin: EdgeInsets.zero,
               child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 30,
+                ),
                 child: Column(
                   children: [
-                    Icon(
-                      Icons.cloud_queue_rounded,
-                      size: 42,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
+                    const MediaGlyph(Icons.cloud_queue_rounded, large: true),
                     const SizedBox(height: 10),
                     Text(
                       '还没有配置 WebDAV 网盘或家庭 NAS',
@@ -864,9 +880,9 @@ class _WebDavPageState extends State<WebDavPage> {
                             onPressed: _loadingDir
                                 ? null
                                 : () => _loadDirectory(
-                                      active,
-                                      _parentPathOf(_currentPath),
-                                    ),
+                                    active,
+                                    _parentPathOf(_currentPath),
+                                  ),
                             icon: const Icon(Icons.arrow_upward_rounded),
                           ),
                         for (final crumb in _buildBreadcrumbs(_currentPath))
@@ -890,7 +906,7 @@ class _WebDavPageState extends State<WebDavPage> {
                   if (_loadingDir)
                     const Padding(
                       padding: EdgeInsets.all(24),
-                      child: Center(child: CircularProgressIndicator()),
+                      child: LoadingPreview(),
                     )
                   else if (_dirError != null)
                     Padding(
@@ -923,14 +939,19 @@ class _WebDavPageState extends State<WebDavPage> {
                                     if (!mounted) return;
                                     await _loadDirectory(active, _currentPath);
                                   },
-                                  icon: const Icon(Icons.lan_outlined, size: 18),
+                                  icon: const Icon(
+                                    Icons.lan_outlined,
+                                    size: 18,
+                                  ),
                                   label: const Text('开启局域网源并重试'),
                                 ),
                               OutlinedButton.icon(
                                 onPressed: () =>
                                     _loadDirectory(active, _currentPath),
-                                icon:
-                                    const Icon(Icons.refresh_rounded, size: 18),
+                                icon: const Icon(
+                                  Icons.refresh_rounded,
+                                  size: 18,
+                                ),
                                 label: const Text('重试'),
                               ),
                             ],
@@ -957,10 +978,7 @@ class _WebDavPageState extends State<WebDavPage> {
                       children: [
                         for (final folder in folders)
                           ListTile(
-                            leading: Icon(
-                              Icons.folder_rounded,
-                              color: colorScheme.primary,
-                            ),
+                            leading: const MediaGlyph(Icons.folder_rounded),
                             title: Text(
                               folder.name,
                               maxLines: 1,
@@ -972,10 +990,10 @@ class _WebDavPageState extends State<WebDavPage> {
                         for (var i = 0; i < videos.length; i++)
                           ListTile(
                             selected: _playingVideoIndex == i,
-                            leading: Icon(
+                            leading: MediaGlyph(
                               _playingVideoIndex == i
-                                  ? Icons.play_circle_filled_rounded
-                                  : Icons.movie_outlined,
+                                  ? Icons.graphic_eq_rounded
+                                  : Icons.video_file_outlined,
                               color: _playingVideoIndex == i
                                   ? colorScheme.primary
                                   : colorScheme.onSurfaceVariant,

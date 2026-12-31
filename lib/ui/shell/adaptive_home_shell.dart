@@ -26,6 +26,7 @@ import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
 import '../pages/sources_page.dart';
 import '../pages/webdav_page.dart';
+import '../theme/app_theme.dart';
 import '../widgets/app_brand_logo.dart';
 import '../widgets/brand_customize_dialog.dart';
 import '../widgets/update_dialog.dart';
@@ -105,7 +106,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   WebDavService get _effectiveWebDavService =>
       widget.webDavService ?? (_fallbackWebDavService ??= WebDavService());
 
-  final GlobalKey _indexedStackKey = GlobalKey(debugLabel: 'main_indexed_stack');
+  final GlobalKey _indexedStackKey = GlobalKey(
+    debugLabel: 'main_indexed_stack',
+  );
   final GlobalKey _browsePageKey = GlobalKey(debugLabel: 'browse_page');
   final GlobalKey _rankingPageKey = GlobalKey(debugLabel: 'ranking_page');
   final ValueNotifier<int> _browseRefreshSignal = ValueNotifier<int>(0);
@@ -115,6 +118,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   final MenuController _profileMenuController = MenuController();
 
   int _selectedIndex = _homeIndex;
+  bool _collapsed = false;
   final Set<int> _visitedTabs = <int>{_homeIndex};
   BrowseChannel _activeChannel = BrowseChannel.home;
   bool _autoUpdateTriggered = false;
@@ -211,9 +215,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       return;
     }
     if (res.message.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(res.message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(res.message)));
     }
   }
 
@@ -232,8 +236,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
     if (sources.isEmpty) {
       return null;
     }
-    return widget.sourceRepository
-            .findById(widget.settingsController.activeSourceId) ??
+    return widget.sourceRepository.findById(
+          widget.settingsController.activeSourceId,
+        ) ??
         sources.first;
   }
 
@@ -331,8 +336,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               final theme = Theme.of(context);
               final colorScheme = theme.colorScheme;
               final mq = MediaQuery.of(context);
-              final maxListHeight =
-                  (mq.size.height * 0.4).clamp(96.0, 280.0).toDouble();
+              final maxListHeight = (mq.size.height * 0.4)
+                  .clamp(96.0, 280.0)
+                  .toDouble();
 
               return SingleChildScrollView(
                 padding: EdgeInsets.fromLTRB(
@@ -396,8 +402,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                 borderRadius: BorderRadius.circular(10),
                               ),
                               selected: selected,
-                              selectedTileColor:
-                                  colorScheme.primary.withValues(alpha: 0.14),
+                              selectedTileColor: colorScheme.primary.withValues(
+                                alpha: 0.14,
+                              ),
                               leading: Icon(
                                 selected
                                     ? Icons.check_circle_rounded
@@ -420,8 +427,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                 overflow: TextOverflow.ellipsis,
                               ),
                               onTap: () {
-                                widget.settingsController
-                                    .setActiveSourceId(src.id);
+                                widget.settingsController.setActiveSourceId(
+                                  src.id,
+                                );
                                 Navigator.of(sheetContext).pop();
                               },
                             );
@@ -477,10 +485,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                   children: [
                     Row(
                       children: [
-                        AppBrandLogo(
-                          settingsController: settings,
-                          size: 40,
-                        ),
+                        AppBrandLogo(settingsController: settings, size: 40),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
@@ -534,8 +539,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                     ),
                     ListTile(
                       leading: Badge(
-                        isLabelVisible:
-                            widget.followRepository.updateCount > 0,
+                        isLabelVisible: widget.followRepository.updateCount > 0,
                         smallSize: 8,
                         child: const Icon(Icons.notifications_outlined),
                       ),
@@ -578,8 +582,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         widget.updateService.checking
                             ? '正在检查更新…'
                             : (widget.updateService.availableUpdate != null
-                                ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
-                                : '检查更新'),
+                                  ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
+                                  : '检查更新'),
                         style: widget.updateService.availableUpdate != null
                             ? TextStyle(
                                 color: colorScheme.primary,
@@ -716,49 +720,55 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                 controller.open();
               }
             },
-            child: Container(
+            child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: maxWidth),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-              decoration: BoxDecoration(
-                color: colorScheme.surfaceContainerHigh,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: controller.isOpen
-                      ? colorScheme.primary
-                      : colorScheme.outlineVariant,
+              child: Ink(
+                height: 40,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 7,
                 ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: hasSource
-                          ? const Color(0xFF22C55E)
-                          : colorScheme.onSurfaceVariant,
-                    ),
+                decoration: BoxDecoration(
+                  color: colorScheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: controller.isOpen
+                        ? colorScheme.primary
+                        : colorScheme.outlineVariant,
                   ),
-                  const SizedBox(width: 7),
-                  Flexible(
-                    child: Text(
-                      active?.name ?? '未添加源',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: hasSource
+                            ? colorScheme.tertiary
+                            : colorScheme.onSurfaceVariant,
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 3),
-                  Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: 16,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                ],
+                    const SizedBox(width: 7),
+                    Flexible(
+                      child: Text(
+                        active?.name ?? '未添加源',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 16,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -862,8 +872,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
             widget.updateService.checking
                 ? '正在检查更新…'
                 : (widget.updateService.availableUpdate != null
-                    ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
-                    : '检查更新'),
+                      ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
+                      : '检查更新'),
             style: widget.updateService.availableUpdate != null
                 ? TextStyle(
                     color: colorScheme.primary,
@@ -893,7 +903,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                 controller.open();
               }
             },
-            child: Container(
+            child: Ink(
+              height: 40,
               padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
               decoration: BoxDecoration(
                 color: controller.isOpen
@@ -952,158 +963,193 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final sidebarBg = isDark ? const Color(0xFF070D17) : Colors.white;
-    final width = compact ? 168.0 : 206.0;
-
-    return Container(
+    final width = _collapsed
+        ? 72.0
+        : compact
+        ? 168.0
+        : 206.0;
+    return AnimatedContainer(
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : AppTheme.transition,
+      curve: AppTheme.curve,
       key: const ValueKey('desktop_sidebar'),
       width: width,
       decoration: BoxDecoration(
-        color: sidebarBg,
-        border: Border(
-          right: BorderSide(color: colorScheme.outlineVariant),
-        ),
+        color: theme.brightness == Brightness.dark
+            ? colorScheme.surfaceContainerLow
+            : colorScheme.surface,
+        border: Border(right: BorderSide(color: colorScheme.outlineVariant)),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // 品牌标识区
-          InkWell(
-            onTap: () => _selectChannel(BrowseChannel.home),
-            child: Container(
-              height: 60,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              alignment: Alignment.centerLeft,
-              child: Row(
-                children: [
-                  AppBrandLogo(
-                    settingsController: widget.settingsController,
-                    size: 32,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      widget.settingsController.displayAppName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 0.2,
+      child: LayoutBuilder(
+        builder: (context, size) {
+          // 按动画中每一帧的真实宽度判断，避免展开瞬间挤压标签。
+          final iconsOnly = size.maxWidth < 148;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 品牌标识区
+              InkWell(
+                onTap: () => _selectChannel(BrowseChannel.home),
+                child: Container(
+                  height: 64,
+                  padding: EdgeInsets.symmetric(horizontal: iconsOnly ? 0 : 14),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      AppBrandLogo(
+                        settingsController: widget.settingsController,
+                        size: 32,
                       ),
-                    ),
+                      if (!iconsOnly) ...[
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            widget.settingsController.displayAppName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.2,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
-          Divider(height: 1, color: colorScheme.outlineVariant),
-          Expanded(
-            child: SingleChildScrollView(
-              primary: false,
-              padding: const EdgeInsets.fromLTRB(10, 12, 10, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _SidebarSectionLabel(label: '探索频道'),
-                  _SidebarNavItem(
-                    icon: Icons.home_outlined,
-                    selectedIcon: Icons.home_rounded,
-                    label: '首页',
-                    selected: _selectedIndex == _homeIndex &&
-                        _activeChannel == BrowseChannel.home,
-                    onTap: () => _selectChannel(BrowseChannel.home),
+              Divider(height: 1, color: colorScheme.outlineVariant),
+              Expanded(
+                child: SingleChildScrollView(
+                  primary: false,
+                  padding: const EdgeInsets.fromLTRB(10, 12, 10, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (!iconsOnly) const _SidebarSectionLabel(label: '探索频道'),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        icon: Icons.home_outlined,
+                        selectedIcon: Icons.home_rounded,
+                        label: '首页',
+                        selected:
+                            _selectedIndex == _homeIndex &&
+                            _activeChannel == BrowseChannel.home,
+                        onTap: () => _selectChannel(BrowseChannel.home),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        key: const ValueKey('sidebar_ranking'),
+                        icon: Icons.local_fire_department_outlined,
+                        selectedIcon: Icons.local_fire_department_rounded,
+                        label: '排行榜',
+                        selected: _selectedIndex == _rankingIndex,
+                        onTap: () => _selectTab(_rankingIndex),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        icon: Icons.tv_outlined,
+                        selectedIcon: Icons.tv_rounded,
+                        label: '剧集',
+                        selected:
+                            _selectedIndex == _homeIndex &&
+                            _activeChannel == BrowseChannel.series,
+                        onTap: () => _selectChannel(BrowseChannel.series),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        icon: Icons.movie_outlined,
+                        selectedIcon: Icons.movie_filter_rounded,
+                        label: '电影',
+                        selected:
+                            _selectedIndex == _homeIndex &&
+                            _activeChannel == BrowseChannel.movies,
+                        onTap: () => _selectChannel(BrowseChannel.movies),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        icon: Icons.animation_outlined,
+                        selectedIcon: Icons.animation_rounded,
+                        label: '动漫',
+                        selected:
+                            _selectedIndex == _homeIndex &&
+                            _activeChannel == BrowseChannel.anime,
+                        onTap: () => _selectChannel(BrowseChannel.anime),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        icon: Icons.auto_awesome_outlined,
+                        selectedIcon: Icons.auto_awesome_rounded,
+                        label: '综艺',
+                        selected:
+                            _selectedIndex == _homeIndex &&
+                            _activeChannel == BrowseChannel.variety,
+                        onTap: () => _selectChannel(BrowseChannel.variety),
+                      ),
+                      const SizedBox(height: 12),
+                      if (!iconsOnly)
+                        const _SidebarSectionLabel(label: '我的空间')
+                      else
+                        const Divider(height: 18),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        icon: Icons.collections_bookmark_outlined,
+                        selectedIcon: Icons.collections_bookmark_rounded,
+                        label: '片库追更',
+                        badgeCount: followUpdateCount,
+                        selected: _selectedIndex == _libraryIndex,
+                        onTap: () => _selectTab(_libraryIndex),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        key: const ValueKey('sidebar_local_media'),
+                        icon: Icons.folder_outlined,
+                        selectedIcon: Icons.folder_rounded,
+                        label: '本地播放',
+                        selected: _selectedIndex == _localMediaIndex,
+                        onTap: () => _selectTab(_localMediaIndex),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        key: const ValueKey('sidebar_webdav'),
+                        icon: Icons.cloud_outlined,
+                        selectedIcon: Icons.cloud_rounded,
+                        label: '网盘/NAS',
+                        selected: _selectedIndex == _webDavIndex,
+                        onTap: () => _selectTab(_webDavIndex),
+                      ),
+                      _SidebarNavItem(
+                        iconsOnly: iconsOnly,
+                        icon: Icons.subscriptions_outlined,
+                        selectedIcon: Icons.subscriptions_rounded,
+                        label: '视频源',
+                        trailingText: sourceCount > 0 ? '$sourceCount' : null,
+                        selected: _selectedIndex == _sourcesIndex,
+                        onTap: () => _selectTab(_sourcesIndex),
+                      ),
+                    ],
                   ),
-                  _SidebarNavItem(
-                    key: const ValueKey('sidebar_ranking'),
-                    icon: Icons.local_fire_department_outlined,
-                    selectedIcon: Icons.local_fire_department_rounded,
-                    label: '排行榜',
-                    selected: _selectedIndex == _rankingIndex,
-                    onTap: () => _selectTab(_rankingIndex),
-                  ),
-                  _SidebarNavItem(
-                    icon: Icons.tv_outlined,
-                    selectedIcon: Icons.tv_rounded,
-                    label: '剧集',
-                    selected: _selectedIndex == _homeIndex &&
-                        _activeChannel == BrowseChannel.series,
-                    onTap: () => _selectChannel(BrowseChannel.series),
-                  ),
-                  _SidebarNavItem(
-                    icon: Icons.movie_outlined,
-                    selectedIcon: Icons.movie_filter_rounded,
-                    label: '电影',
-                    selected: _selectedIndex == _homeIndex &&
-                        _activeChannel == BrowseChannel.movies,
-                    onTap: () => _selectChannel(BrowseChannel.movies),
-                  ),
-                  _SidebarNavItem(
-                    icon: Icons.animation_outlined,
-                    selectedIcon: Icons.animation_rounded,
-                    label: '动漫',
-                    selected: _selectedIndex == _homeIndex &&
-                        _activeChannel == BrowseChannel.anime,
-                    onTap: () => _selectChannel(BrowseChannel.anime),
-                  ),
-                  _SidebarNavItem(
-                    icon: Icons.auto_awesome_outlined,
-                    selectedIcon: Icons.auto_awesome_rounded,
-                    label: '综艺',
-                    selected: _selectedIndex == _homeIndex &&
-                        _activeChannel == BrowseChannel.variety,
-                    onTap: () => _selectChannel(BrowseChannel.variety),
-                  ),
-                  const SizedBox(height: 12),
-                  _SidebarSectionLabel(label: '我的空间'),
-                  _SidebarNavItem(
-                    icon: Icons.collections_bookmark_outlined,
-                    selectedIcon: Icons.collections_bookmark_rounded,
-                    label: '片库追更',
-                    badgeCount: followUpdateCount,
-                    selected: _selectedIndex == _libraryIndex,
-                    onTap: () => _selectTab(_libraryIndex),
-                  ),
-                  _SidebarNavItem(
-                    key: const ValueKey('sidebar_local_media'),
-                    icon: Icons.folder_outlined,
-                    selectedIcon: Icons.folder_rounded,
-                    label: '本地播放',
-                    selected: _selectedIndex == _localMediaIndex,
-                    onTap: () => _selectTab(_localMediaIndex),
-                  ),
-                  _SidebarNavItem(
-                    key: const ValueKey('sidebar_webdav'),
-                    icon: Icons.cloud_outlined,
-                    selectedIcon: Icons.cloud_rounded,
-                    label: '☁️ 网盘/NAS',
-                    selected: _selectedIndex == _webDavIndex,
-                    onTap: () => _selectTab(_webDavIndex),
-                  ),
-                  _SidebarNavItem(
-                    icon: Icons.subscriptions_outlined,
-                    selectedIcon: Icons.subscriptions_rounded,
-                    label: '视频源',
-                    trailingText: sourceCount > 0 ? '$sourceCount' : null,
-                    selected: _selectedIndex == _sourcesIndex,
-                    onTap: () => _selectTab(_sourcesIndex),
-                  ),
-                ],
+                ),
               ),
-            ),
-          ),
-          Divider(height: 1, color: colorScheme.outlineVariant),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            child: _SidebarNavItem(
-              icon: Icons.tune_rounded,
-              selectedIcon: Icons.tune_rounded,
-              label: '设置与备份',
-              selected: false,
-              onTap: _openSettings,
-            ),
-          ),
-        ],
+              Divider(height: 1, color: colorScheme.outlineVariant),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: _SidebarNavItem(
+                  iconsOnly: iconsOnly,
+                  icon: Icons.tune_rounded,
+                  selectedIcon: Icons.tune_rounded,
+                  label: '设置与备份',
+                  selected: false,
+                  onTap: _openSettings,
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1116,94 +1162,106 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final barColor = isDark
-        ? const Color(0xF200050D)
-        : const Color(0xF5FFFFFF);
+    final barColor = theme.brightness == Brightness.dark
+        ? colorScheme.surfaceContainerLow
+        : colorScheme.surface;
     final isCompactDesktop = availableWidth < 880;
     final isSearchActive = _selectedIndex == _searchIndex;
 
     return Container(
-      height: 60,
+      height: 64,
       padding: EdgeInsets.symmetric(horizontal: isCompactDesktop ? 14 : 22),
       decoration: BoxDecoration(
         color: barColor,
-        border: Border(
-          bottom: BorderSide(color: colorScheme.outlineVariant),
-        ),
+        border: Border(bottom: BorderSide(color: colorScheme.outlineVariant)),
       ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: isCompactDesktop ? 240 : 380,
-                ),
-                child: Tooltip(
-                  message: '搜索影片（支持多源聚合搜索）',
-                  child: InkWell(
-                    key: const ValueKey('top_search_button'),
-                    borderRadius: BorderRadius.circular(22),
-                    onTap: () => _selectTab(_searchIndex),
-                    child: Container(
-                      height: 38,
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      decoration: BoxDecoration(
-                        color: isSearchActive
-                            ? colorScheme.primary.withValues(alpha: 0.14)
-                            : colorScheme.surfaceContainerHigh,
-                        borderRadius: BorderRadius.circular(22),
-                        border: Border.all(
+      child: Material(
+        type: MaterialType.transparency,
+        child: Row(
+          children: [
+            IconButton(
+              key: const ValueKey('sidebar_toggle'),
+              tooltip: _collapsed ? '展开侧栏' : '收起侧栏',
+              onPressed: () => setState(() => _collapsed = !_collapsed),
+              icon: AnimatedRotation(
+                turns: _collapsed ? .5 : 0,
+                duration: AppTheme.transition,
+                curve: AppTheme.curve,
+                child: const Icon(Icons.menu_open_rounded),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: isCompactDesktop ? 240 : 380,
+                  ),
+                  child: Tooltip(
+                    message: '搜索影片（支持多源聚合搜索）',
+                    child: InkWell(
+                      key: const ValueKey('top_search_button'),
+                      borderRadius: BorderRadius.circular(22),
+                      onTap: () => _selectTab(_searchIndex),
+                      child: Ink(
+                        height: 40,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        decoration: BoxDecoration(
                           color: isSearchActive
-                              ? colorScheme.primary
-                              : colorScheme.outlineVariant,
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.search_rounded,
-                            size: 18,
+                              ? colorScheme.primary.withValues(alpha: 0.14)
+                              : colorScheme.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(22),
+                          border: Border.all(
                             color: isSearchActive
                                 ? colorScheme.primary
-                                : colorScheme.onSurfaceVariant,
+                                : colorScheme.outlineVariant,
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              isSearchActive ? '多源聚合搜索' : '搜索影片、剧集、动漫…',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: isSearchActive
-                                    ? colorScheme.primary
-                                    : colorScheme.onSurfaceVariant,
-                                fontWeight: isSearchActive
-                                    ? FontWeight.w600
-                                    : FontWeight.normal,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.search_rounded,
+                              size: 18,
+                              color: isSearchActive
+                                  ? colorScheme.primary
+                                  : colorScheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                isSearchActive ? '多源聚合搜索' : '搜索影片、剧集、动漫…',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: isSearchActive
+                                      ? colorScheme.primary
+                                      : colorScheme.onSurfaceVariant,
+                                  fontWeight: isSearchActive
+                                      ? FontWeight.w600
+                                      : FontWeight.normal,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(width: 10),
-          _buildDesktopSourceSwitcher(
-            context,
-            active,
-            sources,
-            maxWidth: isCompactDesktop ? 148 : 200,
-          ),
-          const SizedBox(width: 10),
-          _buildDesktopProfileMenu(context),
-        ],
+            const SizedBox(width: 10),
+            _buildDesktopSourceSwitcher(
+              context,
+              active,
+              sources,
+              maxWidth: isCompactDesktop ? 148 : 200,
+            ),
+            const SizedBox(width: 10),
+            _buildDesktopProfileMenu(context),
+          ],
+        ),
       ),
     );
   }
@@ -1258,7 +1316,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                 },
                 onOpenRanking: () => _selectTab(_rankingIndex),
                 onOpenLocalMedia:
-                    widget.onOpenLocalMedia ?? () => _selectTab(_localMediaIndex),
+                    widget.onOpenLocalMedia ??
+                    () => _selectTab(_localMediaIndex),
                 onOpenWebDav:
                     widget.onOpenWebDav ?? () => _selectTab(_webDavIndex),
                 onOpenHistory: () => _openLibrary(LibraryTab.history),
@@ -1311,20 +1370,21 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               appBar: isWide
                   ? null
                   : AppBar(
-                      titleSpacing: 14,
+                      titleSpacing: constraints.maxWidth < 400 ? 8 : 14,
                       title: Row(
                         children: [
                           AppBrandLogo(
                             settingsController: widget.settingsController,
-                            size: 28,
+                            size: 26,
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           Flexible(
                             child: Text(
                               widget.settingsController.displayAppName,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.titleMedium?.copyWith(
+                                fontSize: constraints.maxWidth < 390 ? 14 : 16,
                                 fontWeight: FontWeight.w800,
                               ),
                             ),
@@ -1340,18 +1400,19 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                       ),
                       actions: [
                         Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          padding: const EdgeInsets.symmetric(vertical: 5),
                           child: InkWell(
                             key: const ValueKey('mobile_source_switcher'),
                             borderRadius: BorderRadius.circular(18),
                             onTap: _showMobileSourceSheet,
                             child: Container(
+                              height: 46,
                               constraints: BoxConstraints(
-                                maxWidth:
-                                    constraints.maxWidth < 400 ? 104 : 132,
+                                minWidth: 48,
+                                maxWidth: constraints.maxWidth < 400 ? 88 : 124,
                               ),
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
+                                horizontal: 7,
                                 vertical: 5,
                               ),
                               decoration: BoxDecoration(
@@ -1370,7 +1431,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
                                       color: active != null
-                                          ? const Color(0xFF22C55E)
+                                          ? colorScheme.tertiary
                                           : colorScheme.onSurfaceVariant,
                                     ),
                                   ),
@@ -1382,8 +1443,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                       overflow: TextOverflow.ellipsis,
                                       style: theme.textTheme.labelSmall
                                           ?.copyWith(
-                                        fontWeight: FontWeight.w600,
-                                      ),
+                                            fontWeight: FontWeight.w600,
+                                          ),
                                     ),
                                   ),
                                   const Icon(
@@ -1398,10 +1459,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         IconButton(
                           key: const ValueKey('mobile_local_media_button'),
                           tooltip: '本地播放',
-                          visualDensity: VisualDensity.compact,
-                          constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 46,
+                            height: 46,
                           ),
                           onPressed: () => _selectTab(_localMediaIndex),
                           icon: const Icon(Icons.folder_outlined),
@@ -1409,10 +1469,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         IconButton(
                           key: const ValueKey('mobile_webdav_button'),
                           tooltip: '网盘/NAS',
-                          visualDensity: VisualDensity.compact,
-                          constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 46,
+                            height: 46,
                           ),
                           onPressed: () => _selectTab(_webDavIndex),
                           icon: const Icon(Icons.cloud_outlined),
@@ -1420,10 +1479,9 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         IconButton(
                           key: const ValueKey('mobile_profile_button'),
                           tooltip: '我',
-                          visualDensity: VisualDensity.compact,
-                          constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 46,
+                            height: 46,
                           ),
                           onPressed: _showMobileProfileSheet,
                           icon: Badge(
@@ -1461,7 +1519,21 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                           child: IndexedStack(
                             key: _indexedStackKey,
                             index: _selectedIndex,
-                            children: pages,
+                            children: [
+                              for (var i = 0; i < pages.length; i++)
+                                AnimatedOpacity(
+                                  opacity: i == _selectedIndex ? 1 : 0,
+                                  duration:
+                                      MediaQuery.disableAnimationsOf(context)
+                                      ? Duration.zero
+                                      : AppTheme.quick,
+                                  curve: AppTheme.curve,
+                                  child: TickerMode(
+                                    enabled: i == _selectedIndex,
+                                    child: pages[i],
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ],
@@ -1478,8 +1550,10 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         ),
                       ),
                       child: NavigationBar(
-                        selectedIndex:
-                            _selectedIndex < 4 ? _selectedIndex : _homeIndex,
+                        height: constraints.maxHeight < 420 ? 60 : 72,
+                        selectedIndex: _selectedIndex < 4
+                            ? _selectedIndex
+                            : _homeIndex,
                         onDestinationSelected: _selectTab,
                         destinations: [
                           const NavigationDestination(
@@ -1552,6 +1626,7 @@ class _SidebarSectionLabel extends StatelessWidget {
 class _SidebarNavItem extends StatelessWidget {
   const _SidebarNavItem({
     super.key,
+    required this.iconsOnly,
     required this.icon,
     required this.selectedIcon,
     required this.label,
@@ -1568,78 +1643,83 @@ class _SidebarNavItem extends StatelessWidget {
   final VoidCallback onTap;
   final int badgeCount;
   final String? trailingText;
+  final bool iconsOnly;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 3),
-      child: Material(
-        color: selected
-            ? colorScheme.primary.withValues(alpha: 0.14)
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(10),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onTap,
-          child: Container(
-            height: 40,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Row(
-              children: [
-                Icon(
-                  selected ? selectedIcon : icon,
-                  size: 19,
-                  color: selected
-                      ? colorScheme.primary
-                      : colorScheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected
-                          ? colorScheme.primary
-                          : colorScheme.onSurface,
-                    ),
-                  ),
-                ),
-                if (badgeCount > 0)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 1,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colorScheme.error,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      badgeCount > 99 ? '99+' : '$badgeCount',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  )
-                else if (trailingText != null)
-                  Text(
-                    trailingText!,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-              ],
-            ),
-          ),
+    final glyph = Icon(
+      selected ? selectedIcon : icon,
+      size: 21,
+      color: selected ? colorScheme.primary : colorScheme.onSurfaceVariant,
+    );
+    final tile = Material(
+      color: selected ? colorScheme.primaryContainer : Colors.transparent,
+      animationDuration: AppTheme.quick,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppTheme.controlRadius),
+        side: BorderSide(
+          color: selected
+              ? colorScheme.primary.withValues(alpha: .28)
+              : Colors.transparent,
         ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: SizedBox(
+          height: 43,
+          child: iconsOnly
+              ? Center(
+                  child: Badge(isLabelVisible: badgeCount > 0, child: glyph),
+                )
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  child: Row(
+                    children: [
+                      glyph,
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontWeight: selected
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: selected
+                                ? colorScheme.onPrimaryContainer
+                                : colorScheme.onSurface,
+                          ),
+                        ),
+                      ),
+                      if (badgeCount > 0)
+                        Badge(
+                          label: Text(
+                            badgeCount > 99 ? "99+" : badgeCount.toString(),
+                          ),
+                        )
+                      else if (trailingText != null)
+                        Text(
+                          trailingText!,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+        ),
+      ),
+    );
+    return Semantics(
+      selected: selected,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 3),
+        child: iconsOnly ? Tooltip(message: label, child: tile) : tile,
       ),
     );
   }

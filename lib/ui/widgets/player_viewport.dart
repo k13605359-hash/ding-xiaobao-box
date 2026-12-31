@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,7 +11,11 @@ import '../../core/security/security_guard.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
+import '../theme/app_theme.dart';
+import 'cinema_widgets.dart';
 import 'picked_file.dart';
+
+part 'playback_controls.dart';
 
 /// 格式化播放时间（mm:ss 或 hh:mm:ss）。
 String formatPlaybackDuration(Duration d) {
@@ -54,6 +59,7 @@ class PlayerViewport extends StatefulWidget {
     this.subtitleService,
     this.bottomRightOverlay,
     this.onRequestFocus,
+    this.onOpenEpisodes,
   });
 
   final GlobalKey<VideoState> videoKey;
@@ -66,16 +72,114 @@ class PlayerViewport extends StatefulWidget {
   final SubtitleService? subtitleService;
   final Widget? bottomRightOverlay;
   final VoidCallback? onRequestFocus;
+  final Future<void> Function(BuildContext context)? onOpenEpisodes;
 
   @override
   State<PlayerViewport> createState() => _PlayerViewportState();
 }
 
 class _PlayerViewportState extends State<PlayerViewport> {
+  static const double _singleRowWidth = 592;
   static const Color _theaterBarBg = Color(0xFF0B111B);
   static const Color _theaterBorder = Color(0xFF1F2B3D);
-  static const Color _primeAccent = Color(0xFF00A8E1);
+  static const Color _primeAccent = AppTheme.primeCyan;
   static const Color _osdBrightText = Color(0xFFF3F6FA);
+
+  // media_kit 全屏是另一条路由。普通/全屏共用状态，通过 controls 构建同一套画面控件。
+  final _surface = ValueNotifier<int>(0);
+  Timer? _hideTimer;
+  bool _controlsVisible = true;
+  bool _locked = false;
+  bool _remaining = false;
+  bool _draggingThumb = false;
+  bool _menuOpen = false;
+
+  void _repaintSurface() {
+    if (mounted) _surface.value++;
+  }
+
+  void _setControls(bool visible) {
+    _hideTimer?.cancel();
+    if (_locked) return;
+    if (_controlsVisible != visible) {
+      _controlsVisible = visible;
+      _repaintSurface();
+    }
+    if (visible &&
+        !_menuOpen &&
+        !_draggingThumb &&
+        widget.playerController.isPlaying) {
+      _hideTimer = Timer(const Duration(seconds: 4), () {
+        if (mounted && !_menuOpen && !_draggingThumb) _setControls(false);
+      });
+    }
+  }
+
+  void _setDragging(bool value) {
+    _draggingThumb = value;
+    _setControls(true);
+  }
+
+  void _toggleLock() {
+    _hideTimer?.cancel();
+    _endTempSpeed(silent: true);
+    _handleHorizontalDragCancel();
+    _handleVerticalDragCancel();
+    _clearOsd();
+    _draggingThumb = false;
+    _lastTapAt = null;
+    _lastDoubleTapAt = null;
+    setState(() => _locked = !_locked);
+    _repaintSurface();
+    if (!_locked) _setControls(true);
+  }
+
+  void _setMenuOpen(bool value) {
+    if (!mounted) return;
+    _menuOpen = value;
+    _setControls(true);
+  }
+
+  Future<void> _present(Future<void> Function() open) async {
+    if (_locked || _menuOpen) return;
+    _setMenuOpen(true);
+    try {
+      await open();
+    } finally {
+      _setMenuOpen(false);
+    }
+  }
+
+  Future<void> _openAudioSheet(BuildContext anchor) async {
+    final player = widget.playerController;
+    final generation = player.playbackGeneration;
+    final track = await showModalBottomSheet<AudioTrack>(
+      context: anchor,
+      useRootNavigator: true,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => _TrackSheet(player: player, generation: generation),
+    );
+    if (!mounted || track == null || generation != player.playbackGeneration) {
+      return;
+    }
+    final ok = await player.selectAudioTrack(track, generation: generation);
+    if (!mounted || generation != player.playbackGeneration) return;
+    _showOsd(ok ? '音轨 · ${_TrackSheet.label(track)}' : '音轨切换失败');
+  }
+
+  @override
+  void didUpdateWidget(covariant PlayerViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.playerController != widget.playerController) {
+      oldWidget.playerController.removeListener(_onPlayerStateTick);
+      widget.playerController.addListener(_onPlayerStateTick);
+    }
+    // 片尾倒计时、选集回调由详情页更新，全屏路由也需要拿到新值。
+    WidgetsBinding.instance.addPostFrameCallback((_) => _repaintSurface());
+  }
+
+  bool _wasPlaying = false;
 
   String? _osdMessage;
   Timer? _osdTimer;
@@ -92,20 +196,29 @@ class _PlayerViewportState extends State<PlayerViewport> {
   double _dragSeekDeltaSeconds = 0.0;
   bool _isVerticalDragging = false;
   bool _verticalDragIsLeft = false;
-  EdgeInsets _lastSyncedSubtitlePadding =
-      const EdgeInsets.fromLTRB(16, 0, 16, 28);
+  TapDownDetails? _doubleTap;
+  final _insets = Expando<EdgeInsets>();
 
   @override
   void initState() {
     super.initState();
     _observedPlaybackGen = widget.playerController.playbackGeneration;
     widget.playerController.addListener(_onPlayerStateTick);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _onPlayerStateTick();
+    });
   }
 
   void _onPlayerStateTick() {
+    final playing = widget.playerController.isPlaying;
+    if (playing != _wasPlaying) {
+      _wasPlaying = playing;
+      _setControls(true);
+    }
     final gen = widget.playerController.playbackGeneration;
     if (gen != _observedPlaybackGen) {
       _observedPlaybackGen = gen;
+      _draggingThumb = false;
       if (_tempSpeedActive) {
         _endTempSpeed(silent: true);
       }
@@ -119,6 +232,8 @@ class _PlayerViewportState extends State<PlayerViewport> {
       _tempSpeedActive = false;
       unawaited(widget.playerController.setRate(_rateBeforeTempSpeed));
     }
+    _hideTimer?.cancel();
+    _surface.dispose();
     _osdTimer?.cancel();
     super.dispose();
   }
@@ -126,11 +241,13 @@ class _PlayerViewportState extends State<PlayerViewport> {
   void _showOsd(String text, {bool pinned = false}) {
     _osdTimer?.cancel();
     if (!mounted) return;
-    setState(() => _osdMessage = text);
+    _osdMessage = text;
+    _repaintSurface();
     if (!pinned) {
       _osdTimer = Timer(const Duration(milliseconds: 1400), () {
         if (mounted) {
-          setState(() => _osdMessage = null);
+          _osdMessage = null;
+          _repaintSurface();
         }
       });
     }
@@ -139,11 +256,12 @@ class _PlayerViewportState extends State<PlayerViewport> {
   void _clearOsd() {
     _osdTimer?.cancel();
     if (!mounted) return;
-    setState(() => _osdMessage = null);
+    _osdMessage = null;
+    _repaintSurface();
   }
 
   void _startTempSpeed() {
-    if (!widget.settingsController.touchGesturesEnabled) return;
+    if (_locked || !widget.settingsController.touchGesturesEnabled) return;
     final now = DateTime.now();
     // 禁止在双击触发窗口内误触发长按临时倍速。
     if (_lastDoubleTapAt != null &&
@@ -226,7 +344,9 @@ class _PlayerViewportState extends State<PlayerViewport> {
     final deltaSec = _dragSeekDeltaSeconds.round();
     _dragSeekDeltaSeconds = 0.0;
     if (deltaSec != 0) {
-      unawaited(widget.playerController.seekRelative(Duration(seconds: deltaSec)));
+      unawaited(
+        widget.playerController.seekRelative(Duration(seconds: deltaSec)),
+      );
       _showOsd(deltaSec > 0 ? '快进 ${deltaSec}s' : '快退 ${-deltaSec}s');
     } else {
       _clearOsd();
@@ -264,12 +384,12 @@ class _PlayerViewportState extends State<PlayerViewport> {
     if (_verticalDragIsLeft) {
       // 左侧上下滑：纯 Flutter 零权限亮度遮罩（30% ~ 100%）。
       final next = (_brightnessLevel + deltaRatio * 0.85).clamp(0.30, 1.00);
-      setState(() => _brightnessLevel = next);
+      _brightnessLevel = next;
       _showOsd('亮度 ${(next * 100).round()}%', pinned: true);
     } else {
       // 右侧上下滑：音量（0% ~ 100%）。
-      final nextVol =
-          (widget.playerController.volume + deltaRatio * 100.0).clamp(0.0, 100.0);
+      final nextVol = (widget.playerController.volume + deltaRatio * 100.0)
+          .clamp(0.0, 100.0);
       unawaited(widget.playerController.setVolume(nextVol));
       _showOsd('音量 ${nextVol.round()}%', pinned: true);
     }
@@ -291,15 +411,13 @@ class _PlayerViewportState extends State<PlayerViewport> {
     _clearOsd();
   }
 
-  void _syncSubtitleViewPadding(EdgeInsets desired) {
-    if (desired == _lastSyncedSubtitlePadding) return;
-    _lastSyncedSubtitlePadding = desired;
+  void _syncSubtitleViewPadding(VideoState? state, double bottom) {
+    if (state == null) return;
+    final desired = EdgeInsets.fromLTRB(16, 0, 16, bottom);
+    if (_insets[state] == desired) return;
+    _insets[state] = desired;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final state = widget.videoKey.currentState;
-      if (state != null) {
-        state.setSubtitleViewPadding(desired);
-      }
+      if (mounted && state.mounted) state.setSubtitleViewPadding(desired);
     });
   }
 
@@ -374,208 +492,232 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                  SwitchListTile(
-                    dense: true,
-                    title: const Text('显示字幕'),
-                    value: player.subtitlesEnabled,
-                    onChanged: (v) {
-                      if (!v) _subtitleLoadSeq += 1;
-                      unawaited(player.setSubtitlesEnabled(v));
-                    },
-                  ),
-                  ListTile(
-                    dense: true,
-                    title: const Text('关闭字幕'),
-                    trailing: player.selectedSubtitle.id == 'no'
-                        ? const Icon(Icons.check_rounded)
-                        : null,
-                    onTap: () {
-                      _subtitleLoadSeq += 1;
-                      unawaited(player.selectSubtitleTrack(SubtitleTrack.no()));
-                    },
-                  ),
-                  ListTile(
-                    dense: true,
-                    title: const Text('自动选择内置字幕'),
-                    onTap: () {
-                      _subtitleLoadSeq += 1;
-                      unawaited(
-                        player.selectSubtitleTrack(SubtitleTrack.auto()),
-                      );
-                    },
-                  ),
-                  for (final track in tracks)
-                    ListTile(
-                      dense: true,
-                      title: Text(
-                        (track.title?.trim().isNotEmpty ?? false)
-                            ? track.title!
-                            : (track.language ?? '字幕轨 ${track.id}'),
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(18, 0, 18, 8),
+                        child: SectionHeading(
+                          Icons.closed_caption_rounded,
+                          '字幕与样式',
+                        ),
                       ),
-                      subtitle: track.language == null
-                          ? null
-                          : Text(track.language!),
-                      trailing: player.selectedSubtitle.id == track.id
-                          ? const Icon(Icons.check_rounded)
-                          : null,
-                      onTap: () {
-                        _subtitleLoadSeq += 1;
-                        unawaited(player.selectSubtitleTrack(track));
-                      },
-                    ),
-                  const Divider(height: 1),
-                  ListTile(
-                    dense: true,
-                    leading: const Icon(Icons.link_rounded),
-                    enabled: hasMedia,
-                    title: const Text('加载远程字幕（WebVTT / SRT）'),
-                    subtitle: hasMedia
-                        ? null
-                        : const Text('请先开始播放剧集后再加载外挂字幕'),
-                    onTap: hasMedia
-                        ? () {
-                            Navigator.of(sheetContext).pop();
-                            unawaited(_loadRemoteSubtitle(anchorContext));
-                          }
-                        : null,
-                  ),
-                  ListTile(
-                    dense: true,
-                    leading: const Icon(Icons.file_open_outlined),
-                    enabled: hasMedia,
-                    title: const Text('导入本地字幕文件'),
-                    subtitle: hasMedia
-                        ? null
-                        : const Text('请先开始播放剧集后再加载外挂字幕'),
-                    onTap: hasMedia
-                        ? () {
-                            Navigator.of(sheetContext).pop();
-                            unawaited(_loadLocalSubtitle(anchorContext));
-                          }
-                        : null,
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
+                      SwitchListTile(
+                        dense: true,
+                        title: const Text('显示字幕'),
+                        value: player.subtitlesEnabled,
+                        onChanged: (v) {
+                          if (!v) _subtitleLoadSeq += 1;
+                          unawaited(player.setSubtitlesEnabled(v));
+                        },
+                      ),
+                      ListTile(
+                        dense: true,
+                        title: const Text('关闭字幕'),
+                        trailing: player.selectedSubtitle.id == 'no'
+                            ? const Icon(Icons.check_rounded)
+                            : null,
+                        onTap: () {
+                          _subtitleLoadSeq += 1;
+                          unawaited(
+                            player.selectSubtitleTrack(SubtitleTrack.no()),
+                          );
+                        },
+                      ),
+                      ListTile(
+                        dense: true,
+                        title: const Text('自动选择内置字幕'),
+                        onTap: () {
+                          _subtitleLoadSeq += 1;
+                          unawaited(
+                            player.selectSubtitleTrack(SubtitleTrack.auto()),
+                          );
+                        },
+                      ),
+                      for (final track in tracks)
+                        ListTile(
+                          dense: true,
+                          title: Text(
+                            (track.title?.trim().isNotEmpty ?? false)
+                                ? track.title!
+                                : (track.language ?? '字幕轨 ${track.id}'),
+                          ),
+                          subtitle: track.language == null
+                              ? null
+                              : Text(track.language!),
+                          trailing: player.selectedSubtitle.id == track.id
+                              ? const Icon(Icons.check_rounded)
+                              : null,
+                          onTap: () {
+                            _subtitleLoadSeq += 1;
+                            unawaited(player.selectSubtitleTrack(track));
+                          },
+                        ),
+                      const Divider(height: 1),
+                      ListTile(
+                        dense: true,
+                        leading: const Icon(Icons.link_rounded),
+                        enabled: hasMedia,
+                        title: const Text('加载远程字幕（WebVTT / SRT）'),
+                        subtitle: hasMedia
+                            ? null
+                            : const Text('请先开始播放剧集后再加载外挂字幕'),
+                        onTap: hasMedia
+                            ? () {
+                                Navigator.of(sheetContext).pop();
+                                unawaited(_loadRemoteSubtitle(anchorContext));
+                              }
+                            : null,
+                      ),
+                      ListTile(
+                        dense: true,
+                        leading: const Icon(Icons.file_open_outlined),
+                        enabled: hasMedia,
+                        title: const Text('导入本地字幕文件'),
+                        subtitle: hasMedia
+                            ? null
+                            : const Text('请先开始播放剧集后再加载外挂字幕'),
+                        onTap: hasMedia
+                            ? () {
+                                Navigator.of(sheetContext).pop();
+                                unawaited(_loadLocalSubtitle(anchorContext));
+                              }
+                            : null,
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('字幕大小'),
-                            for (final size in const [16.0, 22.0, 28.0])
-                              ChoiceChip(
-                                label: Text(
-                                  size <= 16
-                                      ? '小'
-                                      : size >= 28
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                const Text('字幕大小'),
+                                for (final size in const [16.0, 22.0, 28.0])
+                                  ChoiceChip(
+                                    label: Text(
+                                      size <= 16
+                                          ? '小'
+                                          : size >= 28
                                           ? '大'
                                           : '中',
+                                    ),
+                                    selected:
+                                        (widget
+                                                    .settingsController
+                                                    .subtitleFontSize -
+                                                size)
+                                            .abs() <
+                                        0.1,
+                                    onSelected: (_) => widget.settingsController
+                                        .setSubtitleFontSize(size),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                const Text('字幕颜色'),
+                                for (final preset in SubtitleColorPreset.values)
+                                  ChoiceChip(
+                                    label: Text(preset.label),
+                                    selected:
+                                        widget
+                                            .settingsController
+                                            .subtitleColorPreset ==
+                                        preset,
+                                    onSelected: (_) => widget.settingsController
+                                        .setSubtitleColorPreset(preset),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                const Text('底条背景'),
+                                for (final bg in SubtitleBgOpacityPreset.values)
+                                  ChoiceChip(
+                                    label: Text(bg.label),
+                                    selected:
+                                        widget
+                                            .settingsController
+                                            .subtitleBgOpacityPreset ==
+                                        bg,
+                                    onSelected: (_) => widget.settingsController
+                                        .setSubtitleBgOpacityPreset(bg),
+                                  ),
+                                FilterChip(
+                                  label: const Text('文字描边阴影'),
+                                  selected: widget
+                                      .settingsController
+                                      .subtitleShadowEnabled,
+                                  onSelected: (v) => widget.settingsController
+                                      .setSubtitleShadowEnabled(v),
                                 ),
-                                selected: (widget.settingsController
-                                            .subtitleFontSize -
-                                        size)
-                                    .abs() <
-                                    0.1,
-                                onSelected: (_) => widget.settingsController
-                                    .setSubtitleFontSize(size),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            const Text(
+                              '字幕时间轴偏移（±0.1s 微调）',
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            if (player.subtitleDelayWriteFailed)
+                              Text(
+                                '字幕偏移调整失败，请重试。',
+                                style: TextStyle(
+                                  color: Theme.of(context).colorScheme.error,
+                                ),
                               ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            const Text('字幕颜色'),
-                            for (final preset in SubtitleColorPreset.values)
-                              ChoiceChip(
-                                label: Text(preset.label),
-                                selected: widget.settingsController
-                                        .subtitleColorPreset ==
-                                    preset,
-                                onSelected: (_) => widget.settingsController
-                                    .setSubtitleColorPreset(preset),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            const Text('底条背景'),
-                            for (final bg in SubtitleBgOpacityPreset.values)
-                              ChoiceChip(
-                                label: Text(bg.label),
-                                selected: widget.settingsController
-                                        .subtitleBgOpacityPreset ==
-                                    bg,
-                                onSelected: (_) => widget.settingsController
-                                    .setSubtitleBgOpacityPreset(bg),
-                              ),
-                            FilterChip(
-                              label: const Text('文字描边阴影'),
-                              selected: widget
-                                  .settingsController.subtitleShadowEnabled,
-                              onSelected: (v) => widget.settingsController
-                                  .setSubtitleShadowEnabled(v),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        const Text(
-                          '字幕时间轴偏移（±0.1s 微调）',
-                          style: TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        if (player.subtitleDelayWriteFailed)
-                          Text(
-                            '字幕偏移调整失败，请重试。',
-                            style: TextStyle(color: Theme.of(context).colorScheme.error),
-                          ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            OutlinedButton(
-                              onPressed: () =>
-                                  unawaited(player.adjustSubtitleDelay(-0.5)),
-                              child: const Text('-0.5s'),
-                            ),
-                            OutlinedButton(
-                              onPressed: () =>
-                                  unawaited(player.adjustSubtitleDelay(-0.1)),
-                              child: const Text('-0.1s'),
-                            ),
-                            ActionChip(
-                              key: const ValueKey('subtitle_delay_reset_chip'),
-                              label: Text(
-                                '${player.subtitleDelaySeconds >= 0 ? '+' : ''}${player.subtitleDelaySeconds.toStringAsFixed(1)}s（归零）',
-                              ),
-                              onPressed: () =>
-                                  unawaited(player.setSubtitleDelay(0.0)),
-                            ),
-                            OutlinedButton(
-                              onPressed: () =>
-                                  unawaited(player.adjustSubtitleDelay(0.1)),
-                              child: const Text('+0.1s'),
-                            ),
-                            OutlinedButton(
-                              onPressed: () =>
-                                  unawaited(player.adjustSubtitleDelay(0.5)),
-                              child: const Text('+0.5s'),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                OutlinedButton(
+                                  onPressed: () => unawaited(
+                                    player.adjustSubtitleDelay(-0.5),
+                                  ),
+                                  child: const Text('-0.5s'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => unawaited(
+                                    player.adjustSubtitleDelay(-0.1),
+                                  ),
+                                  child: const Text('-0.1s'),
+                                ),
+                                ActionChip(
+                                  key: const ValueKey(
+                                    'subtitle_delay_reset_chip',
+                                  ),
+                                  label: Text(
+                                    '${player.subtitleDelaySeconds >= 0 ? '+' : ''}${player.subtitleDelaySeconds.toStringAsFixed(1)}s（归零）',
+                                  ),
+                                  onPressed: () =>
+                                      unawaited(player.setSubtitleDelay(0.0)),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => unawaited(
+                                    player.adjustSubtitleDelay(0.1),
+                                  ),
+                                  child: const Text('+0.1s'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => unawaited(
+                                    player.adjustSubtitleDelay(0.5),
+                                  ),
+                                  child: const Text('+0.5s'),
+                                ),
+                              ],
                             ),
                           ],
                         ),
-                      ],
-                    ),
-                  ),
+                      ),
                     ],
                   ),
                 );
@@ -587,11 +729,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
     );
   }
 
-  bool _isSubtitleRequestStale(
-    int reqSeq,
-    int generation,
-    String playingUrl,
-  ) {
+  bool _isSubtitleRequestStale(int reqSeq, int generation, String playingUrl) {
     final player = widget.playerController;
     return !mounted ||
         reqSeq != _subtitleLoadSeq ||
@@ -602,9 +740,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
   Future<void> _loadRemoteSubtitle([BuildContext? anchorContext]) async {
     final fromFullscreen =
         (widget.videoKey.currentState?.isFullscreen() ?? false) ||
-            (anchorContext != null && !identical(anchorContext, context));
-    final dialogCtx =
-        (anchorContext != null && anchorContext.mounted) ? anchorContext : context;
+        (anchorContext != null && !identical(anchorContext, context));
+    final dialogCtx = (anchorContext != null && anchorContext.mounted)
+        ? anchorContext
+        : context;
     final messenger = ScaffoldMessenger.maybeOf(dialogCtx);
 
     final player = widget.playerController;
@@ -629,9 +768,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
         title: const Text('加载远程字幕'),
         content: TextField(
           controller: controller,
-          decoration: const InputDecoration(
-            labelText: '字幕地址（http/https）',
-          ),
+          decoration: const InputDecoration(labelText: '字幕地址（http/https）'),
         ),
         actions: [
           TextButton(
@@ -660,10 +797,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
       if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
         return;
       }
-      final loaded = await player.loadExternalSubtitleData(
-        vtt,
-        title: '远程字幕',
-      );
+      final loaded = await player.loadExternalSubtitleData(vtt, title: '远程字幕');
       if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
         return;
       }
@@ -697,9 +831,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
   Future<void> _loadLocalSubtitle([BuildContext? anchorContext]) async {
     final fromFullscreen =
         (widget.videoKey.currentState?.isFullscreen() ?? false) ||
-            (anchorContext != null && !identical(anchorContext, context));
-    final activeCtx =
-        (anchorContext != null && anchorContext.mounted) ? anchorContext : context;
+        (anchorContext != null && !identical(anchorContext, context));
+    final activeCtx = (anchorContext != null && anchorContext.mounted)
+        ? anchorContext
+        : context;
     final messenger = ScaffoldMessenger.maybeOf(activeCtx);
 
     final player = widget.playerController;
@@ -717,10 +852,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
     final playingUrl = player.currentUrlSanitized;
 
     try {
-      const group = XTypeGroup(
-        label: '字幕文件',
-        extensions: ['vtt', 'srt'],
-      );
+      const group = XTypeGroup(label: '字幕文件', extensions: ['vtt', 'srt']);
       final file = await openFile(acceptedTypeGroups: const [group]);
       if (file == null) return;
       if (!mounted || _isSubtitleRequestStale(reqSeq, generation, playingUrl)) {
@@ -849,618 +981,804 @@ class _PlayerViewportState extends State<PlayerViewport> {
           unawaited(_stepSpeed(-1)),
       const SingleActivator(LogicalKeyboardKey.bracketRight): () =>
           unawaited(_stepSpeed(1)),
-      const SingleActivator(LogicalKeyboardKey.keyF): () =>
-          unawaited(widget.videoKey.currentState?.toggleFullscreen() ??
-              Future<void>.value()),
+      const SingleActivator(LogicalKeyboardKey.keyF): () => unawaited(
+        widget.videoKey.currentState?.toggleFullscreen() ??
+            Future<void>.value(),
+      ),
       if (widget.onNextEpisode != null)
         const SingleActivator(LogicalKeyboardKey.keyN): widget.onNextEpisode!,
       if (widget.onPreviousEpisode != null)
         const SingleActivator(LogicalKeyboardKey.keyP):
             widget.onPreviousEpisode!,
+      const SingleActivator(LogicalKeyboardKey.escape): () => unawaited(
+        widget.videoKey.currentState?.exitFullscreen() ?? Future<void>.value(),
+      ),
     };
   }
 
-  Widget _buildSpeedControlButton({required bool overlayStyle}) {
+  Widget _speedButton() {
     final currentSpeed = widget.playerController.rate;
-    final label = formatPlaybackSpeed(currentSpeed);
-
     return PopupMenuButton<double>(
       tooltip: '播放倍速（快捷键 [ / ]）',
       initialValue: AppSettingsController.normalizeSpeed(currentSpeed),
-      onSelected: (value) => unawaited(_setSpeed(value)),
+      onOpened: () => _setMenuOpen(true),
+      onCanceled: () => _setMenuOpen(false),
+      onSelected: (value) {
+        _setMenuOpen(false);
+        unawaited(_setSpeed(value));
+      },
       itemBuilder: (context) => [
         for (final speed in AppSettingsController.supportedSpeeds)
           CheckedPopupMenuItem<double>(
             value: speed,
             checked: (speed - currentSpeed).abs() < 0.01,
-            child: Text(
-              speed == 1.0 ? '1.0x（正常）' : formatPlaybackSpeed(speed),
-            ),
+            child: Text(speed == 1.0 ? '1.0x（正常）' : formatPlaybackSpeed(speed)),
           ),
       ],
-      child: overlayStyle
-          ? Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: SizedBox(
+        width: 54,
+        height: 44,
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            decoration: BoxDecoration(
+              color: Colors.white10,
+              border: Border.all(color: Colors.white24),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
               child: Text(
-                label,
+                formatPlaybackSpeed(currentSpeed),
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            )
-          : Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
-              ),
-              child: Text(
-                label,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _preferencesButton() => SizedBox.square(
+    dimension: 44,
+    child: PopupMenuButton<String>(
+      tooltip: '解码与手势',
+      icon: const Icon(Icons.tune_rounded, color: _osdBrightText),
+      onOpened: () => _setMenuOpen(true),
+      onCanceled: () => _setMenuOpen(false),
+      onSelected: (value) async {
+        _setMenuOpen(false);
+        if (value == 'compat_decode') {
+          final next = !widget.settingsController.compatibleDecodeMode;
+          final settings = widget.settingsController;
+          final ok = await widget.playerController.setCompatibleDecodeMode(
+            next,
+          );
+          if (!ok) {
+            _showOsd('切换解码模式失败，请重试。');
+            return;
+          }
+          await settings.setCompatibleDecodeMode(next);
+          _showOsd(next ? '已开启兼容解码模式（软解）' : '已恢复硬件加速解码');
+        } else if (value == 'touch_gestures') {
+          final next = !widget.settingsController.touchGesturesEnabled;
+          await widget.settingsController.setTouchGesturesEnabled(next);
+          if (!next) {
+            _endTempSpeed(silent: true);
+          }
+          _showOsd(next ? '已开启触屏滑动与长按手势' : '已关闭触屏手势（防误触）');
+        }
+      },
+      itemBuilder: (_) => [
+        CheckedPopupMenuItem<String>(
+          value: 'compat_decode',
+          checked: widget.settingsController.compatibleDecodeMode,
+          child: const Text('兼容解码模式（黑屏/花屏开启）'),
+        ),
+        CheckedPopupMenuItem<String>(
+          value: 'touch_gestures',
+          checked: widget.settingsController.touchGesturesEnabled,
+          child: const Text('触屏滑动与长按手势'),
+        ),
+      ],
+    ),
+  );
+
+  Widget _toolbar(BuildContext context, {required bool fullscreen}) {
+    final player = widget.playerController;
+    final active = player.hasActiveMedia;
+    final openEpisodes = widget.onOpenEpisodes;
+    Widget button(
+      String label,
+      IconData icon,
+      VoidCallback? press, {
+      bool main = false,
+    }) {
+      return SizedBox.square(
+        dimension: 44,
+        child: IconButton(
+          tooltip: label,
+          padding: EdgeInsets.zero,
+          color: main ? _primeAccent : Colors.white,
+          disabledColor: Colors.white30,
+          icon: Icon(icon, size: main ? 32 : 23),
+          onPressed: press,
+        ),
+      );
+    }
+
+    final transport = [
+      button('上一集（P）', Icons.skip_previous_rounded, widget.onPreviousEpisode),
+      button(
+        '暂停/继续（Space）',
+        player.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+        active ? player.playOrPause : null,
+        main: true,
+      ),
+      button('下一集（N）', Icons.skip_next_rounded, widget.onNextEpisode),
+      button(
+        player.volume <= 0 ? '取消静音（M）' : '静音（M）',
+        player.volume <= 0 ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+        _toggleMute,
+      ),
+    ];
+    final clock = _PlaybackTime(
+      player: player,
+      remaining: _remaining,
+      onTap: () {
+        setState(() => _remaining = !_remaining);
+        _repaintSurface();
+        _setControls(true);
+      },
+    );
+    final tools = [
+      _speedButton(),
+      button(
+        '字幕',
+        player.subtitlesEnabled
+            ? Icons.closed_caption_rounded
+            : Icons.closed_caption_disabled_rounded,
+        () => _present(() => _openSubtitleSheet(context)),
+      ),
+      button(
+        '音轨',
+        Icons.multitrack_audio_rounded,
+        () => _present(() => _openAudioSheet(context)),
+      ),
+      if (openEpisodes != null)
+        button(
+          '选集',
+          Icons.video_library_outlined,
+          () => _present(() => openEpisodes(context)),
+        ),
+      _preferencesButton(),
+      button('停止', Icons.stop_rounded, player.stop),
+    ];
+    final expand = button(
+      fullscreen ? '退出全屏' : '全屏',
+      fullscreen ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+      player.videoController == null
+          ? null
+          : () => unawaited(widget.videoKey.currentState?.toggleFullscreen()),
+    );
+    return LayoutBuilder(
+      builder: (context, size) {
+        if (size.maxWidth >= _singleRowWidth) {
+          return Row(
+            children: [
+              ...transport,
+              if (size.maxWidth >= 700)
+                SizedBox(
+                  width: 94,
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 3,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 5,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(
+                        overlayRadius: 12,
+                      ),
+                      showValueIndicator: ShowValueIndicator.onDrag,
+                    ),
+                    child: Slider(
+                      key: const ValueKey('player_volume'),
+                      value: player.volume.clamp(0.0, 100.0),
+                      max: 100,
+                      label: '${player.volume.round()}%',
+                      activeColor: _primeAccent,
+                      inactiveColor: Colors.white24,
+                      onChangeStart: (_) => _setDragging(true),
+                      onChangeEnd: (_) => _setDragging(false),
+                      onChanged: (v) => unawaited(player.setVolume(v)),
+                    ),
+                  ),
+                ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 142),
+                    child: clock,
+                  ),
+                ),
+              ),
+              ...tools,
+              expand,
+            ],
+          );
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                ...transport,
+                Expanded(child: clock),
+                expand,
+              ],
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: tools,
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildFooter(BuildContext context) {
+    final player = widget.playerController;
+    return Container(
+      decoration: const BoxDecoration(
+        color: _theaterBarBg,
+        border: Border(top: BorderSide(color: _theaterBorder)),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final status = Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            child: Text(
+              player.hasPlaybackError
+                  ? player.statusText
+                  : (widget.statusOverride ?? player.statusText),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: player.hasPlaybackError
+                    ? const Color(0xFFFFACAC)
+                    : const Color(0xFFB8C6DA),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          );
+          final bar = _toolbar(context, fullscreen: false);
+          if (constraints.maxWidth >= 920) {
+            return Row(
+              children: [
+                Expanded(child: status),
+                SizedBox(width: 700, child: bar),
+              ],
+            );
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [status, bar],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _gestures(BuildContext context, bool fullscreen) {
+    final touchGestures = widget.settingsController.touchGesturesEnabled;
+    final player = widget.playerController;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) {
+        if (!fullscreen) _handleCanvasTapDown();
+      },
+      onPointerSignal: (event) {
+        if (event is PointerScrollEvent && player.hasActiveMedia) {
+          GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+            unawaited(_adjustVolume(event.scrollDelta.dy < 0 ? 5 : -5));
+          });
+        }
+      },
+      onPointerUp: (_) => _endTempSpeed(),
+      onPointerCancel: (_) => _endTempSpeed(),
+      child: LayoutBuilder(
+        builder: (context, canvasConstraints) => GestureDetector(
+          key: const ValueKey('player_touch_gesture_layer'),
+          behavior: HitTestBehavior.translucent,
+          onTapUp: (tap) {
+            if (tap.kind == PointerDeviceKind.mouse && player.hasActiveMedia) {
+              unawaited(player.playOrPause());
+              _setControls(true);
+            } else {
+              _setControls(!_controlsVisible);
+            }
+          },
+          onDoubleTapDown: (details) => _doubleTap = details,
+          onDoubleTap: () {
+            final tap = _doubleTap;
+            if (tap == null) return;
+            if (tap.kind == PointerDeviceKind.mouse) {
+              unawaited(widget.videoKey.currentState?.toggleFullscreen());
+            } else if (touchGestures && player.hasActiveMedia) {
+              final left =
+                  tap.localPosition.dx < canvasConstraints.maxWidth / 2;
+              unawaited(_seekBy(Duration(seconds: left ? -10 : 10)));
+            }
+          },
+          onLongPressStart: touchGestures ? (_) => _startTempSpeed() : null,
+          onLongPressEnd: touchGestures ? (_) => _endTempSpeed() : null,
+          onLongPressCancel: touchGestures ? _endTempSpeed : null,
+          onHorizontalDragStart: touchGestures
+              ? _handleHorizontalDragStart
+              : null,
+          onHorizontalDragUpdate: touchGestures
+              ? (d) =>
+                    _handleHorizontalDragUpdate(d, canvasConstraints.maxWidth)
+              : null,
+          onHorizontalDragEnd: touchGestures ? _handleHorizontalDragEnd : null,
+          onHorizontalDragCancel: touchGestures
+              ? _handleHorizontalDragCancel
+              : null,
+          onVerticalDragStart: touchGestures
+              ? (d) => _handleVerticalDragStart(d, canvasConstraints.maxWidth)
+              : null,
+          onVerticalDragUpdate: touchGestures
+              ? (d) => _handleVerticalDragUpdate(d, canvasConstraints.maxHeight)
+              : null,
+          onVerticalDragEnd: touchGestures ? _handleVerticalDragEnd : null,
+          onVerticalDragCancel: touchGestures
+              ? _handleVerticalDragCancel
+              : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _videoControls(VideoState state) => _canvas(state);
+  Widget _canvas(VideoState? state) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        _surface,
+        widget.playerController,
+        widget.settingsController,
+      ]),
+      builder: (context, _) {
+        final player = widget.playerController;
+        final fullscreen = isFullscreen(context);
+        final visible = _controlsVisible && !_locked;
+        final hasVideo = state != null;
+        final active = player.hasActiveMedia;
+        return LayoutBuilder(
+          builder: (context, canvas) {
+            final footer = fullscreen
+                ? (canvas.maxWidth -
+                              MediaQuery.paddingOf(context).horizontal -
+                              16 <
+                          _singleRowWidth
+                      ? 96.0
+                      : 52.0)
+                : 0.0;
+            _syncSubtitleViewPadding(
+              state,
+              visible && active
+                  ? footer + 44 + MediaQuery.paddingOf(context).bottom
+                  : fullscreen
+                  ? 36
+                  : 20,
+            );
+            Widget fade(Widget child) => ExcludeFocus(
+              excluding: !visible,
+              child: IgnorePointer(
+                ignoring: !visible,
+                child: AnimatedOpacity(
+                  duration: AppTheme.quick,
+                  opacity: visible ? 1 : 0,
+                  curve: AppTheme.curve,
+                  child: child,
+                ),
+              ),
+            );
+            final layer = MouseRegion(
+              onHover: (_) => _setControls(true),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (!hasVideo)
+                    IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: const BoxDecoration(
+                          gradient: RadialGradient(
+                            radius: 1,
+                            colors: [Color(0xFF13263B), Color(0xFF040811)],
+                          ),
+                        ),
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 46),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Flexible(
+                                  child: Icon(
+                                    Icons.play_circle_outline_rounded,
+                                    size: 56,
+                                    color: Colors.white70,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Flexible(
+                                  child: Text(
+                                    widget.emptyHint,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Color(0xFFCBDAEC),
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  // 纯 Flutter 零权限画面亮度遮罩（30% ~ 100%）。
+                  if (_brightnessLevel < 0.999)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: ColoredBox(
+                          key: const ValueKey('player_brightness_overlay'),
+                          color: Colors.black.withValues(
+                            alpha: (1.0 - _brightnessLevel).clamp(0.0, 0.70),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (hasVideo)
+                    fade(
+                      const IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Color(0xC000040B),
+                                Colors.transparent,
+                                Colors.transparent,
+                                Color(0xDB00040B),
+                              ],
+                              stops: [0, .26, .62, 1],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (!_locked)
+                    _gestures(context, fullscreen)
+                  else
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onPanStart: (_) {},
+                      onTap: () {},
+                    ),
+                  if (player.hasPlaybackError && !player.isOpening)
+                    IgnorePointer(
+                      child: ColoredBox(
+                        color: const Color(0xDF050C17),
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 40),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 440),
+                              child: Text(
+                                player.statusText,
+                                textAlign: TextAlign.center,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFFFFCEC9),
+                                  height: 1.5,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (!_locked && (player.isOpening || player.isBuffering))
+                    Positioned(
+                      top: 12,
+                      right: 12,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black87,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const SizedBox.square(
+                                dimension: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: _primeAccent,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                player.isOpening ? '正在加载流…' : '缓冲中…',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (!_locked)
+                    SafeArea(
+                      top: fullscreen,
+                      bottom: fullscreen,
+                      left: fullscreen,
+                      right: fullscreen,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (fullscreen)
+                            Positioned(
+                              top: 0,
+                              left: 4,
+                              right: 110,
+                              child: fade(
+                                Row(
+                                  children: [
+                                    IconButton(
+                                      tooltip: '退出全屏播放',
+                                      color: Colors.white,
+                                      icon: const Icon(
+                                        Icons.arrow_back_rounded,
+                                      ),
+                                      onPressed: () =>
+                                          unawaited(exitFullscreen(context)),
+                                    ),
+                                    Expanded(
+                                      child: Text(
+                                        player.currentTitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 16,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          if (hasVideo && active)
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: footer,
+                              child: fade(
+                                SizedBox(
+                                  height: 44,
+                                  child: _SeekStrip(
+                                    key: ValueKey(player.playbackGeneration),
+                                    player: player,
+                                    onDragging: _setDragging,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          if (fullscreen)
+                            Positioned(
+                              left: 8,
+                              right: 8,
+                              bottom: 4,
+                              child: fade(_toolbar(context, fullscreen: true)),
+                            ),
+                          if (widget.bottomRightOverlay != null)
+                            Positioned(
+                              right: 8,
+                              left: 56,
+                              bottom: visible && hasVideo ? footer + 40 : 10,
+                              top: 4,
+                              child: Align(
+                                alignment: Alignment.bottomRight,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: widget.bottomRightOverlay!,
+                                ),
+                              ),
+                            ),
+                          Positioned(
+                            top: fullscreen ? 54 : 12,
+                            left: 32,
+                            right: 32,
+                            child: Center(child: _ScreenMessage(_osdMessage)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (active || hasVideo || _locked)
+                    SafeArea(
+                      top: false,
+                      bottom: false,
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: IgnorePointer(
+                            ignoring: !_locked && !visible,
+                            child: AnimatedOpacity(
+                              opacity: _locked || visible ? 1 : 0,
+                              duration: AppTheme.quick,
+                              child: IconButton.filled(
+                                key: ValueKey(
+                                  _locked ? 'player_unlock' : 'player_lock',
+                                ),
+                                tooltip: _locked ? '解锁' : '锁定画面',
+                                style: IconButton.styleFrom(
+                                  fixedSize: const Size.square(46),
+                                  backgroundColor: const Color(0xB505101E),
+                                  foregroundColor: _locked
+                                      ? AppTheme.primeCyan
+                                      : Colors.white,
+                                  side: const BorderSide(color: Colors.white24),
+                                ),
+                                onPressed: _toggleLock,
+                                icon: Icon(
+                                  _locked
+                                      ? Icons.lock_rounded
+                                      : Icons.lock_open_rounded,
+                                  size: 21,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+            if (_locked) {
+              return Focus(
+                autofocus: true,
+                onKeyEvent: (_, event) =>
+                    event.logicalKey == LogicalKeyboardKey.escape
+                    ? KeyEventResult.ignored
+                    : KeyEventResult.handled,
+                child: layer,
+              );
+            }
+            if (!fullscreen) return layer;
+            return CallbackShortcuts(
+              bindings: _buildDesktopShortcuts(),
+              child: Focus(autofocus: true, child: layer),
+            );
+          },
+        );
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge(
-        [widget.playerController, widget.settingsController],
-      ),
+      listenable: Listenable.merge([
+        widget.playerController,
+        widget.settingsController,
+      ]),
       builder: (context, _) {
         final player = widget.playerController;
         final videoController = player.videoController;
-        final shortcuts = _buildDesktopShortcuts();
-
-        final touchGestures = widget.settingsController.touchGesturesEnabled;
-        final isFullscreen = widget.videoKey.currentState?.isFullscreen() ?? false;
-        final desiredSubPadding = isFullscreen
-            ? const EdgeInsets.fromLTRB(16, 0, 16, 68)
-            : const EdgeInsets.fromLTRB(16, 0, 16, 28);
-        _syncSubtitleViewPadding(desiredSubPadding);
-
-        final mobileNormalTheme = MaterialVideoControlsThemeData(
-          // 自定义手势层统一接管滑动与长按（防双击冲突与 PointerCancel 卡死 2x）；
-          // 关闭 touchGesturesEnabled 时一并禁用内置手势防误触。
-          seekGesture: false,
-          seekOnDoubleTap: touchGestures,
-          speedUpOnLongPress: false,
-          speedUpFactor: 2.0,
-          volumeGesture: false,
-          initialVolume: (player.volume / 100.0).clamp(0.0, 1.0),
-          onVolumeChanged: (v) => unawaited(player.setVolume(v * 100.0)),
-          brightnessGesture: false,
-          shiftSubtitlesOnControlsVisibilityChange: true,
-          seekBarColor: Colors.white.withValues(alpha: 0.30),
-          seekBarPositionColor: _primeAccent,
-          seekBarThumbColor: _osdBrightText,
-          bottomButtonBar: [
-            const MaterialPositionIndicator(),
-            const Spacer(),
-            _buildSpeedControlButton(overlayStyle: true),
-            Builder(
-              builder: (btnCtx) => IconButton(
-                tooltip: '字幕',
-                color: Colors.white,
-                onPressed: () => unawaited(_openSubtitleSheet(btnCtx)),
-                icon: Icon(
-                  player.subtitlesEnabled
-                      ? Icons.closed_caption_rounded
-                      : Icons.closed_caption_disabled_rounded,
-                ),
-              ),
-            ),
-            const MaterialFullscreenButton(),
-          ],
-        );
-
-        final mobileFullscreenTheme = mobileNormalTheme.copyWith(
-          bottomButtonBarMargin: const EdgeInsets.only(
-            left: 16,
-            right: 8,
-            bottom: 42,
-          ),
-          seekBarMargin: const EdgeInsets.only(
-            left: 16,
-            right: 16,
-            bottom: 12,
-          ),
-        );
-
-        final desktopNormalTheme = MaterialDesktopVideoControlsThemeData(
-          modifyVolumeOnScroll: true,
-          toggleFullscreenOnDoublePress: true,
-          keyboardShortcuts: shortcuts,
-          seekBarColor: Colors.white.withValues(alpha: 0.25),
-          seekBarPositionColor: _primeAccent,
-          seekBarThumbColor: Colors.white,
-          bottomButtonBar: [
-            const MaterialDesktopPlayOrPauseButton(),
-            const MaterialDesktopVolumeButton(),
-            const MaterialDesktopPositionIndicator(),
-            const Spacer(),
-            _buildSpeedControlButton(overlayStyle: true),
-            Builder(
-              builder: (btnCtx) => IconButton(
-                tooltip: '字幕',
-                color: Colors.white,
-                onPressed: () => unawaited(_openSubtitleSheet(btnCtx)),
-                icon: Icon(
-                  player.subtitlesEnabled
-                      ? Icons.closed_caption_rounded
-                      : Icons.closed_caption_disabled_rounded,
-                ),
-              ),
-            ),
-            const MaterialDesktopFullscreenButton(),
-          ],
-        );
-
-        // 仅在全屏控件主题下绑定 Esc 退出全屏，非全屏绝不吞掉页面 Esc 键。
-        final desktopFullscreenTheme = desktopNormalTheme.copyWith(
-          keyboardShortcuts: {
-            ...shortcuts,
-            const SingleActivator(LogicalKeyboardKey.escape): () =>
-                unawaited(widget.videoKey.currentState?.exitFullscreen() ??
-                    Future<void>.value()),
-          },
-        );
-
+        final screen = MediaQuery.sizeOf(context);
+        // 横屏小窗保留一行控制栏，超宽窗口限制内嵌画布的高度。
+        final canvasLimit = screen.height < 440
+            ? (screen.height - 160).clamp(140.0, 280.0)
+            : screen.height * .72;
         return Container(
           decoration: BoxDecoration(
             color: _theaterBarBg,
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
             border: Border.all(color: _theaterBorder),
           ),
           clipBehavior: Clip.antiAlias,
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              AspectRatio(
-                aspectRatio: 16 / 9,
-                child: Listener(
-                  behavior: HitTestBehavior.translucent,
-                  onPointerDown: (_) => _handleCanvasTapDown(),
-                  onPointerUp: (_) => _endTempSpeed(),
-                  onPointerCancel: (_) => _endTempSpeed(),
-                  child: LayoutBuilder(
-                    builder: (context, canvasConstraints) => GestureDetector(
-                      key: const ValueKey('player_touch_gesture_layer'),
-                      behavior: HitTestBehavior.translucent,
-                      onLongPressStart: touchGestures
-                          ? (_) => _startTempSpeed()
-                          : null,
-                      onLongPressEnd: touchGestures
-                          ? (_) => _endTempSpeed()
-                          : null,
-                      onLongPressCancel: touchGestures ? _endTempSpeed : null,
-                      onHorizontalDragStart: touchGestures
-                          ? _handleHorizontalDragStart
-                          : null,
-                      onHorizontalDragUpdate: touchGestures
-                          ? (d) => _handleHorizontalDragUpdate(
-                                d,
-                                canvasConstraints.maxWidth,
-                              )
-                          : null,
-                      onHorizontalDragEnd: touchGestures
-                          ? _handleHorizontalDragEnd
-                          : null,
-                      onHorizontalDragCancel: touchGestures
-                          ? _handleHorizontalDragCancel
-                          : null,
-                      onVerticalDragStart: touchGestures
-                          ? (d) => _handleVerticalDragStart(
-                                d,
-                                canvasConstraints.maxWidth,
-                              )
-                          : null,
-                      onVerticalDragUpdate: touchGestures
-                          ? (d) => _handleVerticalDragUpdate(
-                                d,
-                                canvasConstraints.maxHeight,
-                              )
-                          : null,
-                      onVerticalDragEnd: touchGestures
-                          ? _handleVerticalDragEnd
-                          : null,
-                      onVerticalDragCancel: touchGestures
-                          ? _handleVerticalDragCancel
-                          : null,
-                      child: ColoredBox(
-                        color: Colors.black,
-                        child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      if (videoController != null)
-                        MaterialVideoControlsTheme(
-                          normal: mobileNormalTheme,
-                          fullscreen: mobileFullscreenTheme,
-                          child: MaterialDesktopVideoControlsTheme(
-                            normal: desktopNormalTheme,
-                            fullscreen: desktopFullscreenTheme,
-                            child: Video(
+              Flexible(
+                fit: FlexFit.loose,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: canvasLimit),
+                  child: AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: ColoredBox(
+                      color: Colors.black,
+                      child: videoController == null
+                          ? _canvas(null)
+                          : Video(
                               key: widget.videoKey,
                               controller: videoController,
+                              controls: _videoControls,
                               subtitleViewConfiguration:
                                   SubtitleViewConfiguration(
-                                visible: player.subtitlesEnabled,
-                                padding: desiredSubPadding,
-                                style: TextStyle(
-                                  height: 1.38,
-                                  fontSize: widget
-                                      .settingsController.subtitleFontSize,
-                                  fontWeight: FontWeight.w600,
-                                  color: widget.settingsController
-                                      .subtitleColorPreset.color,
-                                  backgroundColor: widget.settingsController
-                                      .subtitleBgOpacityPreset.backgroundColor,
-                                  shadows: widget.settingsController
-                                          .subtitleShadowEnabled
-                                      ? const [
-                                          Shadow(
-                                            color: Color(0xEE000000),
-                                            blurRadius: 4,
-                                            offset: Offset(0, 1),
-                                          ),
-                                          Shadow(
-                                            color: Color(0xCC000000),
-                                            blurRadius: 2,
-                                            offset: Offset(1, 0),
-                                          ),
-                                        ]
-                                      : null,
-                                ),
-                              ),
-                            ),
-                          ),
-                        )
-                      else
-                        Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 64,
-                                height: 64,
-                                decoration: BoxDecoration(
-                                  color: Colors.white.withValues(alpha: 0.08),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.16),
-                                  ),
-                                ),
-                                child: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 38,
-                                  color: Colors.white,
-                                ),
-                              ),
-                              const SizedBox(height: 10),
-                              Text(
-                                widget.emptyHint,
-                                style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.72),
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (player.hasPlaybackError && !player.isOpening)
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: Container(
-                              color: Colors.black.withValues(alpha: 0.72),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 24,
-                                vertical: 16,
-                              ),
-                              alignment: Alignment.center,
-                              child: ConstrainedBox(
-                                constraints:
-                                    const BoxConstraints(maxWidth: 460),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 16,
-                                    vertical: 14,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xEE181F2C),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: const Color(0x66FF6B6B),
+                                    visible: player.subtitlesEnabled,
+                                    padding: const EdgeInsets.fromLTRB(
+                                      16,
+                                      0,
+                                      16,
+                                      20,
                                     ),
-                                  ),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(
-                                        Icons.error_outline_rounded,
-                                        color: Color(0xFFFF7A7A),
-                                        size: 30,
-                                      ),
-                                      const SizedBox(height: 8),
-                                      Text(
-                                        player.statusText,
-                                        textAlign: TextAlign.center,
-                                        maxLines: 3,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 13,
-                                          height: 1.45,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      if (player.isOpening)
-                        Positioned(
-                          top: 12,
-                          right: 12,
-                          child: IgnorePointer(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.78),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: const Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  SizedBox(
-                                    width: 12,
-                                    height: 12,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: _primeAccent,
-                                    ),
-                                  ),
-                                  SizedBox(width: 8),
-                                  Text(
-                                    '正在加载流…',
                                     style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 12,
+                                      height: 1.38,
+                                      fontSize: widget
+                                          .settingsController
+                                          .subtitleFontSize,
+                                      fontWeight: FontWeight.w600,
+                                      color: widget
+                                          .settingsController
+                                          .subtitleColorPreset
+                                          .color,
+                                      backgroundColor: widget
+                                          .settingsController
+                                          .subtitleBgOpacityPreset
+                                          .backgroundColor,
+                                      shadows:
+                                          widget
+                                              .settingsController
+                                              .subtitleShadowEnabled
+                                          ? const [
+                                              Shadow(
+                                                color: Color(0xEE000000),
+                                                blurRadius: 4,
+                                                offset: Offset(0, 1),
+                                              ),
+                                              Shadow(
+                                                color: Color(0xCC000000),
+                                                blurRadius: 2,
+                                                offset: Offset(1, 0),
+                                              ),
+                                            ]
+                                          : null,
                                     ),
                                   ),
-                                ],
-                              ),
                             ),
-                          ),
-                        ),
-                      // 纯 Flutter 零权限画面亮度遮罩（30% ~ 100%）。
-                      if (_brightnessLevel < 0.999)
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: ColoredBox(
-                              key: const ValueKey('player_brightness_overlay'),
-                              color: Colors.black.withValues(
-                                alpha: (1.0 - _brightnessLevel).clamp(0.0, 0.70),
-                              ),
-                            ),
-                          ),
-                        ),
-                      if (_osdMessage != null)
-                        Positioned(
-                          top: 12,
-                          left: 12,
-                          child: IgnorePointer(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xDD0B111B),
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.22),
-                                ),
-                              ),
-                              child: Text(
-                                _osdMessage!,
-                                style: const TextStyle(
-                                  color: _osdBrightText,
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      if (widget.bottomRightOverlay != null)
-                        Positioned(
-                          right: 12,
-                          bottom: 14,
-                          child: widget.bottomRightOverlay!,
-                        ),
-                    ],
-                  ),
-                ),
-                      ),
                     ),
                   ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                decoration: const BoxDecoration(
-                  color: _theaterBarBg,
-                  border: Border(top: BorderSide(color: _theaterBorder)),
-                ),
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final compact = constraints.maxWidth < 520;
-                    final density = compact
-                        ? VisualDensity.compact
-                        : VisualDensity.standard;
-                    final statusWidget = Text(
-                      player.hasPlaybackError
-                          ? player.statusText
-                          : (widget.statusOverride ?? player.statusText),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: player.hasPlaybackError
-                            ? const Color(0xFFFF9A9A)
-                            : _osdBrightText,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    );
-                    final actions = <Widget>[
-                      _buildSpeedControlButton(overlayStyle: false),
-                      IconButton(
-                        tooltip: '字幕',
-                        visualDensity: density,
-                        color: Colors.white,
-                        onPressed: () => unawaited(_openSubtitleSheet()),
-                        icon: Icon(
-                          player.subtitlesEnabled
-                              ? Icons.closed_caption_rounded
-                              : Icons.closed_caption_disabled_rounded,
-                        ),
-                      ),
-                      if (widget.onPreviousEpisode != null)
-                        IconButton(
-                          tooltip: '上一集（P）',
-                          visualDensity: density,
-                          color: Colors.white,
-                          onPressed: widget.onPreviousEpisode,
-                          icon: const Icon(Icons.skip_previous_rounded),
-                        ),
-                      IconButton(
-                        tooltip: '暂停/继续（Space）',
-                        visualDensity: density,
-                        color: Colors.white,
-                        onPressed: player.isOpening ? null : player.playOrPause,
-                        icon: Icon(
-                          player.isPlaying
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                        ),
-                      ),
-                      if (widget.onNextEpisode != null)
-                        IconButton(
-                          tooltip: '下一集（N）',
-                          visualDensity: density,
-                          color: Colors.white,
-                          onPressed: widget.onNextEpisode,
-                          icon: const Icon(Icons.skip_next_rounded),
-                        ),
-                      IconButton(
-                        tooltip: player.volume <= 0 ? '取消静音（M）' : '静音（M）',
-                        visualDensity: density,
-                        color: Colors.white,
-                        onPressed: _toggleMute,
-                        icon: Icon(
-                          player.volume <= 0
-                              ? Icons.volume_off_rounded
-                              : Icons.volume_up_rounded,
-                        ),
-                      ),
-                      PopupMenuButton<String>(
-                        tooltip: '解码与手势',
-                        icon: const Icon(
-                          Icons.tune_rounded,
-                          color: _osdBrightText,
-                        ),
-                        onSelected: (value) async {
-                          if (value == 'compat_decode') {
-                            final next =
-                                !widget.settingsController.compatibleDecodeMode;
-                            final settings = widget.settingsController;
-                            final ok = await widget.playerController
-                                .setCompatibleDecodeMode(next);
-                            if (!ok) {
-                              _showOsd('切换解码模式失败，请重试。');
-                              return;
-                            }
-                            await settings.setCompatibleDecodeMode(next);
-                            _showOsd(
-                              next ? '已开启兼容解码模式（软解）' : '已恢复硬件加速解码',
-                            );
-                          } else if (value == 'touch_gestures') {
-                            final next =
-                                !widget.settingsController.touchGesturesEnabled;
-                            await widget.settingsController
-                                .setTouchGesturesEnabled(next);
-                            if (!next) {
-                              _endTempSpeed(silent: true);
-                            }
-                            _showOsd(
-                              next ? '已开启触屏滑动与长按手势' : '已关闭触屏手势（防误触）',
-                            );
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          CheckedPopupMenuItem<String>(
-                            value: 'compat_decode',
-                            checked:
-                                widget.settingsController.compatibleDecodeMode,
-                            child: const Text('兼容解码模式（黑屏/花屏开启）'),
-                          ),
-                          CheckedPopupMenuItem<String>(
-                            value: 'touch_gestures',
-                            checked:
-                                widget.settingsController.touchGesturesEnabled,
-                            child: const Text('触屏滑动与长按手势'),
-                          ),
-                        ],
-                      ),
-                      IconButton(
-                        tooltip: '停止',
-                        visualDensity: density,
-                        color: _osdBrightText,
-                        onPressed: player.stop,
-                        icon: const Icon(Icons.stop_rounded),
-                      ),
-                    ];
-                    if (compact) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          statusWidget,
-                          const SizedBox(height: 4),
-                          Wrap(
-                            spacing: 2,
-                            runSpacing: 2,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: actions,
-                          ),
-                        ],
-                      );
-                    }
-                    return Row(
-                      children: [
-                        Expanded(child: statusWidget),
-                        const SizedBox(width: 8),
-                        ...actions,
-                      ],
-                    );
-                  },
                 ),
               ),
+              if (!_locked) _buildFooter(context),
             ],
           ),
         );
@@ -1469,7 +1787,6 @@ class _PlayerViewportState extends State<PlayerViewport> {
   }
 }
 
-/// 页面级桌面快捷键拦截器：在非输入框焦点时响应 Space / 方向键 / M / [ / ] / F / Esc / N / P。
 /// 片尾「下一集」可取消倒计时浮窗卡片（项 8）。
 class NextEpisodeCountdownCard extends StatelessWidget {
   const NextEpisodeCountdownCard({
@@ -1498,7 +1815,7 @@ class NextEpisodeCountdownCard extends StatelessWidget {
           color: const Color(0xEB0B111B),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: const Color(0xFF00A8E1).withValues(alpha: 0.55),
+            color: const Color(0xFF62D9FF).withValues(alpha: 0.55),
           ),
         ),
         child: Column(
@@ -1524,8 +1841,8 @@ class NextEpisodeCountdownCard extends StatelessWidget {
                   onPressed: onPlayNow,
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
-                    backgroundColor: const Color(0xFF00A8E1),
-                    foregroundColor: Colors.white,
+                    backgroundColor: const Color(0xFF62D9FF),
+                    foregroundColor: const Color(0xFF04101B),
                   ),
                   child: const Text('立即播放'),
                 ),
@@ -1548,6 +1865,7 @@ class NextEpisodeCountdownCard extends StatelessWidget {
   }
 }
 
+/// 页面级桌面快捷键拦截器：在非输入框焦点时响应 Space / 方向键 / M / [ / ] / F / Esc / N / P。
 class PlayerKeyboardScope extends StatelessWidget {
   const PlayerKeyboardScope({
     super.key,
@@ -1592,6 +1910,27 @@ class PlayerKeyboardScope extends StatelessWidget {
 
     final key = event.logicalKey;
     final shift = keyboard.isShiftPressed;
+    final viewport = videoKey.currentContext
+        ?.findAncestorStateOfType<_PlayerViewportState>();
+    if (viewport != null) {
+      if (viewport._locked) return KeyEventResult.handled;
+      // 页面获得焦点时沿用播放器内的快捷键与 OSD；编辑框、组合键、非全屏 Esc 不接管。
+      final repeatable = {
+        LogicalKeyboardKey.arrowLeft,
+        LogicalKeyboardKey.arrowRight,
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowDown,
+      };
+      if (key != LogicalKeyboardKey.escape &&
+          (event is KeyDownEvent || repeatable.contains(key))) {
+        for (final entry in viewport._buildDesktopShortcuts().entries) {
+          if (entry.key.accepts(event, keyboard)) {
+            entry.value();
+            return KeyEventResult.handled;
+          }
+        }
+      }
+    }
 
     if (key == LogicalKeyboardKey.space && event is KeyDownEvent) {
       unawaited(playerController.playOrPause());
@@ -1622,15 +1961,13 @@ class PlayerKeyboardScope extends StatelessWidget {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.bracketLeft && event is KeyDownEvent) {
-      final next =
-          AppSettingsController.stepSpeed(playerController.rate, -1);
+      final next = AppSettingsController.stepSpeed(playerController.rate, -1);
       unawaited(playerController.setRate(next));
       unawaited(settingsController.setPlaybackSpeed(next));
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.bracketRight && event is KeyDownEvent) {
-      final next =
-          AppSettingsController.stepSpeed(playerController.rate, 1);
+      final next = AppSettingsController.stepSpeed(playerController.rate, 1);
       unawaited(playerController.setRate(next));
       unawaited(settingsController.setPlaybackSpeed(next));
       return KeyEventResult.handled;

@@ -13,6 +13,7 @@ import '../../data/parsers/subscription_parser.dart';
 import '../../data/repositories/source_repository.dart';
 import '../../services/settings_service.dart';
 import '../../services/vod_service.dart';
+import '../widgets/cinema_widgets.dart';
 import '../widgets/picked_file.dart';
 
 /// 视频源管理页（100% 聚焦标准 JSON 协议）：
@@ -42,6 +43,7 @@ class SourcesPage extends StatefulWidget {
 
 class _SourcesPageState extends State<SourcesPage> {
   final Map<String, String> _quickTestMessages = {};
+  final Map<String, int> _latencyMs = {};
   final Set<String> _testingIds = {};
   String? _tagFilter;
 
@@ -91,7 +93,8 @@ class _SourcesPageState extends State<SourcesPage> {
     if (result == null) return;
     if (existing != null) {
       widget.vodService.clearCache(existing.id);
-      final urlChanged = VideoSource.normalizedUrlKey(existing.url) !=
+      final urlChanged =
+          VideoSource.normalizedUrlKey(existing.url) !=
           VideoSource.normalizedUrlKey(result.url);
       if (urlChanged) {
         // 真实更换接口站点时分配新源身份，避免旧站点的收藏与历史进度串片到新站点。
@@ -100,10 +103,7 @@ class _SourcesPageState extends State<SourcesPage> {
             widget.sourceRepository.findById(newId) != null) {
           newId = '${newId}_1';
         }
-        final isolated = result.copyWith(
-          id: newId,
-          createdAt: DateTime.now(),
-        );
+        final isolated = result.copyWith(id: newId, createdAt: DateTime.now());
         await widget.sourceRepository.replaceSource(existing.id, isolated);
         if (widget.settingsController.activeSourceId == existing.id) {
           await widget.settingsController.setActiveSourceId(isolated.id);
@@ -114,8 +114,9 @@ class _SourcesPageState extends State<SourcesPage> {
     } else {
       await widget.sourceRepository.addSource(result);
       if (widget.settingsController.activeSourceId == null ||
-          widget.sourceRepository
-                  .findById(widget.settingsController.activeSourceId) ==
+          widget.sourceRepository.findById(
+                widget.settingsController.activeSourceId,
+              ) ==
               null) {
         await widget.settingsController.setActiveSourceId(result.id);
       }
@@ -138,26 +139,28 @@ class _SourcesPageState extends State<SourcesPage> {
     final added = await widget.sourceRepository.addSources(imported);
     if (added > 0 &&
         (widget.settingsController.activeSourceId == null ||
-            widget.sourceRepository
-                    .findById(widget.settingsController.activeSourceId) ==
+            widget.sourceRepository.findById(
+                  widget.settingsController.activeSourceId,
+                ) ==
                 null)) {
-      await widget.settingsController
-          .setActiveSourceId(widget.sourceRepository.sources.first.id);
+      await widget.settingsController.setActiveSourceId(
+        widget.sourceRepository.sources.first.id,
+      );
     }
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          added > 0
-              ? '批量导入完成：成功新增 $added 个标准 JSON 视频源。'
-              : '所选视频源均已存在，未重复添加。',
+          added > 0 ? '批量导入完成：成功新增 $added 个标准 JSON 视频源。' : '所选视频源均已存在，未重复添加。',
         ),
       ),
     );
   }
 
   Future<void> _quickTest(VideoSource source) async {
+    final watch = Stopwatch()..start();
     setState(() {
+      _latencyMs.remove(source.id);
       _testingIds.add(source.id);
       _quickTestMessages[source.id] = '正在检测…';
     });
@@ -170,6 +173,7 @@ class _SourcesPageState extends State<SourcesPage> {
       if (!mounted) return;
       setState(() {
         _testingIds.remove(source.id);
+        _latencyMs[source.id] = watch.elapsedMilliseconds;
         _quickTestMessages[source.id] = msg;
       });
     } catch (e) {
@@ -189,9 +193,7 @@ class _SourcesPageState extends State<SourcesPage> {
         title: Text('编辑「${source.name}」标签'),
         content: TextField(
           controller: controller,
-          decoration: const InputDecoration(
-            labelText: '标签（用逗号分隔，如 主力，4K，动漫）',
-          ),
+          decoration: const InputDecoration(labelText: '标签（用逗号分隔，如 主力，4K，动漫）'),
         ),
         actions: [
           TextButton(
@@ -252,14 +254,16 @@ class _SourcesPageState extends State<SourcesPage> {
     final colorScheme = theme.colorScheme;
 
     return ListenableBuilder(
-      listenable:
-          Listenable.merge([widget.sourceRepository, widget.settingsController]),
+      listenable: Listenable.merge([
+        widget.sourceRepository,
+        widget.settingsController,
+      ]),
       builder: (context, _) {
         final tags = widget.sourceRepository.allTags;
         final activeTagFilter =
             (_tagFilter != null && tags.contains(_tagFilter))
-                ? _tagFilter
-                : null;
+            ? _tagFilter
+            : null;
         if (_tagFilter != null && activeTagFilter == null) {
           _tagFilter = null;
         }
@@ -351,11 +355,9 @@ class _SourcesPageState extends State<SourcesPage> {
                         padding: const EdgeInsets.all(30),
                         child: Column(
                           children: [
-                            Icon(
+                            const MediaGlyph(
                               Icons.subscriptions_outlined,
-                              size: 46,
-                              color: colorScheme.onSurfaceVariant
-                                  .withValues(alpha: 0.65),
+                              large: true,
                             ),
                             const SizedBox(height: 12),
                             Text(
@@ -382,6 +384,7 @@ class _SourcesPageState extends State<SourcesPage> {
                       _SourceCard(
                         source: source,
                         isActive: source.id == activeId,
+                        latencyMs: _latencyMs[source.id],
                         testing: _testingIds.contains(source.id),
                         testMessage: _quickTestMessages[source.id],
                         onSetActive: () => widget.settingsController
@@ -408,6 +411,7 @@ class _SourceCard extends StatelessWidget {
     required this.source,
     required this.isActive,
     required this.testing,
+    required this.latencyMs,
     required this.testMessage,
     required this.onSetActive,
     required this.onTest,
@@ -419,6 +423,7 @@ class _SourceCard extends StatelessWidget {
   final VideoSource source;
   final bool isActive;
   final bool testing;
+  final int? latencyMs;
   final String? testMessage;
   final VoidCallback onSetActive;
   final VoidCallback onTest;
@@ -430,10 +435,14 @@ class _SourceCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-
+    final statusColor = testing
+        ? colorScheme.primary
+        : latencyMs == null
+        ? colorScheme.error
+        : colorScheme.tertiary;
     return Card(
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(16),
         side: BorderSide(
           color: isActive ? colorScheme.primary : colorScheme.outlineVariant,
           width: isActive ? 1.5 : 1,
@@ -449,11 +458,7 @@ class _SourceCard extends StatelessWidget {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Icon(
-                  Icons.data_object_rounded,
-                  size: 20,
-                  color: colorScheme.primary,
-                ),
+                const MediaGlyph(Icons.data_object_rounded),
                 Text(
                   source.name,
                   style: theme.textTheme.titleMedium?.copyWith(
@@ -493,12 +498,46 @@ class _SourceCard extends StatelessWidget {
             ),
             if (testMessage != null) ...[
               const SizedBox(height: 8),
-              Text(
-                testMessage!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: testMessage!.startsWith('检测失败')
-                      ? colorScheme.error
-                      : colorScheme.primary,
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: .09),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: statusColor.withValues(alpha: .28)),
+                ),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Icon(
+                      testing
+                          ? Icons.network_check_rounded
+                          : latencyMs == null
+                          ? Icons.error_outline_rounded
+                          : Icons.check_circle_outline_rounded,
+                      color: statusColor,
+                      size: 17,
+                    ),
+                    if (latencyMs != null)
+                      Text(
+                        '$latencyMs ms',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: statusColor,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    Text(
+                      testMessage!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -561,10 +600,12 @@ class _SourceEditorDialog extends StatefulWidget {
 }
 
 class _SourceEditorDialogState extends State<_SourceEditorDialog> {
-  late final TextEditingController _nameController =
-      TextEditingController(text: widget.existing?.name ?? '');
-  late final TextEditingController _urlController =
-      TextEditingController(text: widget.existing?.url ?? '');
+  late final TextEditingController _nameController = TextEditingController(
+    text: widget.existing?.name ?? '',
+  );
+  late final TextEditingController _urlController = TextEditingController(
+    text: widget.existing?.url ?? '',
+  );
   final TextEditingController _jsonPasteController = TextEditingController();
 
   bool _showJsonPasteBox = false;
@@ -650,22 +691,22 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
     }
     if (name.characters.length > VideoSource.maxNameLength) {
       setState(
-        () => _validationError =
-            '视频源名称最多 ${VideoSource.maxNameLength} 个字符。',
+        () => _validationError = '视频源名称最多 ${VideoSource.maxNameLength} 个字符。',
       );
       return null;
     }
     final url = _urlController.text.trim();
-    final check =
-        SecurityGuard.checkUrl(url, allowLan: widget.allowLanProvider());
+    final check = SecurityGuard.checkUrl(
+      url,
+      allowLan: widget.allowLanProvider(),
+    );
     if (!check.allowed) {
       setState(() => _validationError = check.message);
       return null;
     }
     setState(() => _validationError = null);
     return VideoSource(
-      id: widget.existing?.id ??
-          'src_${DateTime.now().microsecondsSinceEpoch}',
+      id: widget.existing?.id ?? 'src_${DateTime.now().microsecondsSinceEpoch}',
       name: name,
       type: VideoSourceType.standardJson,
       url: url,
@@ -723,10 +764,12 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
                     onPressed: _testing
                         ? null
                         : () => setState(
-                              () => _showJsonPasteBox = !_showJsonPasteBox,
-                            ),
+                            () => _showJsonPasteBox = !_showJsonPasteBox,
+                          ),
                     icon: const Icon(Icons.content_paste_go_rounded, size: 17),
-                    label: Text(_showJsonPasteBox ? '收起 JSON 粘贴框' : '粘贴 JSON 识别'),
+                    label: Text(
+                      _showJsonPasteBox ? '收起 JSON 粘贴框' : '粘贴 JSON 识别',
+                    ),
                   ),
                   OutlinedButton.icon(
                     onPressed: _testing ? null : _pickLocalJsonFile,
@@ -764,10 +807,11 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
                 Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: (_quickImportIsWarning
-                            ? const Color(0xFFF59E0B)
-                            : const Color(0xFF22C55E))
-                        .withValues(alpha: 0.14),
+                    color:
+                        (_quickImportIsWarning
+                                ? const Color(0xFFF59E0B)
+                                : const Color(0xFF22C55E))
+                            .withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
@@ -811,10 +855,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
                     color: colorScheme.surfaceContainerHigh,
                     borderRadius: BorderRadius.circular(8),
                   ),
-                  child: Text(
-                    _testMessage!,
-                    style: theme.textTheme.bodySmall,
-                  ),
+                  child: Text(_testMessage!, style: theme.textTheme.bodySmall),
                 ),
               ],
             ],
@@ -996,9 +1037,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
       }
     }
 
-    await Future.wait([
-      for (var w = 0; w < maxConcurrency; w++) worker(),
-    ]);
+    await Future.wait([for (var w = 0; w < maxConcurrency; w++) worker()]);
     if (mounted) {
       setState(() => _probing = false);
     }
@@ -1014,10 +1053,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
     for (var k = 0; k < sorted.length; k++) {
       final candidate = parsed.candidates[sorted[k]];
       selected.add(
-        candidate.toVideoSource(
-          id: 'sub_${baseMicros}_$k',
-          createdAt: now,
-        ),
+        candidate.toVideoSource(id: 'sub_${baseMicros}_$k', createdAt: now),
       );
     }
     Navigator.of(context).pop(selected);
@@ -1074,15 +1110,18 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
                       children: [
                         OutlinedButton.icon(
                           onPressed: () async {
-                            final clip =
-                                await Clipboard.getData(Clipboard.kTextPlain);
+                            final clip = await Clipboard.getData(
+                              Clipboard.kTextPlain,
+                            );
                             if (clip?.text != null && clip!.text!.isNotEmpty) {
                               _contentController.text = clip.text!;
                               setState(() => _errorText = null);
                             }
                           },
-                          icon: const Icon(Icons.content_paste_rounded,
-                              size: 16),
+                          icon: const Icon(
+                            Icons.content_paste_rounded,
+                            size: 16,
+                          ),
                           label: const Text('从剪贴板粘贴'),
                         ),
                         OutlinedButton.icon(
@@ -1159,26 +1198,31 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
                             _selectedIndices
                               ..clear()
                               ..addAll([
-                                for (var i = 0;
-                                    i < parsed.candidates.length;
-                                    i++)
+                                for (
+                                  var i = 0;
+                                  i < parsed.candidates.length;
+                                  i++
+                                )
                                   if (!parsed.candidates[i].alreadyExists) i,
                               ]);
                           });
                         },
                         child: const Text('全选新源'),
                       ),
-                      if (_probeStatus.values
-                          .any((s) => s == SubscriptionProbeStatus.ok))
+                      if (_probeStatus.values.any(
+                        (s) => s == SubscriptionProbeStatus.ok,
+                      ))
                         OutlinedButton(
                           onPressed: () {
                             setState(() {
                               _selectedIndices
                                 ..clear()
                                 ..addAll([
-                                  for (var i = 0;
-                                      i < parsed.candidates.length;
-                                      i++)
+                                  for (
+                                    var i = 0;
+                                    i < parsed.candidates.length;
+                                    i++
+                                  )
                                     if (_probeStatus[i] ==
                                             SubscriptionProbeStatus.ok &&
                                         !parsed.candidates[i].alreadyExists)
@@ -1205,8 +1249,8 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
                       itemBuilder: (context, index) {
                         final item = parsed.candidates[index];
                         final checked = _selectedIndices.contains(index);
-                        final status = _probeStatus[index] ??
-                            SubscriptionProbeStatus.idle;
+                        final status =
+                            _probeStatus[index] ?? SubscriptionProbeStatus.idle;
                         final probeMsg = _probeMessages[index];
 
                         return CheckboxListTile(
@@ -1264,9 +1308,9 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
                                     color: status == SubscriptionProbeStatus.ok
                                         ? const Color(0xFF22C55E)
                                         : status ==
-                                                SubscriptionProbeStatus.failed
-                                            ? colorScheme.error
-                                            : colorScheme.primary,
+                                              SubscriptionProbeStatus.failed
+                                        ? colorScheme.error
+                                        : colorScheme.primary,
                                   ),
                                 ),
                             ],

@@ -9,6 +9,7 @@ import '../../core/security/security_guard.dart';
 import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
+import '../widgets/cinema_widgets.dart';
 import '../widgets/player_viewport.dart';
 
 /// 本地媒体播放条目（仅存当次会话，绝不写入 JSON 备份）。
@@ -137,14 +138,16 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
   }
 
   Future<void> _pickMediaFiles() async {
-    final files = await (widget.pickFiles?.call() ?? openFiles(
-      acceptedTypeGroups: [
-        XTypeGroup(
-          label: '本地视频/音频文件',
-          extensions: LocalMediaPage.supportedMediaExtensions.toList(),
-        ),
-      ],
-    ));
+    final files =
+        await (widget.pickFiles?.call() ??
+            openFiles(
+              acceptedTypeGroups: [
+                XTypeGroup(
+                  label: '本地视频/音频文件',
+                  extensions: LocalMediaPage.supportedMediaExtensions.toList(),
+                ),
+              ],
+            ));
     if (!mounted || files.isEmpty) return;
 
     final added = <LocalMediaItem>[];
@@ -313,11 +316,7 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    Icons.folder_rounded,
-                    color: colorScheme.primary,
-                    size: 24,
-                  ),
+                  const MediaGlyph(Icons.folder_rounded),
                   const SizedBox(width: 8),
                   Text(
                     '本地播放',
@@ -348,7 +347,9 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                       _playingIndex = null;
                       _hintText = '已清空本次本地播放列表。';
                     });
-                    unawaited(widget.playerController.leavePage(_callbackOwner));
+                    unawaited(
+                      widget.playerController.leavePage(_callbackOwner),
+                    );
                   },
                   icon: const Icon(Icons.clear_all_rounded),
                   label: const Text('清空列表'),
@@ -407,10 +408,9 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                 ),
                 child: Column(
                   children: [
-                    Icon(
+                    const MediaGlyph(
                       Icons.movie_creation_outlined,
-                      size: 40,
-                      color: colorScheme.onSurfaceVariant,
+                      large: true,
                     ),
                     const SizedBox(height: 10),
                     Text(
@@ -453,10 +453,10 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                   for (var i = 0; i < _playlist.length; i++)
                     ListTile(
                       selected: _playingIndex == i,
-                      leading: Icon(
+                      leading: MediaGlyph(
                         _playingIndex == i
-                            ? Icons.play_circle_filled_rounded
-                            : Icons.movie_outlined,
+                            ? Icons.graphic_eq_rounded
+                            : Icons.video_file_outlined,
                         color: _playingIndex == i
                             ? colorScheme.primary
                             : colorScheme.onSurfaceVariant,

@@ -18,12 +18,13 @@ import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/player_viewport.dart';
+import '../widgets/cinema_widgets.dart';
 import '../widgets/safe_cover_image.dart';
 import '../widgets/vod_poster_card.dart';
 import 'vod_detail_page.dart';
 
 /// 影院级首页与分频道浏览页：
-/// - 首页（BrowseChannel.home）：多图轮播大图 Hero（最多 5 部）+ 继续观看 + 跨源探索 +
+/// - 首页（BrowseChannel.home）：继续观看 + 多图轮播大图 Hero（最多 5 部）+ 跨源探索 +
 ///   「电影 / 剧集 / 综艺 / 动漫」分频道横滑货架 + 最新更新无限滚动大海报墙；
 /// - 频道页（电影 / 剧集 / 综艺 / 动漫）：智能一级/二级分类胶囊栏 + 自动触底无限滚动大海报墙；
 /// - 封面统一走 SafeCoverImage，避免使用背景模糊滤镜。
@@ -81,6 +82,21 @@ class BrowsePage extends StatefulWidget {
 
 class _BrowsePageState extends State<BrowsePage> {
   final ScrollController _scrollController = ScrollController();
+  final _historyScroll = ScrollController();
+
+  void _moveHistory(double direction) {
+    if (!_historyScroll.hasClients) return;
+    final position = _historyScroll.position;
+    final target = (position.pixels + direction * 298).clamp(
+      0.0,
+      position.maxScrollExtent,
+    );
+    _historyScroll.animateTo(
+      target,
+      duration: AppTheme.transition,
+      curve: AppTheme.curve,
+    );
+  }
 
   VideoSource? _loadedSource;
   bool? _loadedAllowLan;
@@ -133,6 +149,7 @@ class _BrowsePageState extends State<BrowsePage> {
   void dispose() {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
+    _historyScroll.dispose();
     widget.sourceRepository.removeListener(_onDependencyChanged);
     widget.settingsController.removeListener(_onDependencyChanged);
     widget.refreshSignal?.removeListener(_onExternalRefresh);
@@ -154,7 +171,12 @@ class _BrowsePageState extends State<BrowsePage> {
       _scrollController.jumpTo(0);
     }
     if (active == null) return;
-    _loadCurrentChannel(source: active, page: 1, append: false, forceRefresh: false);
+    _loadCurrentChannel(
+      source: active,
+      page: 1,
+      append: false,
+      forceRefresh: false,
+    );
   }
 
   void _onScroll() {
@@ -237,8 +259,9 @@ class _BrowsePageState extends State<BrowsePage> {
     if (sources.isEmpty) {
       return null;
     }
-    return widget.sourceRepository
-            .findById(widget.settingsController.activeSourceId) ??
+    return widget.sourceRepository.findById(
+          widget.settingsController.activeSourceId,
+        ) ??
         sources.first;
   }
 
@@ -452,8 +475,9 @@ class _BrowsePageState extends State<BrowsePage> {
           return;
         }
 
-        final nextCategories =
-            result.categories.isNotEmpty ? result.categories : _categories;
+        final nextCategories = result.categories.isNotEmpty
+            ? result.categories
+            : _categories;
         final nextDirectory = result.categories.isNotEmpty
             ? CategoryChannelGrouper.group(nextCategories)
             : _directory;
@@ -461,14 +485,13 @@ class _BrowsePageState extends State<BrowsePage> {
         setState(() {
           _categories = nextCategories;
           _directory = nextDirectory;
-          final incoming = (requestChannel == BrowseChannel.home &&
+          final incoming =
+              (requestChannel == BrowseChannel.home &&
                   requestTypeId == null &&
                   !append)
               ? CategoryChannelGrouper.sortWithChinesePreference(result.items)
               : result.items;
-          _items = append
-              ? _mergeUniqueItems(_items, incoming)
-              : incoming;
+          _items = append ? _mergeUniqueItems(_items, incoming) : incoming;
           _page = result.page;
           _pageCount = result.pageCount;
           _loading = false;
@@ -555,9 +578,7 @@ class _BrowsePageState extends State<BrowsePage> {
       mergedBatch.sort((a, b) => b.time.compareTo(a.time));
 
       setState(() {
-        _items = append
-            ? _mergeUniqueItems(_items, mergedBatch)
-            : mergedBatch;
+        _items = append ? _mergeUniqueItems(_items, mergedBatch) : mergedBatch;
         _page = page;
         _pageCount = maxPageCount;
         _loading = false;
@@ -807,8 +828,10 @@ class _BrowsePageState extends State<BrowsePage> {
 
   List<VodSummary> _buildHeroSlides() {
     if (_items.isEmpty) return const [];
-    final withCovers =
-        _items.where((e) => e.pic.trim().isNotEmpty).take(5).toList();
+    final withCovers = _items
+        .where((e) => e.pic.trim().isNotEmpty)
+        .take(5)
+        .toList();
     if (withCovers.isNotEmpty) return withCovers;
     return _items.take(5).toList();
   }
@@ -817,7 +840,7 @@ class _BrowsePageState extends State<BrowsePage> {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: SizedBox(
-        height: 40,
+        height: 46,
         child: ListView(
           primary: false,
           scrollDirection: Axis.horizontal,
@@ -839,8 +862,9 @@ class _BrowsePageState extends State<BrowsePage> {
               ),
               const SizedBox(width: 8),
             ],
-            for (final ch in BrowseChannel.values
-                .where((c) => c != BrowseChannel.home)) ...[
+            for (final ch in BrowseChannel.values.where(
+              (c) => c != BrowseChannel.home,
+            )) ...[
               ChoiceChip(
                 label: Text(ch.label),
                 selected: widget.activeChannel == ch,
@@ -901,11 +925,13 @@ class _BrowsePageState extends State<BrowsePage> {
                 if (_crossSourceMode) {
                   unawaited(_loadCrossSourceLatest());
                 } else if (nextTag != null) {
-                  final matched =
-                      widget.sourceRepository.sourcesWithTag(nextTag);
+                  final matched = widget.sourceRepository.sourcesWithTag(
+                    nextTag,
+                  );
                   if (matched.isNotEmpty) {
-                    widget.settingsController
-                        .setActiveSourceId(matched.first.id);
+                    widget.settingsController.setActiveSourceId(
+                      matched.first.id,
+                    );
                   }
                 }
               },
@@ -918,8 +944,9 @@ class _BrowsePageState extends State<BrowsePage> {
   Widget _buildContinueWatchingStrip(
     ThemeData theme,
     ColorScheme colorScheme,
-    bool allowLan,
-  ) {
+    bool allowLan, {
+    required double width,
+  }) {
     return ListenableBuilder(
       listenable: Listenable.merge([
         widget.historyRepository,
@@ -927,8 +954,10 @@ class _BrowsePageState extends State<BrowsePage> {
       ]),
       builder: (context, _) {
         final recent = widget.historyRepository.items
-            .where((entry) =>
-                widget.sourceRepository.findById(entry.sourceId) != null)
+            .where(
+              (entry) =>
+                  widget.sourceRepository.findById(entry.sourceId) != null,
+            )
             .take(8)
             .toList();
         if (recent.isEmpty) {
@@ -939,8 +968,11 @@ class _BrowsePageState extends State<BrowsePage> {
           children: [
             Row(
               children: [
-                Icon(Icons.history_rounded,
-                    size: 19, color: colorScheme.primary),
+                Icon(
+                  Icons.history_rounded,
+                  size: 19,
+                  color: colorScheme.primary,
+                ),
                 const SizedBox(width: 7),
                 Text(
                   '继续观看',
@@ -949,6 +981,18 @@ class _BrowsePageState extends State<BrowsePage> {
                   ),
                 ),
                 const Spacer(),
+                if (width > 460 && recent.length * 298 - 12 > width) ...[
+                  IconButton(
+                    tooltip: '上一条记录',
+                    onPressed: () => _moveHistory(-1),
+                    icon: const Icon(Icons.chevron_left_rounded),
+                  ),
+                  IconButton(
+                    tooltip: '下一条记录',
+                    onPressed: () => _moveHistory(1),
+                    icon: const Icon(Icons.chevron_right_rounded),
+                  ),
+                ],
                 TextButton(
                   onPressed: widget.onOpenHistory,
                   child: const Text('全部历史'),
@@ -957,10 +1001,11 @@ class _BrowsePageState extends State<BrowsePage> {
             ),
             const SizedBox(height: 6),
             SizedBox(
-              height: 86,
+              height: 100,
               child: ListView.separated(
                 primary: false,
                 scrollDirection: Axis.horizontal,
+                controller: _historyScroll,
                 itemCount: recent.length,
                 separatorBuilder: (_, _) => const SizedBox(width: 12),
                 itemBuilder: (context, index) {
@@ -983,12 +1028,12 @@ class _BrowsePageState extends State<BrowsePage> {
   }
 
   IconData _channelIcon(BrowseChannel channel) => switch (channel) {
-        BrowseChannel.home => Icons.local_fire_department_rounded,
-        BrowseChannel.movies => Icons.movie_filter_rounded,
-        BrowseChannel.series => Icons.tv_rounded,
-        BrowseChannel.variety => Icons.auto_awesome_rounded,
-        BrowseChannel.anime => Icons.animation_rounded,
-      };
+    BrowseChannel.home => Icons.local_fire_department_rounded,
+    BrowseChannel.movies => Icons.movie_filter_rounded,
+    BrowseChannel.series => Icons.tv_rounded,
+    BrowseChannel.variety => Icons.auto_awesome_rounded,
+    BrowseChannel.anime => Icons.animation_rounded,
+  };
 
   Widget _buildChannelHeaderBar(
     ThemeData theme,
@@ -1046,11 +1091,11 @@ class _BrowsePageState extends State<BrowsePage> {
               onPressed: _loading
                   ? null
                   : () => _loadCurrentChannel(
-                        source: active,
-                        page: 1,
-                        append: false,
-                        forceRefresh: true,
-                      ),
+                      source: active,
+                      page: 1,
+                      append: false,
+                      forceRefresh: true,
+                    ),
               icon: const Icon(Icons.refresh_rounded),
             ),
           ],
@@ -1083,7 +1128,8 @@ class _BrowsePageState extends State<BrowsePage> {
                 for (final cat in subs) ...[
                   ChoiceChip(
                     label: Text(cat.name),
-                    selected: _selectedTypeId == cat.id ||
+                    selected:
+                        _selectedTypeId == cat.id ||
                         (subs.length == 1 && _selectedTypeId == null),
                     onSelected: (_) {
                       setState(() => _selectedTypeId = cat.id);
@@ -1130,11 +1176,12 @@ class _BrowsePageState extends State<BrowsePage> {
                 _selectedTypeId == null
                     ? '最新更新 · 无限片库'
                     : _categories
-                        .firstWhere(
-                          (c) => c.id == _selectedTypeId,
-                          orElse: () => const VodCategory(id: '', name: '分类片库'),
-                        )
-                        .name,
+                          .firstWhere(
+                            (c) => c.id == _selectedTypeId,
+                            orElse: () =>
+                                const VodCategory(id: '', name: '分类片库'),
+                          )
+                          .name,
                 style: theme.textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w800,
                 ),
@@ -1230,60 +1277,60 @@ class _BrowsePageState extends State<BrowsePage> {
                 ],
               )
             : _loadMoreError != null
-                ? Wrap(
-                    spacing: 10,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    alignment: WrapAlignment.center,
-                    children: [
-                      Text(
-                        '加载下一页失败',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.error,
-                        ),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: () => _loadCurrentChannel(
-                          source: active,
-                          page: _page + 1,
-                          append: true,
-                          forceRefresh: false,
-                        ),
-                        icon: const Icon(Icons.refresh_rounded, size: 16),
-                        label: const Text('重试下一页'),
-                      ),
-                    ],
-                  )
-                : _page < _pageCount
-                    ? Wrap(
-                        spacing: 12,
-                        runSpacing: 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        alignment: WrapAlignment.center,
-                        children: [
-                          Text(
-                            '已加载 ${_items.length} 部（第 $_page / $_pageCount 页）· 往下滚自动加载',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                          OutlinedButton(
-                            onPressed: () => _loadCurrentChannel(
-                              source: active,
-                              page: _page + 1,
-                              append: true,
-                              forceRefresh: false,
-                            ),
-                            child: const Text('加载更多'),
-                          ),
-                        ],
-                      )
-                    : Text(
-                        '— 已加载全部 ${_items.length} 部影片 —',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
+            ? Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.center,
+                children: [
+                  Text(
+                    '加载下一页失败',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.error,
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _loadCurrentChannel(
+                      source: active,
+                      page: _page + 1,
+                      append: true,
+                      forceRefresh: false,
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('重试下一页'),
+                  ),
+                ],
+              )
+            : _page < _pageCount
+            ? Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.center,
+                children: [
+                  Text(
+                    '已加载 ${_items.length} 部（第 $_page / $_pageCount 页）· 往下滚自动加载',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  OutlinedButton(
+                    onPressed: () => _loadCurrentChannel(
+                      source: active,
+                      page: _page + 1,
+                      append: true,
+                      forceRefresh: false,
+                    ),
+                    child: const Text('加载更多'),
+                  ),
+                ],
+              )
+            : Text(
+                '— 已加载全部 ${_items.length} 部影片 —',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
       ),
     );
   }
@@ -1299,25 +1346,27 @@ class _BrowsePageState extends State<BrowsePage> {
       return LayoutBuilder(
         builder: (context, constraints) {
           final isWideEmpty = constraints.maxWidth >= 760;
-          final minHeight =
-              (constraints.maxHeight - 40).clamp(0.0, double.infinity);
+          final minHeight = (constraints.maxHeight - 40).clamp(
+            0.0,
+            double.infinity,
+          );
 
           void notifyPendingEntry(String label) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('$label 入口已就绪，请从对应功能模块进入。')),
-            );
+            ScaffoldMessenger.of(
+              context,
+            ).showSnackBar(SnackBar(content: Text('$label 入口已就绪，请从对应功能模块进入。')));
           }
 
           final localCard = _OnboardingChoiceCard(
             key: const ValueKey('onboarding_local_card'),
             icon: Icons.folder_open_rounded,
-            accentColor: const Color(0xFF0EA5E9),
+            accentColor: colorScheme.primary,
             title: '打开本地视频',
             description: '电脑或手机里已有的电影剧集，零配置选完就能直接播放。',
             actions: [
               FilledButton.tonalIcon(
-                onPressed: widget.onOpenLocalMedia ??
-                    () => notifyPendingEntry('本地播放'),
+                onPressed:
+                    widget.onOpenLocalMedia ?? () => notifyPendingEntry('本地播放'),
                 icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
                 label: const Text('打开本地播放'),
               ),
@@ -1347,7 +1396,7 @@ class _BrowsePageState extends State<BrowsePage> {
           final webDavCard = _OnboardingChoiceCard(
             key: const ValueKey('onboarding_webdav_card'),
             icon: Icons.cloud_outlined,
-            accentColor: const Color(0xFF10B981),
+            accentColor: colorScheme.tertiary,
             title: '连接家里的 NAS / 网盘',
             description: '有家庭 NAS、Alist 或标准 WebDAV 网盘？连上就能看片和同步进度。',
             actions: [
@@ -1424,14 +1473,16 @@ class _BrowsePageState extends State<BrowsePage> {
         final isWide = constraints.maxWidth >= 660;
         final hPad = isWide ? 24.0 : 14.0;
         final isHome = widget.activeChannel == BrowseChannel.home;
-        final heroSlides = isHome &&
+        final heroSlides =
+            isHome &&
                 !_crossSourceMode &&
                 !_loading &&
                 _errorMessage == null &&
                 _selectedTypeId == null
             ? _buildHeroSlides()
             : const <VodSummary>[];
-        final shelfGroups = isHome &&
+        final shelfGroups =
+            isHome &&
                 !_crossSourceMode &&
                 !_loading &&
                 _errorMessage == null &&
@@ -1452,6 +1503,13 @@ class _BrowsePageState extends State<BrowsePage> {
                     if (widget.showMobileChannelStrip &&
                         widget.onSelectChannel != null)
                       _buildMobileChannelStrip(theme, colorScheme),
+                    if (isHome)
+                      _buildContinueWatchingStrip(
+                        theme,
+                        colorScheme,
+                        allowLan,
+                        width: constraints.maxWidth - hPad * 2,
+                      ),
                     if (heroSlides.isNotEmpty)
                       ListenableBuilder(
                         listenable: widget.favoritesRepository,
@@ -1469,8 +1527,6 @@ class _BrowsePageState extends State<BrowsePage> {
                               _toggleFeaturedFavorite(active, item),
                         ),
                       ),
-                    if (isHome)
-                      _buildContinueWatchingStrip(theme, colorScheme, allowLan),
                     if (isHome) _buildHomeExploreBar(theme, colorScheme),
                     if (isHome && !_crossSourceMode && shelfGroups.isNotEmpty)
                       for (final group in shelfGroups)
@@ -1493,24 +1549,9 @@ class _BrowsePageState extends State<BrowsePage> {
                         _shelvesLoading &&
                         _channelShelves.isEmpty &&
                         shelfGroups.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 14),
-                        child: Row(
-                          children: [
-                            const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              '正在加载电影 / 剧集 / 综艺 / 动漫精选货架…',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 18),
+                        child: LoadingPreview(posters: true),
                       ),
                     if (_crossSourceMode)
                       Row(
@@ -1530,10 +1571,8 @@ class _BrowsePageState extends State<BrowsePage> {
                             onPressed: _crossSourceLoading
                                 ? null
                                 : () => unawaited(
-                                      _loadCrossSourceLatest(
-                                        forceRefresh: true,
-                                      ),
-                                    ),
+                                    _loadCrossSourceLatest(forceRefresh: true),
+                                  ),
                             icon: const Icon(Icons.refresh_rounded),
                           ),
                         ],
@@ -1549,70 +1588,67 @@ class _BrowsePageState extends State<BrowsePage> {
             ),
             if (_crossSourceMode)
               _crossSourceLoading
-                  ? const SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(child: CircularProgressIndicator()),
+                  ? SliverPadding(
+                      padding: EdgeInsets.symmetric(horizontal: hPad),
+                      sliver: const SliverToBoxAdapter(
+                        child: LoadingPreview(posters: true),
+                      ),
                     )
                   : _crossSourceError != null && _crossSourceItems.isEmpty
-                      ? SliverFillRemaining(
-                          hasScrollBody: false,
-                          child: Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  _crossSourceError!,
-                                  style: TextStyle(color: colorScheme.error),
-                                  textAlign: TextAlign.center,
-                                ),
-                                const SizedBox(height: 10),
-                                OutlinedButton(
-                                  onPressed: () => unawaited(
-                                    _loadCrossSourceLatest(forceRefresh: true),
-                                  ),
-                                  child: const Text('重试'),
-                                ),
-                              ],
+                  ? SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _crossSourceError!,
+                              style: TextStyle(color: colorScheme.error),
+                              textAlign: TextAlign.center,
                             ),
-                          ),
-                        )
-                      : _crossSourceItems.isEmpty
-                          ? const SliverFillRemaining(
-                              hasScrollBody: false,
-                              child: Center(child: Text('跨源暂无最新内容')),
-                            )
-                          : SliverPadding(
-                              padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 24),
-                              sliver: SliverGrid(
-                                gridDelegate:
-                                    const SliverGridDelegateWithMaxCrossAxisExtent(
-                                  maxCrossAxisExtent: 190,
-                                  childAspectRatio: 0.67,
-                                  crossAxisSpacing: 14,
-                                  mainAxisSpacing: 14,
-                                ),
-                                delegate: SliverChildBuilderDelegate(
-                                  (context, index) {
-                                    final hit = _crossSourceItems[index];
-                                    return VodPosterCard(
-                                      item: hit.toSummary(),
-                                      allowLan: allowLan,
-                                      allowLanProvider: () => widget
-                                          .settingsController.allowLanSources,
-                                      onTap: () => _openDetail(
-                                        hit.primary.source,
-                                        hit.primary.summary,
-                                      ),
-                                    );
-                                  },
-                                  childCount: _crossSourceItems.length,
-                                ),
+                            const SizedBox(height: 10),
+                            OutlinedButton(
+                              onPressed: () => unawaited(
+                                _loadCrossSourceLatest(forceRefresh: true),
                               ),
-                            )
+                              child: const Text('重试'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : _crossSourceItems.isEmpty
+                  ? const SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(child: Text('跨源暂无最新内容')),
+                    )
+                  : SliverPadding(
+                      padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 24),
+                      sliver: SliverGrid(
+                        gridDelegate: posterGrid(
+                          constraints.maxWidth - 2 * hPad,
+                        ),
+                        delegate: SliverChildBuilderDelegate((context, index) {
+                          final hit = _crossSourceItems[index];
+                          return VodPosterCard(
+                            item: hit.toSummary(),
+                            allowLan: allowLan,
+                            allowLanProvider: () =>
+                                widget.settingsController.allowLanSources,
+                            onTap: () => _openDetail(
+                              hit.primary.source,
+                              hit.primary.summary,
+                            ),
+                          );
+                        }, childCount: _crossSourceItems.length),
+                      ),
+                    )
             else if (_loading)
-              const SliverFillRemaining(
-                hasScrollBody: false,
-                child: Center(child: CircularProgressIndicator()),
+              SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: hPad),
+                sliver: const SliverToBoxAdapter(
+                  child: LoadingPreview(posters: true),
+                ),
               )
             else if (_errorMessage != null)
               SliverFillRemaining(
@@ -1690,26 +1726,18 @@ class _BrowsePageState extends State<BrowsePage> {
               SliverPadding(
                 padding: EdgeInsets.symmetric(horizontal: hPad),
                 sliver: SliverGrid(
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 190,
-                    childAspectRatio: 0.67,
-                    crossAxisSpacing: 14,
-                    mainAxisSpacing: 14,
-                  ),
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) {
-                      final item = _items[index];
-                      return VodPosterCard(
-                        item: item,
-                        allowLan: allowLan,
-                        allowLanProvider: () =>
-                            widget.settingsController.allowLanSources,
-                        showTypeBadge: _selectedTypeId == null,
-                        onTap: () => _openDetail(active, item),
-                      );
-                    },
-                    childCount: _items.length,
-                  ),
+                  gridDelegate: posterGrid(constraints.maxWidth - 2 * hPad),
+                  delegate: SliverChildBuilderDelegate((context, index) {
+                    final item = _items[index];
+                    return VodPosterCard(
+                      item: item,
+                      allowLan: allowLan,
+                      allowLanProvider: () =>
+                          widget.settingsController.allowLanSources,
+                      showTypeBadge: _selectedTypeId == null,
+                      onTap: () => _openDetail(active, item),
+                    );
+                  }, childCount: _items.length),
                 ),
               ),
               SliverToBoxAdapter(
@@ -1750,7 +1778,12 @@ class _HeroCarousel extends StatefulWidget {
 }
 
 class _HeroCarouselState extends State<_HeroCarousel> {
-  final PageController _pageController = PageController();
+  // 60 是 1～5 的公倍数，从完整周期起步，首尾切换只滑过一页。
+  static const _startPage = 6000;
+  final PageController _pageController = PageController(
+    initialPage: _startPage,
+    keepPage: false,
+  );
   Timer? _autoTimer;
   int _currentIndex = 0;
   bool _hovering = false;
@@ -1764,13 +1797,10 @@ class _HeroCarouselState extends State<_HeroCarousel> {
   @override
   void didUpdateWidget(covariant _HeroCarousel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (_currentIndex >= widget.slides.length && widget.slides.isNotEmpty) {
+    if (oldWidget.slides.length != widget.slides.length ||
+        oldWidget.source.id != widget.source.id) {
       _currentIndex = 0;
-      if (_pageController.hasClients) {
-        _pageController.jumpToPage(0);
-      }
-    }
-    if (oldWidget.slides.length != widget.slides.length) {
+      if (_pageController.hasClients) _pageController.jumpToPage(_startPage);
       _restartTimer();
     }
   }
@@ -1787,23 +1817,29 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     if (widget.slides.length <= 1) return;
     _autoTimer = Timer.periodic(const Duration(seconds: 6), (_) {
       if (!mounted || _hovering || !_pageController.hasClients) return;
-      final next = (_currentIndex + 1) % widget.slides.length;
-      _pageController.animateToPage(
-        next,
-        duration: const Duration(milliseconds: 380),
-        curve: Curves.easeOutCubic,
-      );
+      if (!TickerMode.of(context) ||
+          MediaQuery.disableAnimationsOf(context) ||
+          _pageController.position.isScrollingNotifier.value) {
+        return;
+      }
+      _jumpBy(1);
     });
   }
 
   void _jumpBy(int delta) {
     if (widget.slides.length <= 1 || !_pageController.hasClients) return;
-    final next =
-        (_currentIndex + delta + widget.slides.length) % widget.slides.length;
+    _showSlide((_pageController.page?.round() ?? _startPage) + delta);
+  }
+
+  void _showSlide(int next) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _pageController.jumpToPage(next);
+      return;
+    }
     _pageController.animateToPage(
       next,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
+      duration: const Duration(milliseconds: 420),
+      curve: Curves.easeInOutCubic,
     );
   }
 
@@ -1816,7 +1852,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
       onEnter: (_) => _hovering = true,
       onExit: (_) => _hovering = false,
       child: Container(
-        height: widget.isWide ? 276 : 226,
+        height: widget.isWide ? 304 : 240,
         margin: const EdgeInsets.only(bottom: 20),
         decoration: BoxDecoration(
           color: const Color(0xFF0A111D),
@@ -1833,187 +1869,218 @@ class _HeroCarouselState extends State<_HeroCarousel> {
           children: [
             PageView.builder(
               controller: _pageController,
-              itemCount: widget.slides.length,
-              onPageChanged: (idx) => setState(() => _currentIndex = idx),
+              physics: multi ? null : const NeverScrollableScrollPhysics(),
+              onPageChanged: (idx) =>
+                  setState(() => _currentIndex = idx % widget.slides.length),
               itemBuilder: (context, index) {
-                final featured = widget.slides[index];
+                final featured = widget.slides[index % widget.slides.length];
                 final isFav = widget.isFavorite(featured.id);
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (featured.pic.isNotEmpty)
-                      Positioned(
-                        right: 0,
-                        top: 0,
-                        bottom: 0,
-                        width: widget.isWide ? 460 : 230,
-                        child: SafeCoverImage(
-                          url: featured.pic,
-                          allowLan: widget.allowLan,
-                          allowLanProvider: widget.allowLanProvider,
-                          fit: BoxFit.cover,
-                          decodeWidth: 720,
-                          fallback: const SizedBox.shrink(),
+                return AnimatedBuilder(
+                  animation: _pageController,
+                  builder: (context, child) {
+                    final page =
+                        _pageController.hasClients &&
+                            _pageController.position.hasContentDimensions
+                        ? _pageController.page ?? index.toDouble()
+                        : index.toDouble();
+                    final distance = (page - index).abs().clamp(0.0, 1.0);
+                    return Opacity(opacity: 1 - distance * .62, child: child);
+                  },
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      const CustomPaint(painter: _MarqueeLights()),
+                      if (featured.pic.isNotEmpty)
+                        FractionallySizedBox(
+                          alignment: Alignment.centerRight,
+                          widthFactor: widget.isWide ? 0.67 : 0.85,
+                          child: SafeCoverImage(
+                            url: featured.pic,
+                            allowLan: widget.allowLan,
+                            allowLanProvider: widget.allowLanProvider,
+                            fit: BoxFit.cover,
+                            decodeWidth: 720,
+                            fallback: const SizedBox.shrink(),
+                          ),
+                        ),
+                      const DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.centerLeft,
+                            end: Alignment.centerRight,
+                            stops: [0, .39, .77, 1],
+                            colors: [
+                              Color(0xFF07101D),
+                              Color(0xEE091425),
+                              Color(0x82091629),
+                              Color(0x21091629),
+                            ],
+                          ),
                         ),
                       ),
-                    const DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.centerLeft,
-                          end: Alignment.centerRight,
-                          stops: [0.0, 0.54, 0.84, 1.0],
-                          colors: [
-                            Color(0xFF050A14),
-                            Color(0xF208101E),
-                            Color(0x990A1324),
-                            Color(0x2A0A1324),
+                      const DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Colors.transparent,
+                              Color(0x08030A15),
+                              Color(0x94030A15),
+                            ],
+                            stops: [0, .4, 1],
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          widget.isWide ? 30 : 18,
+                          widget.isWide ? 24 : 16,
+                          widget.isWide ? 30 : 18,
+                          multi ? 34 : 20,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Row(
+                              children: [
+                                ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxWidth: widget.isWide ? 224 : 98,
+                                  ),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xCC103B50),
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(
+                                        color: const Color(0x605DD9FF),
+                                      ),
+                                    ),
+                                    child: Text(
+                                      widget.source.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Color(0xFFBCEFFF),
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                if (featured.typeName.isNotEmpty ||
+                                    featured.remarks.isNotEmpty) ...[
+                                  const SizedBox(width: 10),
+                                  Flexible(
+                                    child: Text(
+                                      [featured.typeName, featured.remarks]
+                                          .where((s) => s.isNotEmpty)
+                                          .join('  ·  '),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Color(0xFFE4EEF8),
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        shadows: [Shadow(blurRadius: 5)],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            Flexible(
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: widget.isWide ? 660 : 280,
+                                ),
+                                child: Text(
+                                  featured.name,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style:
+                                      (widget.isWide
+                                              ? theme.textTheme.headlineSmall
+                                              : theme.textTheme.titleLarge)
+                                          ?.copyWith(
+                                            color: Colors.white,
+                                            fontSize: widget.isWide ? 34 : 24,
+                                            fontWeight: FontWeight.w800,
+                                            shadows: const [
+                                              Shadow(
+                                                blurRadius: 10,
+                                                color: Colors.black54,
+                                              ),
+                                            ],
+                                            height: 1.2,
+                                          ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  FilledButton.icon(
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: Colors.white,
+                                      foregroundColor: const Color(0xFF00050D),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 18,
+                                        vertical: 11,
+                                      ),
+                                    ),
+                                    onPressed: () => widget.onWatch(featured),
+                                    icon: const Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 22,
+                                    ),
+                                    label: const Text('立即观看'),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: Colors.white,
+                                      backgroundColor: Colors.white.withValues(
+                                        alpha: 0.08,
+                                      ),
+                                      side: BorderSide(
+                                        color: Colors.white.withValues(
+                                          alpha: 0.28,
+                                        ),
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 11,
+                                      ),
+                                    ),
+                                    onPressed: () =>
+                                        widget.onToggleFavorite(featured),
+                                    icon: Icon(
+                                      isFav
+                                          ? Icons.check_rounded
+                                          : Icons.add_rounded,
+                                      size: 18,
+                                    ),
+                                    label: Text(isFav ? '已收藏' : '加入收藏'),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ],
                         ),
                       ),
-                    ),
-                    Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        widget.isWide ? 30 : 18,
-                        widget.isWide ? 24 : 16,
-                        widget.isWide ? 30 : 18,
-                        multi ? 34 : 20,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 9,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: AppTheme.primeCyan
-                                      .withValues(alpha: 0.22),
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(
-                                    color: AppTheme.primeCyan
-                                        .withValues(alpha: 0.5),
-                                  ),
-                                ),
-                                child: Text(
-                                  widget.source.name,
-                                  style: const TextStyle(
-                                    color: Color(0xFF9DEAFF),
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
-                              if (featured.typeName.isNotEmpty)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: Colors.white.withValues(alpha: 0.1),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    featured.typeName,
-                                    style: const TextStyle(
-                                      color: Color(0xFFD5E1F2),
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              if (featured.remarks.isNotEmpty)
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 160),
-                                  child: Text(
-                                    featured.remarks,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Color(0xFFB3C0D4),
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxWidth: widget.isWide ? 560 : 280,
-                            ),
-                            child: Text(
-                              featured.name,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: (widget.isWide
-                                      ? theme.textTheme.headlineSmall
-                                      : theme.textTheme.titleLarge)
-                                  ?.copyWith(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w800,
-                                height: 1.2,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          Wrap(
-                            spacing: 10,
-                            runSpacing: 8,
-                            children: [
-                              FilledButton.icon(
-                                style: FilledButton.styleFrom(
-                                  backgroundColor: Colors.white,
-                                  foregroundColor: const Color(0xFF00050D),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 18,
-                                    vertical: 11,
-                                  ),
-                                ),
-                                onPressed: () => widget.onWatch(featured),
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 22,
-                                ),
-                                label: const Text('立即观看'),
-                              ),
-                              OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  backgroundColor:
-                                      Colors.white.withValues(alpha: 0.08),
-                                  side: BorderSide(
-                                    color:
-                                        Colors.white.withValues(alpha: 0.28),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 11,
-                                  ),
-                                ),
-                                onPressed: () =>
-                                    widget.onToggleFavorite(featured),
-                                icon: Icon(
-                                  isFav
-                                      ? Icons.check_rounded
-                                      : Icons.add_rounded,
-                                  size: 18,
-                                ),
-                                label: Text(isFav ? '已收藏' : '加入收藏'),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 );
               },
             ),
@@ -2040,27 +2107,33 @@ class _HeroCarouselState extends State<_HeroCarousel> {
             if (multi)
               Positioned(
                 left: widget.isWide ? 30 : 18,
-                bottom: 14,
+                bottom: 1,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     for (var i = 0; i < widget.slides.length; i++)
-                      GestureDetector(
-                        onTap: () => _pageController.animateToPage(
-                          i,
-                          duration: const Duration(milliseconds: 280),
-                          curve: Curves.easeOutCubic,
-                        ),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          margin: const EdgeInsets.only(right: 6),
-                          width: i == _currentIndex ? 22 : 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            color: i == _currentIndex
-                                ? AppTheme.primeCyan
-                                : Colors.white.withValues(alpha: 0.35),
-                            borderRadius: BorderRadius.circular(4),
+                      Semantics(
+                        button: true,
+                        selected: i == _currentIndex,
+                        label: '第 ${i + 1} 部精选',
+                        child: InkWell(
+                          onTap: () => _jumpBy(i - _currentIndex),
+                          child: SizedBox(
+                            width: 32,
+                            height: 36,
+                            child: Center(
+                              child: AnimatedContainer(
+                                duration: AppTheme.quick,
+                                width: i == _currentIndex ? 22 : 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: i == _currentIndex
+                                      ? AppTheme.primeCyan
+                                      : Colors.white.withValues(alpha: 0.35),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -2154,12 +2227,15 @@ class _ChannelShelfSectionState extends State<_ChannelShelfSection> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final previewGenres =
-        widget.group.subCategories.take(4).map((e) => e.name).join(' · ');
+    final previewGenres = widget.group.subCategories
+        .take(4)
+        .map((e) => e.name)
+        .join(' · ');
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final isDesktop = constraints.maxWidth >= 640;
+        final tileWidth = isDesktop ? 156.0 : 132.0;
         return Padding(
           padding: const EdgeInsets.only(bottom: 22),
           child: Column(
@@ -2204,15 +2280,17 @@ class _ChannelShelfSectionState extends State<_ChannelShelfSection> {
                     ),
                   ],
                   if (widget.onOpenChannel != null)
-                    TextButton(
+                    TextButton.icon(
                       onPressed: widget.onOpenChannel,
-                      child: Text('更多${widget.group.channel.label} ›'),
+                      iconAlignment: IconAlignment.end,
+                      icon: const Icon(Icons.chevron_right_rounded, size: 18),
+                      label: Text('更多${widget.group.channel.label}'),
                     ),
                 ],
               ),
               const SizedBox(height: 8),
               SizedBox(
-                height: 242,
+                height: tileWidth * 1.5 + 50,
                 child: ListView.separated(
                   controller: _rowController,
                   primary: false,
@@ -2222,7 +2300,7 @@ class _ChannelShelfSectionState extends State<_ChannelShelfSection> {
                   itemBuilder: (context, index) {
                     final item = widget.items[index];
                     return SizedBox(
-                      width: 154,
+                      width: tileWidth,
                       child: VodPosterCard(
                         item: item,
                         allowLan: widget.allowLan,
@@ -2258,14 +2336,23 @@ class _ContinueCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final sub = entry.positionMs > 0
-        ? '${entry.episodeTitle} · ${formatPlaybackDuration(entry.position)}'
-        : (entry.completedCurrentEpisode && entry.episodeTitle.isNotEmpty
-            ? '下一集：${entry.episodeTitle}'
-            : entry.episodeTitle);
+    // 完播时仓库已将 episodeTitle 前移；nextEpisodeTitle 可能是再下一集。
+    final advanced =
+        entry.completedCurrentEpisode &&
+        entry.positionMs == 0 &&
+        entry.hasNextEpisode;
+    final sub = advanced
+        ? '下一集：${entry.episodeTitle}'
+        : [
+            entry.episodeTitle,
+            if (entry.isFinished)
+              '已看完'
+            else if (entry.positionMs > 0)
+              formatPlaybackDuration(entry.position),
+          ].where((s) => s.isNotEmpty).join(' · ');
 
     return SizedBox(
-      width: 248,
+      width: 286,
       child: Card(
         clipBehavior: Clip.antiAlias,
         margin: EdgeInsets.zero,
@@ -2274,20 +2361,36 @@ class _ContinueCard extends StatelessWidget {
           child: Row(
             children: [
               SizedBox(
-                width: 62,
-                height: 86,
-                child: SafeCoverImage(
-                  url: entry.pic,
-                  allowLan: allowLan,
-                  allowLanProvider: allowLanProvider,
-                  fit: BoxFit.cover,
-                  fallback: ColoredBox(
-                    color: colorScheme.surfaceContainerHigh,
-                    child: Icon(
-                      Icons.play_arrow_rounded,
-                      color: colorScheme.primary,
+                width: 66,
+                height: 100,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    SafeCoverImage(
+                      url: entry.pic,
+                      allowLan: allowLan,
+                      allowLanProvider: allowLanProvider,
+                      fit: BoxFit.cover,
+                      fallback: ColoredBox(
+                        color: colorScheme.surfaceContainerHigh,
+                      ),
                     ),
-                  ),
+                    Center(
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xAD071220),
+                          border: Border.all(color: Colors.white54),
+                          shape: BoxShape.circle,
+                        ),
+                        padding: const EdgeInsets.all(5),
+                        child: const Icon(
+                          Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 21,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
               Expanded(
@@ -2296,31 +2399,52 @@ class _ContinueCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        entry.vodName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontWeight: FontWeight.w700,
+                      Flexible(
+                        child: Text(
+                          entry.vodName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                       const SizedBox(height: 4),
-                      Text(
-                        sub.isNotEmpty ? sub : entry.sourceName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
+                      Flexible(
+                        child: Text(
+                          sub.isNotEmpty ? sub : entry.sourceName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: advanced
+                                ? colorScheme.primary
+                                : colorScheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
-                      const Spacer(),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(3),
-                        child: LinearProgressIndicator(
-                          value: entry.durationMs > 0 ? entry.progress : 0,
-                          minHeight: 4,
+                      const SizedBox(height: 6),
+                      if (!advanced &&
+                          entry.nextEpisodeTitle.isNotEmpty &&
+                          !entry.isFinished)
+                        Flexible(
+                          child: Text(
+                            '下一集：${entry.nextEpisodeTitle}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: colorScheme.primary,
+                            ),
+                          ),
                         ),
-                      ),
+                      const SizedBox(height: 6),
+                      if (entry.durationMs > 0)
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(3),
+                          child: LinearProgressIndicator(
+                            value: entry.progress,
+                            minHeight: 5,
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -2362,15 +2486,7 @@ class _OnboardingChoiceCard extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              width: 46,
-              height: 46,
-              decoration: BoxDecoration(
-                color: accentColor.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Icon(icon, color: accentColor, size: 24),
-            ),
+            MediaGlyph(icon, color: accentColor, large: true),
             const SizedBox(height: 14),
             Text(
               title,
@@ -2387,14 +2503,58 @@ class _OnboardingChoiceCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 16),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: actions,
-            ),
+            Wrap(spacing: 8, runSpacing: 8, children: actions),
           ],
         ),
       ),
     );
   }
+}
+
+/// 无封面时沿用放映光束和胶片盘的几何轮廓，无需网络素材。
+class _MarqueeLights extends CustomPainter {
+  const _MarqueeLights();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width * .82, size.height * .42);
+    final radius = size.height * .78;
+    final bounds = Offset.zero & size;
+    canvas.drawRect(
+      bounds,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: [Color(0xFF227496), Color(0xFF14324D), Color(0xFF08101E)],
+          stops: [0, .55, 1],
+        ).createShader(Rect.fromCircle(center: center, radius: radius * 1.45)),
+    );
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2;
+    for (var i = 0; i < 8; i++) {
+      stroke.color = AppTheme.primeCyan.withValues(alpha: .30 - i * .03);
+      canvas.drawCircle(center, radius * (.21 + i * .09), stroke);
+    }
+    final beam = Path()
+      ..moveTo(center.dx, center.dy)
+      ..lineTo(0, size.height)
+      ..lineTo(0, 0)
+      ..close();
+    canvas.drawPath(beam, Paint()..color = const Color(0x2062D9FF));
+    final unit = radius * .10;
+    canvas.drawCircle(
+      center,
+      unit * 1.77,
+      Paint()..color = const Color(0x3362D9FF),
+    );
+    final aperture = Path()
+      ..moveTo(center.dx - unit * .55, center.dy - unit)
+      ..lineTo(center.dx + unit, center.dy)
+      ..lineTo(center.dx - unit * .55, center.dy + unit)
+      ..close();
+    canvas.drawPath(aperture, Paint()..color = const Color(0xAA9AE9FF));
+  }
+
+  @override
+  bool shouldRepaint(_MarqueeLights oldDelegate) => false;
 }

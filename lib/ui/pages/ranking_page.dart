@@ -14,6 +14,7 @@ import '../../services/ranking_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
+import '../widgets/cinema_widgets.dart';
 import '../widgets/safe_cover_image.dart';
 import 'vod_detail_page.dart';
 
@@ -55,8 +56,9 @@ class RankingPage extends StatefulWidget {
 }
 
 class _RankingPageState extends State<RankingPage> {
-  late final RankingService _rankingService =
-      RankingService(vodService: widget.vodService);
+  late final RankingService _rankingService = RankingService(
+    vodService: widget.vodService,
+  );
 
   RankingDimension _dimension = RankingDimension.hot;
   List<RankedVodItem> _items = const [];
@@ -89,8 +91,9 @@ class _RankingPageState extends State<RankingPage> {
   VideoSource? get _activeSource {
     final sources = widget.sourceRepository.sources;
     if (sources.isEmpty) return null;
-    return widget.sourceRepository
-            .findById(widget.settingsController.activeSourceId) ??
+    return widget.sourceRepository.findById(
+          widget.settingsController.activeSourceId,
+        ) ??
         sources.first;
   }
 
@@ -234,8 +237,9 @@ class _RankingPageState extends State<RankingPage> {
               onSelected: (_) {},
             ),
             const SizedBox(width: 8),
-            for (final ch in BrowseChannel.values
-                .where((c) => c != BrowseChannel.home)) ...[
+            for (final ch in BrowseChannel.values.where(
+              (c) => c != BrowseChannel.home,
+            )) ...[
               ChoiceChip(
                 label: Text(ch.label),
                 selected: false,
@@ -278,10 +282,9 @@ class _RankingPageState extends State<RankingPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(
+                        const MediaGlyph(
                           Icons.local_fire_department_outlined,
-                          size: 48,
-                          color: colorScheme.primary,
+                          large: true,
                         ),
                         const SizedBox(height: 12),
                         Text(
@@ -363,7 +366,7 @@ class _RankingPageState extends State<RankingPage> {
                     ),
                     const SizedBox(height: 12),
                     SizedBox(
-                      height: 40,
+                      height: 46,
                       child: ListView(
                         primary: false,
                         scrollDirection: Axis.horizontal,
@@ -384,9 +387,9 @@ class _RankingPageState extends State<RankingPage> {
               ),
             ),
             if (_loading && _items.isEmpty)
-              const SliverFillRemaining(
-                hasScrollBody: false,
-                child: Center(child: CircularProgressIndicator()),
+              SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: hPad),
+                sliver: const SliverToBoxAdapter(child: LoadingPreview()),
               )
             else if (_errorMessage != null && _items.isEmpty)
               SliverFillRemaining(
@@ -465,17 +468,15 @@ class _RankedVodTile extends StatelessWidget {
 
   Color _badgeBg(ColorScheme scheme) {
     return switch (ranked.rank) {
-      1 => const Color(0xFFF59E0B), // 金
-      2 => const Color(0xFF94A3B8), // 银
-      3 => const Color(0xFFCD7F32), // 铜
+      1 => const Color(0xFFFAC364),
+      2 => const Color(0xFFBECDDF),
+      3 => const Color(0xFFECA77D),
       _ => scheme.surfaceContainerHigh,
     };
   }
 
   Color _badgeFg(ColorScheme scheme) {
-    return ranked.rank <= 3
-        ? const Color(0xFF111827)
-        : scheme.onSurfaceVariant;
+    return ranked.rank <= 3 ? const Color(0xFF111827) : scheme.onSurfaceVariant;
   }
 
   @override
@@ -483,14 +484,21 @@ class _RankedVodTile extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final item = ranked.item;
-
+    final medal = ranked.rank <= 3;
+    final tone = _badgeBg(colorScheme);
     return Card(
+      shape: medal
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: BorderSide(color: tone.withValues(alpha: .54)),
+            )
+          : null,
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(10),
+          padding: const EdgeInsets.all(12),
           child: Row(
             children: [
               Container(
@@ -498,8 +506,28 @@ class _RankedVodTile extends StatelessWidget {
                 height: 34,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: _badgeBg(colorScheme),
-                  borderRadius: BorderRadius.circular(10),
+                  color: medal ? null : tone,
+                  gradient: medal
+                      ? LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            Color.lerp(Colors.white, tone, .55)!,
+                            tone,
+                            Color.lerp(tone, Colors.black, .12)!,
+                          ],
+                        )
+                      : null,
+                  borderRadius: BorderRadius.circular(11),
+                  boxShadow: medal
+                      ? [
+                          BoxShadow(
+                            color: tone.withValues(alpha: .21),
+                            blurRadius: 11,
+                            offset: const Offset(0, 4),
+                          ),
+                        ]
+                      : null,
                 ),
                 child: Text(
                   '${ranked.rank}',
@@ -514,8 +542,8 @@ class _RankedVodTile extends StatelessWidget {
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: SizedBox(
-                  width: 56,
-                  height: 78,
+                  width: 60,
+                  height: 90,
                   child: SafeCoverImage(
                     url: item.pic,
                     allowLan: allowLan,
@@ -641,7 +669,9 @@ class _MetaTag extends StatelessWidget {
           fontSize: 11,
           fontWeight: accent ? FontWeight.w700 : FontWeight.w500,
           color: accent
-              ? const Color(0xFFD97706)
+              ? (colorScheme.brightness == Brightness.dark
+                    ? const Color(0xFFFFD58F)
+                    : const Color(0xFF884000))
               : colorScheme.onSurfaceVariant,
         ),
       ),

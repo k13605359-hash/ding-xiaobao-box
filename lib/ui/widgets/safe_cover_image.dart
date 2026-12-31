@@ -73,16 +73,16 @@ class _SafeCoverImageState extends State<SafeCoverImage> {
     _bytes = null;
     _loader
         .load(
-      url,
-      allowLan: liveAllowLan,
-      allowLanProvider: widget.allowLanProvider ?? () => widget.allowLan,
-    )
+          url,
+          allowLan: liveAllowLan,
+          allowLanProvider: widget.allowLanProvider ?? () => widget.allowLan,
+        )
         .then((bytes) {
-      if (!mounted || requestId != _requestId || bytes == null) {
-        return;
-      }
-      setState(() => _bytes = bytes);
-    });
+          if (!mounted || requestId != _requestId || bytes == null) {
+            return;
+          }
+          setState(() => _bytes = bytes);
+        });
   }
 
   @override
@@ -101,7 +101,16 @@ class _SafeCoverImageState extends State<SafeCoverImage> {
       height: widget.height,
       fit: widget.fit,
       cacheWidth: widget.decodeWidth,
-      gaplessPlayback: true,
+      frameBuilder: (context, child, frame, synchronous) {
+        if (synchronous || MediaQuery.disableAnimationsOf(context)) {
+          return child;
+        }
+        return AnimatedOpacity(
+          opacity: frame == null ? 0 : 1,
+          duration: const Duration(milliseconds: 200),
+          child: child,
+        );
+      },
       errorBuilder: (_, _, _) => SizedBox(
         width: widget.width,
         height: widget.height,

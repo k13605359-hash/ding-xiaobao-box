@@ -13,6 +13,7 @@ import '../../services/follow_update_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
+import '../widgets/cinema_widgets.dart';
 import '../widgets/player_viewport.dart';
 import '../widgets/safe_cover_image.dart';
 import 'vod_detail_page.dart';
@@ -82,7 +83,9 @@ class _LibraryPageState extends State<LibraryPage> {
 
   void _pruneSelectedHistoryKeys() {
     if (_selectedHistoryKeys.isEmpty) return;
-    final validKeys = {for (final item in widget.historyRepository.items) item.key};
+    final validKeys = {
+      for (final item in widget.historyRepository.items) item.key,
+    };
     final before = _selectedHistoryKeys.length;
     _selectedHistoryKeys.removeWhere((k) => !validKeys.contains(k));
     if (_selectedHistoryKeys.length != before && mounted) {
@@ -108,9 +111,9 @@ class _LibraryPageState extends State<LibraryPage> {
         allowLanProvider: () => widget.settingsController.allowLanSources,
       );
       if (!mounted || silent) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(report.summary)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(report.summary)));
     } finally {
       if (mounted) setState(() => _checkingFollows = false);
     }
@@ -124,9 +127,9 @@ class _LibraryPageState extends State<LibraryPage> {
   }) {
     final source = widget.sourceRepository.findById(sourceId);
     if (source == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('原视频源「$sourceName」已删除或不存在，无法打开。')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('原视频源「$sourceName」已删除或不存在，无法打开。')));
       return;
     }
     Navigator.of(context).push(
@@ -197,7 +200,9 @@ class _LibraryPageState extends State<LibraryPage> {
         final allowLan = widget.settingsController.allowLanSources;
 
         return Padding(
-          padding: const EdgeInsets.all(18),
+          padding: EdgeInsets.all(
+            MediaQuery.sizeOf(context).height < 420 ? 8 : 16,
+          ),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 1100),
@@ -212,26 +217,31 @@ class _LibraryPageState extends State<LibraryPage> {
                           child: SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             child: SegmentedButton<LibraryTab>(
+                              showSelectedIcon: false,
                               segments: [
                                 ButtonSegment(
                                   value: LibraryTab.history,
-                                  icon: const Icon(Icons.history_rounded,
-                                      size: 18),
+                                  icon: const Icon(
+                                    Icons.history_rounded,
+                                    size: 18,
+                                  ),
                                   label: Text('观看历史 (${historyItems.length})'),
                                 ),
                                 ButtonSegment(
                                   value: LibraryTab.favorites,
-                                  icon: const Icon(Icons.favorite_rounded,
-                                      size: 18),
-                                  label:
-                                      Text('我的收藏 (${favoriteItems.length})'),
+                                  icon: const Icon(
+                                    Icons.favorite_rounded,
+                                    size: 18,
+                                  ),
+                                  label: Text('我的收藏 (${favoriteItems.length})'),
                                 ),
                                 if (widget.followRepository != null)
                                   ButtonSegment(
                                     value: LibraryTab.follows,
                                     icon: Badge(
-                                      isLabelVisible: followItems
-                                          .any((e) => e.hasUpdate),
+                                      isLabelVisible: followItems.any(
+                                        (e) => e.hasUpdate,
+                                      ),
                                       smallSize: 8,
                                       child: const Icon(
                                         Icons.notifications_outlined,
@@ -256,14 +266,16 @@ class _LibraryPageState extends State<LibraryPage> {
                       if (widget.embedded && _tab == LibraryTab.follows)
                         IconButton(
                           tooltip: '检查更新',
-                          onPressed:
-                              _checkingFollows ? null : () => _checkFollows(),
+                          onPressed: _checkingFollows
+                              ? null
+                              : () => _checkFollows(),
                           icon: _checkingFollows
                               ? const SizedBox(
                                   width: 18,
                                   height: 18,
-                                  child:
-                                      CircularProgressIndicator(strokeWidth: 2),
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
                                 )
                               : const Icon(Icons.refresh_rounded),
                         ),
@@ -318,8 +330,8 @@ class _LibraryPageState extends State<LibraryPage> {
           _tab == LibraryTab.history
               ? '观看历史'
               : _tab == LibraryTab.favorites
-                  ? '我的收藏'
-                  : '追更',
+              ? '我的收藏'
+              : '追更',
         ),
         actions: [
           if (_tab == LibraryTab.follows)
@@ -349,30 +361,29 @@ class _LibraryPageState extends State<LibraryPage> {
   ) {
     if (items.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.history_rounded,
-              size: 48,
-              color: colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              '暂无观看历史',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
+        child: SingleChildScrollView(
+          primary: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const MediaGlyph(Icons.history_rounded, large: true),
+              const SizedBox(height: 10),
+              Text(
+                '暂无观看历史',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '播放影片后会自动记录观看进度，下次点击即可断点续播。',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
+              const SizedBox(height: 6),
+              Text(
+                '播放影片后会自动记录观看进度，下次点击即可断点续播。',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     }
@@ -380,17 +391,20 @@ class _LibraryPageState extends State<LibraryPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
+        Wrap(
+          spacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Expanded(
-              child: Text(
-                '点击任意条目可自动定位上次剧集与播放进度',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
+            if (!_selectingHistory && MediaQuery.sizeOf(context).height >= 420)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 300),
+                child: Text(
+                  '点击任意条目可自动定位上次剧集与播放进度',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
             TextButton.icon(
               onPressed: () => setState(() {
                 _selectingHistory = !_selectingHistory;
@@ -409,8 +423,9 @@ class _LibraryPageState extends State<LibraryPage> {
                 onPressed: _selectedHistoryKeys.isEmpty
                     ? null
                     : () async {
-                        await widget.historyRepository
-                            .removeMany(_selectedHistoryKeys);
+                        await widget.historyRepository.removeMany(
+                          _selectedHistoryKeys,
+                        );
                         if (!mounted) return;
                         setState(() {
                           _selectedHistoryKeys.clear();
@@ -479,30 +494,29 @@ class _LibraryPageState extends State<LibraryPage> {
   ) {
     if (items.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.favorite_border_rounded,
-              size: 48,
-              color: colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              '还没有收藏任何影片',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
+        child: SingleChildScrollView(
+          primary: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const MediaGlyph(Icons.favorite_border_rounded, large: true),
+              const SizedBox(height: 10),
+              Text(
+                '还没有收藏任何影片',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '在影片详情页点击右上角心形图标，即可将影片加入收藏夹。',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
+              const SizedBox(height: 6),
+              Text(
+                '在影片详情页点击右上角心形图标，即可将影片加入收藏夹。',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     }
@@ -589,16 +603,19 @@ class _LibraryPageState extends State<LibraryPage> {
         final entry = items[index];
         return Card(
           child: ListTile(
-            leading: SizedBox(
-              width: 42,
-              height: 58,
-              child: SafeCoverImage(
-                url: entry.pic,
-                allowLan: allowLan,
-                allowLanProvider: () =>
-                    widget.settingsController.allowLanSources,
-                fit: BoxFit.cover,
-                fallback: const Icon(Icons.movie_outlined),
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                width: 42,
+                height: 58,
+                child: SafeCoverImage(
+                  url: entry.pic,
+                  allowLan: allowLan,
+                  allowLanProvider: () =>
+                      widget.settingsController.allowLanSources,
+                  fit: BoxFit.cover,
+                  fallback: const Icon(Icons.movie_outlined),
+                ),
               ),
             ),
             title: Row(
@@ -626,7 +643,8 @@ class _LibraryPageState extends State<LibraryPage> {
               [
                 entry.sourceName,
                 if (entry.remarks.isNotEmpty) entry.remarks,
-                if (entry.knownEpisodeCount > 0) '已知 ${entry.knownEpisodeCount} 集',
+                if (entry.knownEpisodeCount > 0)
+                  '已知 ${entry.knownEpisodeCount} 集',
                 if (entry.hasUpdate) '有新集',
               ].join(' · '),
             ),
@@ -687,6 +705,7 @@ class _HistoryCard extends StatelessWidget {
     }
 
     return Card(
+      color: selected ? colorScheme.primaryContainer : null,
       clipBehavior: Clip.antiAlias,
       margin: EdgeInsets.zero,
       child: InkWell(
@@ -714,14 +733,15 @@ class _HistoryCard extends StatelessWidget {
                   allowLan: allowLan,
                   allowLanProvider: allowLanProvider,
                   width: 64,
-                  height: 88,
+                  height: 96,
                   fit: BoxFit.cover,
                   fallback: ColoredBox(
                     color: colorScheme.surfaceContainerHigh,
                     child: Icon(
                       Icons.movie_outlined,
-                      color:
-                          colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+                      color: colorScheme.onSurfaceVariant.withValues(
+                        alpha: 0.6,
+                      ),
                     ),
                   ),
                 ),
@@ -773,7 +793,7 @@ class _HistoryCard extends StatelessWidget {
                       borderRadius: BorderRadius.circular(3),
                       child: LinearProgressIndicator(
                         value: entry.durationMs > 0 ? entry.progress : 0,
-                        minHeight: 4,
+                        minHeight: 5,
                       ),
                     ),
                   ],
@@ -835,8 +855,9 @@ class _FavoriteCard extends StatelessWidget {
                       child: Icon(
                         Icons.movie_outlined,
                         size: 36,
-                        color: colorScheme.onSurfaceVariant
-                            .withValues(alpha: 0.6),
+                        color: colorScheme.onSurfaceVariant.withValues(
+                          alpha: 0.6,
+                        ),
                       ),
                     ),
                   ),

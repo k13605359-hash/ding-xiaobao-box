@@ -16,7 +16,8 @@ import '../../services/app_player_controller.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
-import '../widgets/safe_cover_image.dart';
+import '../widgets/cinema_widgets.dart';
+import '../widgets/vod_poster_card.dart';
 import 'vod_detail_page.dart';
 
 /// 搜索页：支持全部源聚合 / 当前源 / 按标签或手动多选，失败隔离与搜索历史。
@@ -103,8 +104,9 @@ class _SearchPageState extends State<SearchPage> {
   VideoSource? get _hotActiveSource {
     final sources = widget.sourceRepository.sources;
     if (sources.isEmpty) return null;
-    return widget.sourceRepository
-            .findById(widget.settingsController.activeSourceId) ??
+    return widget.sourceRepository.findById(
+          widget.settingsController.activeSourceId,
+        ) ??
         sources.first;
   }
 
@@ -128,12 +130,12 @@ class _SearchPageState extends State<SearchPage> {
     final seq = ++_hotKeywordsSeq;
     final keywords = await RankingService(vodService: widget.vodService)
         .fetchHotKeywords(
-      sources: sources,
-      activeSource: _hotActiveSource,
-      allowLan: widget.settingsController.allowLanSources,
-      allowLanProvider: () => widget.settingsController.allowLanSources,
-      limit: 10,
-    );
+          sources: sources,
+          activeSource: _hotActiveSource,
+          allowLan: widget.settingsController.allowLanSources,
+          allowLanProvider: () => widget.settingsController.allowLanSources,
+          limit: 10,
+        );
     if (!mounted || seq != _hotKeywordsSeq) return;
     if (widget.sourceRepository.sources.isEmpty) {
       setState(() => _hotKeywords = const []);
@@ -150,15 +152,15 @@ class _SearchPageState extends State<SearchPage> {
     super.dispose();
   }
 
-  List<AggregatedSearchHit> _computeVisibleHits(
-    List<AggregatedSearchHit> raw,
-  ) {
+  List<AggregatedSearchHit> _computeVisibleHits(List<AggregatedSearchHit> raw) {
     var list = raw;
     if (_scope != SearchScopeKind.currentSource &&
         _resultSourceFilter != null &&
         _resultSourceFilter!.isNotEmpty) {
       list = list
-          .where((hit) => hit.hits.any((h) => h.source.id == _resultSourceFilter))
+          .where(
+            (hit) => hit.hits.any((h) => h.source.id == _resultSourceFilter),
+          )
           .toList();
     }
     return AggregateSearchService.sortHits(list, _sort);
@@ -277,7 +279,9 @@ class _SearchPageState extends State<SearchPage> {
         continue;
       }
       final hits = [...prev.hits];
-      final seen = {for (final item in prev.hits) '${item.source.id}|${item.summary.id}'};
+      final seen = {
+        for (final item in prev.hits) '${item.source.id}|${item.summary.id}',
+      };
       for (final item in hit.hits) {
         if (seen.add('${item.source.id}|${item.summary.id}')) {
           hits.add(item);
@@ -301,8 +305,9 @@ class _SearchPageState extends State<SearchPage> {
     if (sources.isEmpty) {
       return null;
     }
-    return widget.sourceRepository
-            .findById(widget.settingsController.activeSourceId) ??
+    return widget.sourceRepository.findById(
+          widget.settingsController.activeSourceId,
+        ) ??
         sources.first;
   }
 
@@ -338,8 +343,9 @@ class _SearchPageState extends State<SearchPage> {
     List<VideoSource>? retryTargets,
   }) async {
     final isRetry = retryTargets != null;
-    final keyword =
-        (append || isRetry) ? _submittedKeyword : _queryController.text.trim();
+    final keyword = (append || isRetry)
+        ? _submittedKeyword
+        : _queryController.text.trim();
     final scope = (append || isRetry) ? _submittedScope : _scope;
     final targets = isRetry
         ? retryTargets
@@ -597,615 +603,573 @@ class _SearchPageState extends State<SearchPage> {
         final history =
             widget.searchHistoryRepository?.items ?? const <String>[];
         final validSourceIds = {for (final s in sources) s.id};
-        final safeResultSourceFilter = (_resultSourceFilter != null &&
+        final safeResultSourceFilter =
+            (_resultSourceFilter != null &&
                 validSourceIds.contains(_resultSourceFilter))
             ? _resultSourceFilter
             : null;
 
-        return Padding(
-          padding: const EdgeInsets.all(20),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1200),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    '搜索影片',
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
+        return LayoutBuilder(
+          builder: (context, size) {
+            final short = size.maxHeight < 300;
+            return Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: size.maxWidth < 500 ? 14 : 22,
+                vertical: short ? 6 : 18,
+              ),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 1920),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _queryController,
-                          enabled: sources.isNotEmpty,
-                          textInputAction: TextInputAction.search,
-                          onSubmitted: (_) =>
-                              _runSearch(page: 1, append: false),
-                          decoration: InputDecoration(
-                            labelText: '输入片名关键词',
-                            hintText: '支持跨源聚合搜索，单源失败不影响其他结果',
-                            prefixIcon: const Icon(Icons.search_rounded),
-                            suffixIcon: _queryController.text.isEmpty
-                                ? null
-                                : IconButton(
-                                    tooltip: '清空',
-                                    onPressed: () {
-                                      _queryController.clear();
-                                      setState(() {
-                                        _invalidateSearch();
-                                        _rawHits = const [];
-                                        _hits = const [];
-                                        _submittedKeyword = '';
-                                        _submittedTargets = const [];
-                                        _sourcePageCounts.clear();
-                                        _failedPages.clear();
-                                        _searched = false;
-                                        _errorMessage = null;
-                                        _failures = const [];
-                                      });
-                                    },
-                                    icon: const Icon(Icons.close_rounded),
-                                  ),
+                      if (!short) ...[
+                        Text(
+                          '搜索影片',
+                          style: theme.textTheme.headlineSmall?.copyWith(
+                            fontWeight: FontWeight.w800,
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      FilledButton.icon(
-                        key: const ValueKey('search_submit_button'),
-                        onPressed: sources.isEmpty || _loading
-                            ? null
-                            : () => _runSearch(page: 1, append: false),
-                        icon: const Icon(Icons.search_rounded),
-                        label: const Text('搜索'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Expanded(
-                    child: CustomScrollView(
-                      primary: false,
-                      slivers: [
-                        SliverToBoxAdapter(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: [
-                                  ChoiceChip(
-                                    key: const ValueKey('search_scope_all'),
-                                    label: const Text('全部源'),
-                                    selected:
-                                        _scope == SearchScopeKind.allSources,
-                                    onSelected: (_) => setState(() {
-                                      _invalidateSearch();
-                                      _scope = SearchScopeKind.allSources;
-                                      _hits = _computeVisibleHits(_rawHits);
-                                    }),
-                                  ),
-                                  ChoiceChip(
-                                    key: const ValueKey('search_scope_current'),
-                                    label: const Text('当前源'),
-                                    selected: _scope ==
-                                        SearchScopeKind.currentSource,
-                                    onSelected: (_) => setState(() {
-                                      _invalidateSearch();
-                                      _scope = SearchScopeKind.currentSource;
-                                      _resultSourceFilter = null;
-                                      _hits = _computeVisibleHits(_rawHits);
-                                    }),
-                                  ),
-                                  ChoiceChip(
-                                    key:
-                                        const ValueKey('search_scope_selected'),
-                                    label: const Text('多选源'),
-                                    selected: _scope ==
-                                        SearchScopeKind.selectedSources,
-                                    onSelected: (_) => setState(() {
-                                      _invalidateSearch();
-                                      _scope = SearchScopeKind.selectedSources;
-                                      if (_manualSourceIds.isEmpty) {
-                                        _manualSourceIds.addAll(
-                                          sources.map((s) => s.id),
-                                        );
-                                      }
-                                      _hits = _computeVisibleHits(_rawHits);
-                                    }),
-                                  ),
-                                ],
+                        const SizedBox(height: 12),
+                      ],
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _queryController,
+                              enabled: sources.isNotEmpty,
+                              textInputAction: TextInputAction.search,
+                              onSubmitted: (_) =>
+                                  _runSearch(page: 1, append: false),
+                              decoration: InputDecoration(
+                                labelText: '输入片名关键词',
+                                hintText: '支持跨源聚合搜索，单源失败不影响其他结果',
+                                prefixIcon: const Icon(Icons.search_rounded),
+                                suffixIcon: _queryController.text.isEmpty
+                                    ? null
+                                    : IconButton(
+                                        tooltip: '清空',
+                                        onPressed: () {
+                                          _queryController.clear();
+                                          setState(() {
+                                            _invalidateSearch();
+                                            _rawHits = const [];
+                                            _hits = const [];
+                                            _submittedKeyword = '';
+                                            _submittedTargets = const [];
+                                            _sourcePageCounts.clear();
+                                            _failedPages.clear();
+                                            _searched = false;
+                                            _errorMessage = null;
+                                            _failures = const [];
+                                          });
+                                        },
+                                        icon: const Icon(Icons.close_rounded),
+                                      ),
                               ),
-                              if (_scope != SearchScopeKind.currentSource &&
-                                  tags.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  children: [
-                                    FilterChip(
-                                      label: const Text('全部标签'),
-                                      selected: _tagFilter == null,
-                                      onSelected: (_) => setState(() {
-                                        _invalidateSearch();
-                                        _tagFilter = null;
-                                      }),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          FilledButton.icon(
+                            key: const ValueKey('search_submit_button'),
+                            onPressed: sources.isEmpty || _loading
+                                ? null
+                                : () => _runSearch(page: 1, append: false),
+                            icon: _loading
+                                ? const SizedBox.square(
+                                    dimension: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      semanticsLabel: '正在搜索',
                                     ),
-                                    for (final tag in tags)
-                                      FilterChip(
-                                        label: Text(tag),
-                                        selected: _tagFilter == tag,
+                                  )
+                                : const Icon(Icons.search_rounded),
+                            label: const Text('搜索'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: CustomScrollView(
+                          primary: false,
+                          slivers: [
+                            SliverToBoxAdapter(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      ChoiceChip(
+                                        key: const ValueKey('search_scope_all'),
+                                        label: const Text('全部源'),
+                                        selected:
+                                            _scope ==
+                                            SearchScopeKind.allSources,
                                         onSelected: (_) => setState(() {
                                           _invalidateSearch();
-                                          _tagFilter = tag;
+                                          _scope = SearchScopeKind.allSources;
+                                          _hits = _computeVisibleHits(_rawHits);
                                         }),
                                       ),
-                                  ],
-                                ),
-                              ],
-                              if (_scope ==
-                                  SearchScopeKind.selectedSources) ...[
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  children: [
-                                    for (final source in sources)
-                                      FilterChip(
-                                        label: Text(source.name),
-                                        selected: _manualSourceIds
-                                            .contains(source.id),
-                                        onSelected: (v) => setState(() {
+                                      ChoiceChip(
+                                        key: const ValueKey(
+                                          'search_scope_current',
+                                        ),
+                                        label: const Text('当前源'),
+                                        selected:
+                                            _scope ==
+                                            SearchScopeKind.currentSource,
+                                        onSelected: (_) => setState(() {
                                           _invalidateSearch();
-                                          if (v) {
-                                            _manualSourceIds.add(source.id);
-                                          } else {
-                                            _manualSourceIds.remove(source.id);
-                                          }
+                                          _scope =
+                                              SearchScopeKind.currentSource;
+                                          _resultSourceFilter = null;
+                                          _hits = _computeVisibleHits(_rawHits);
                                         }),
                                       ),
-                                  ],
-                                ),
-                              ],
-                              if (!_searched && history.isNotEmpty) ...[
-                                const SizedBox(height: 12),
-                                Row(
-                                  children: [
-                                    Text(
-                                      '搜索历史',
-                                      style:
-                                          theme.textTheme.titleSmall?.copyWith(
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                    const Spacer(),
-                                    TextButton(
-                                      onPressed: () => widget
-                                          .searchHistoryRepository
-                                          ?.clear(),
-                                      child: const Text('清空'),
-                                    ),
-                                  ],
-                                ),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  children: [
-                                    for (final item in history)
-                                      InputChip(
-                                        label: Text(item),
-                                        onPressed: () {
-                                          _queryController.text = item;
-                                          unawaited(
-                                            _runSearch(page: 1, append: false),
-                                          );
-                                        },
-                                        onDeleted: () => widget
-                                            .searchHistoryRepository
-                                            ?.remove(item),
-                                      ),
-                                  ],
-                                ),
-                              ],
-                              if ((!_searched ||
-                                      (_hits.isEmpty &&
-                                          !_loading &&
-                                          _errorMessage == null)) &&
-                                  _hotKeywords.isNotEmpty) ...[
-                                const SizedBox(height: 12),
-                                Row(
-                                  children: [
-                                    const Icon(
-                                      Icons.local_fire_department_rounded,
-                                      size: 16,
-                                      color: Color(0xFFF59E0B),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      '热门搜索',
-                                      style:
-                                          theme.textTheme.titleSmall?.copyWith(
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  children: [
-                                    for (final kw in _hotKeywords)
-                                      ActionChip(
-                                        label: Text(kw),
-                                        onPressed: () {
-                                          _queryController.text = kw;
-                                          unawaited(
-                                            _runSearch(page: 1, append: false),
-                                          );
-                                        },
-                                      ),
-                                  ],
-                                ),
-                              ],
-                              if (_searched) ...[
-                                const SizedBox(height: 10),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    const Text('排序'),
-                                    ChoiceChip(
-                                      label: const Text('匹配度'),
-                                      selected:
-                                          _sort == SearchSortKind.relevance,
-                                      onSelected: (_) {
-                                        setState(() {
-                                          _sort = SearchSortKind.relevance;
-                                          _hits = _computeVisibleHits(_rawHits);
-                                        });
-                                      },
-                                    ),
-                                    ChoiceChip(
-                                      label: const Text('来源数'),
-                                      selected:
-                                          _sort == SearchSortKind.sourceCount,
-                                      onSelected: (_) {
-                                        setState(() {
-                                          _sort = SearchSortKind.sourceCount;
-                                          _hits = _computeVisibleHits(_rawHits);
-                                        });
-                                      },
-                                    ),
-                                    ChoiceChip(
-                                      label: const Text('标题'),
-                                      selected: _sort == SearchSortKind.title,
-                                      onSelected: (_) {
-                                        setState(() {
-                                          _sort = SearchSortKind.title;
-                                          _hits = _computeVisibleHits(_rawHits);
-                                        });
-                                      },
-                                    ),
-                                    if (_scope !=
-                                            SearchScopeKind.currentSource &&
-                                        sources.length > 1)
-                                      ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                          maxWidth: 200,
+                                      ChoiceChip(
+                                        key: const ValueKey(
+                                          'search_scope_selected',
                                         ),
-                                        child: DropdownButton<String?>(
-                                          isExpanded: true,
-                                          value: safeResultSourceFilter,
-                                          hint: const Text(
-                                            '筛选来源',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                          items: [
-                                            const DropdownMenuItem<String?>(
-                                              value: null,
-                                              child: Text(
-                                                '全部来源',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                            ),
-                                            for (final source in sources)
-                                              DropdownMenuItem<String?>(
-                                                value: source.id,
-                                                child: Text(
-                                                  source.name,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                ),
-                                              ),
-                                          ],
-                                          onChanged: (v) {
-                                            setState(() {
-                                              _resultSourceFilter = v;
-                                              _hits =
-                                                  _computeVisibleHits(_rawHits);
-                                            });
-                                          },
-                                        ),
+                                        label: const Text('多选源'),
+                                        selected:
+                                            _scope ==
+                                            SearchScopeKind.selectedSources,
+                                        onSelected: (_) => setState(() {
+                                          _invalidateSearch();
+                                          _scope =
+                                              SearchScopeKind.selectedSources;
+                                          if (_manualSourceIds.isEmpty) {
+                                            _manualSourceIds.addAll(
+                                              sources.map((s) => s.id),
+                                            );
+                                          }
+                                          _hits = _computeVisibleHits(_rawHits);
+                                        }),
                                       ),
-                                  ],
-                                ),
-                              ],
-                              if (_failures.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Card(
-                                  color: colorScheme.errorContainer
-                                      .withValues(alpha: 0.45),
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(10),
-                                    child: Row(
+                                    ],
+                                  ),
+                                  if (_scope != SearchScopeKind.currentSource &&
+                                      tags.isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
                                       children: [
-                                        Expanded(
-                                          child: Text(
-                                            '部分源搜索失败：${_failures.map((f) => '${f.sourceName}（${f.message}）').join('；')}',
-                                            style: theme.textTheme.bodySmall,
-                                          ),
+                                        FilterChip(
+                                          label: const Text('全部标签'),
+                                          selected: _tagFilter == null,
+                                          onSelected: (_) => setState(() {
+                                            _invalidateSearch();
+                                            _tagFilter = null;
+                                          }),
                                         ),
-                                        const SizedBox(width: 8),
+                                        for (final tag in tags)
+                                          FilterChip(
+                                            label: Text(tag),
+                                            selected: _tagFilter == tag,
+                                            onSelected: (_) => setState(() {
+                                              _invalidateSearch();
+                                              _tagFilter = tag;
+                                            }),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                  if (_scope ==
+                                      SearchScopeKind.selectedSources) ...[
+                                    const SizedBox(height: 8),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      children: [
+                                        for (final source in sources)
+                                          FilterChip(
+                                            label: Text(source.name),
+                                            selected: _manualSourceIds.contains(
+                                              source.id,
+                                            ),
+                                            onSelected: (v) => setState(() {
+                                              _invalidateSearch();
+                                              if (v) {
+                                                _manualSourceIds.add(source.id);
+                                              } else {
+                                                _manualSourceIds.remove(
+                                                  source.id,
+                                                );
+                                              }
+                                            }),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                  if (!_searched && history.isNotEmpty) ...[
+                                    const SizedBox(height: 12),
+                                    Row(
+                                      children: [
+                                        Text(
+                                          '搜索历史',
+                                          style: theme.textTheme.titleSmall
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                        ),
+                                        const Spacer(),
                                         TextButton(
-                                          onPressed: (_loading || _loadingMore)
-                                              ? null
-                                              : _retryFailedSources,
-                                          child: const Text('重试失败源'),
+                                          onPressed: () => widget
+                                              .searchHistoryRepository
+                                              ?.clear(),
+                                          child: const Text('清空'),
                                         ),
                                       ],
                                     ),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      children: [
+                                        for (final item in history)
+                                          InputChip(
+                                            label: Text(item),
+                                            onPressed: () {
+                                              _queryController.text = item;
+                                              unawaited(
+                                                _runSearch(
+                                                  page: 1,
+                                                  append: false,
+                                                ),
+                                              );
+                                            },
+                                            onDeleted: () => widget
+                                                .searchHistoryRepository
+                                                ?.remove(item),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                  if ((!_searched ||
+                                          (_hits.isEmpty &&
+                                              !_loading &&
+                                              _errorMessage == null)) &&
+                                      _hotKeywords.isNotEmpty) ...[
+                                    const SizedBox(height: 12),
+                                    Row(
+                                      children: [
+                                        const Icon(
+                                          Icons.local_fire_department_rounded,
+                                          size: 16,
+                                          color: Color(0xFFF59E0B),
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          '热门搜索',
+                                          style: theme.textTheme.titleSmall
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      children: [
+                                        for (final kw in _hotKeywords)
+                                          ActionChip(
+                                            label: Text(kw),
+                                            onPressed: () {
+                                              _queryController.text = kw;
+                                              unawaited(
+                                                _runSearch(
+                                                  page: 1,
+                                                  append: false,
+                                                ),
+                                              );
+                                            },
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                  if (_searched) ...[
+                                    const SizedBox(height: 10),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        const Text('排序'),
+                                        ChoiceChip(
+                                          label: const Text('匹配度'),
+                                          selected:
+                                              _sort == SearchSortKind.relevance,
+                                          onSelected: (_) {
+                                            setState(() {
+                                              _sort = SearchSortKind.relevance;
+                                              _hits = _computeVisibleHits(
+                                                _rawHits,
+                                              );
+                                            });
+                                          },
+                                        ),
+                                        ChoiceChip(
+                                          label: const Text('来源数'),
+                                          selected:
+                                              _sort ==
+                                              SearchSortKind.sourceCount,
+                                          onSelected: (_) {
+                                            setState(() {
+                                              _sort =
+                                                  SearchSortKind.sourceCount;
+                                              _hits = _computeVisibleHits(
+                                                _rawHits,
+                                              );
+                                            });
+                                          },
+                                        ),
+                                        ChoiceChip(
+                                          label: const Text('标题'),
+                                          selected:
+                                              _sort == SearchSortKind.title,
+                                          onSelected: (_) {
+                                            setState(() {
+                                              _sort = SearchSortKind.title;
+                                              _hits = _computeVisibleHits(
+                                                _rawHits,
+                                              );
+                                            });
+                                          },
+                                        ),
+                                        if (_scope !=
+                                                SearchScopeKind.currentSource &&
+                                            sources.length > 1)
+                                          ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: 200,
+                                            ),
+                                            child: DropdownButton<String?>(
+                                              isExpanded: true,
+                                              value: safeResultSourceFilter,
+                                              hint: const Text(
+                                                '筛选来源',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                              items: [
+                                                const DropdownMenuItem<String?>(
+                                                  value: null,
+                                                  child: Text(
+                                                    '全部来源',
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                for (final source in sources)
+                                                  DropdownMenuItem<String?>(
+                                                    value: source.id,
+                                                    child: Text(
+                                                      source.name,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                    ),
+                                                  ),
+                                              ],
+                                              onChanged: (v) {
+                                                setState(() {
+                                                  _resultSourceFilter = v;
+                                                  _hits = _computeVisibleHits(
+                                                    _rawHits,
+                                                  );
+                                                });
+                                              },
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                  if (_failures.isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    Card(
+                                      color: colorScheme.errorContainer
+                                          .withValues(alpha: 0.45),
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(10),
+                                        child: Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                '部分源搜索失败：${_failures.map((f) => '${f.sourceName}（${f.message}）').join('；')}',
+                                                style:
+                                                    theme.textTheme.bodySmall,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            TextButton(
+                                              onPressed:
+                                                  (_loading || _loadingMore)
+                                                  ? null
+                                                  : _retryFailedSources,
+                                              child: const Text('重试失败源'),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(height: 12),
+                                ],
+                              ),
+                            ),
+                            if (sources.isEmpty)
+                              SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: Center(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        '请先添加视频源后再搜索',
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(
+                                              color:
+                                                  colorScheme.onSurfaceVariant,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      FilledButton.icon(
+                                        onPressed: widget.onOpenSources,
+                                        icon: const Icon(
+                                          Icons.add_link_rounded,
+                                        ),
+                                        label: const Text('前往视频源'),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                              ],
-                              const SizedBox(height: 12),
-                            ],
-                          ),
-                        ),
-                        if (sources.isEmpty)
-                          SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: Center(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    '请先添加视频源后再搜索',
+                              )
+                            else if (_loading)
+                              const SliverToBoxAdapter(
+                                child: LoadingPreview(posters: true),
+                              )
+                            else if (_errorMessage != null && _hits.isEmpty)
+                              SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: Center(
+                                  child: Text(
+                                    _errorMessage!,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(color: colorScheme.error),
+                                  ),
+                                ),
+                              )
+                            else if (!_searched)
+                              SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: Center(
+                                  child: Text(
+                                    '输入关键词开始搜索，可切换全部源 / 当前源 / 多选源',
                                     style: theme.textTheme.bodyMedium?.copyWith(
                                       color: colorScheme.onSurfaceVariant,
                                     ),
                                   ),
-                                  const SizedBox(height: 12),
-                                  FilledButton.icon(
-                                    onPressed: widget.onOpenSources,
-                                    icon: const Icon(Icons.add_link_rounded),
-                                    label: const Text('前往视频源'),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          )
-                        else if (_loading)
-                          const SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: Center(child: CircularProgressIndicator()),
-                          )
-                        else if (_errorMessage != null && _hits.isEmpty)
-                          SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: Center(
-                              child: Text(
-                                _errorMessage!,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(color: colorScheme.error),
-                              ),
-                            ),
-                          )
-                        else if (!_searched)
-                          SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: Center(
-                              child: Text(
-                                '输入关键词开始搜索，可切换全部源 / 当前源 / 多选源',
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                              )
+                            else if (_hits.isEmpty) ...[
+                              const SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: EdgeInsets.symmetric(vertical: 48),
+                                  child: Center(child: Text('未找到匹配结果')),
                                 ),
                               ),
-                            ),
-                          )
-                        else if (_hits.isEmpty) ...[
-                          const SliverToBoxAdapter(
-                            child: Padding(
-                              padding: EdgeInsets.symmetric(vertical: 48),
-                              child: Center(child: Text('未找到匹配结果')),
-                            ),
-                          ),
-                          if (_page < _pageCount)
-                            SliverToBoxAdapter(
-                              child: Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 12),
-                                child: Center(
-                                  child: OutlinedButton(
-                                    onPressed: _loadingMore
-                                        ? null
-                                        : () => _runSearch(
-                                              page: _page + 1,
-                                              append: true,
-                                            ),
-                                    child: Text(
-                                      _loadingMore
-                                          ? '加载中…'
-                                          : '加载更多（$_page / $_pageCount）',
+                              if (_page < _pageCount)
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 12,
+                                    ),
+                                    child: Center(
+                                      child: OutlinedButton(
+                                        onPressed: _loadingMore
+                                            ? null
+                                            : () => _runSearch(
+                                                page: _page + 1,
+                                                append: true,
+                                              ),
+                                        child: Text(
+                                          _loadingMore
+                                              ? '加载中…'
+                                              : '加载更多（$_page / $_pageCount）',
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
+                            ] else ...[
+                              SliverLayoutBuilder(
+                                builder: (context, constraints) => SliverGrid(
+                                  gridDelegate: posterGrid(
+                                    constraints.crossAxisExtent,
+                                    caption: 56,
+                                  ),
+                                  delegate: SliverChildBuilderDelegate((
+                                    context,
+                                    index,
+                                  ) {
+                                    final hit = _hits[index];
+                                    return VodPosterCard(
+                                      item: hit.toSummary(),
+                                      sourceLabel: hit.sourceLabel,
+                                      showTypeBadge: false,
+                                      allowLan: widget
+                                          .settingsController
+                                          .allowLanSources,
+                                      allowLanProvider: () => widget
+                                          .settingsController
+                                          .allowLanSources,
+                                      onTap: () => unawaited(_openHit(hit)),
+                                    );
+                                  }, childCount: _hits.length),
+                                ),
                               ),
-                            ),
-                        ] else ...[
-                          SliverGrid(
-                            gridDelegate:
-                                const SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: 190,
-                              childAspectRatio: 0.62,
-                              crossAxisSpacing: 14,
-                              mainAxisSpacing: 14,
-                            ),
-                            delegate: SliverChildBuilderDelegate(
-                              (context, index) {
-                                final hit = _hits[index];
-                                return _AggregatedPoster(
-                                  hit: hit,
-                                  allowLan:
-                                      widget.settingsController.allowLanSources,
-                                  allowLanProvider: () =>
-                                      widget.settingsController.allowLanSources,
-                                  onTap: () => unawaited(_openHit(hit)),
-                                );
-                              },
-                              childCount: _hits.length,
-                            ),
-                          ),
-                          if (_page < _pageCount)
-                            SliverToBoxAdapter(
-                              child: Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 18),
-                                child: Center(
-                                  child: OutlinedButton(
-                                    onPressed: _loadingMore
-                                        ? null
-                                        : () => _runSearch(
-                                              page: _page + 1,
-                                              append: true,
-                                            ),
-                                    child: Text(
-                                      _loadingMore
-                                          ? '加载中…'
-                                          : '加载更多（$_page / $_pageCount）',
+                              if (_page < _pageCount)
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 18,
+                                    ),
+                                    child: Center(
+                                      child: OutlinedButton(
+                                        onPressed: _loadingMore
+                                            ? null
+                                            : () => _runSearch(
+                                                page: _page + 1,
+                                                append: true,
+                                              ),
+                                        child: Text(
+                                          _loadingMore
+                                              ? '加载中…'
+                                              : '加载更多（$_page / $_pageCount）',
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ),
-                        ],
-                      ],
-                    ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
-    );
-  }
-}
-
-class _AggregatedPoster extends StatelessWidget {
-  const _AggregatedPoster({
-    required this.hit,
-    required this.allowLan,
-    required this.onTap,
-    this.allowLanProvider,
-  });
-
-  final AggregatedSearchHit hit;
-  final bool allowLan;
-  final bool Function()? allowLanProvider;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      margin: EdgeInsets.zero,
-      child: InkWell(
-        onTap: onTap,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  SafeCoverImage(
-                    url: hit.pic,
-                    allowLan: allowLan,
-                    allowLanProvider: allowLanProvider,
-                    fit: BoxFit.cover,
-                    fallback: ColoredBox(
-                      color: colorScheme.surfaceContainerHigh,
-                      child: Icon(
-                        Icons.movie_outlined,
-                        color: colorScheme.onSurfaceVariant
-                            .withValues(alpha: 0.55),
-                      ),
-                    ),
-                  ),
-                  if (hit.remarks.isNotEmpty)
-                    Positioned(
-                      right: 6,
-                      bottom: 6,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.72),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          hit.remarks,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    hit.displayName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    hit.sourceLabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }
