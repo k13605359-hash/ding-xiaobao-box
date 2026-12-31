@@ -400,7 +400,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
@@ -537,7 +537,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.titleMedium?.copyWith(
-                                  fontWeight: FontWeight.w700,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
                               Text(
@@ -624,7 +624,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                         style: widget.updateService.availableUpdate != null
                             ? TextStyle(
                                 color: colorScheme.primary,
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                               )
                             : null,
                       ),
@@ -678,7 +678,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                 '当前视频源（${sources.length}）',
                 style: theme.textTheme.labelMedium?.copyWith(
                   color: colorScheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w700,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ],
@@ -720,8 +720,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontWeight: src.id == active?.id
-                                ? FontWeight.w700
-                                : FontWeight.w500,
+                                ? FontWeight.w600
+                                : FontWeight.w400,
                           ),
                         ),
                       ),
@@ -843,7 +843,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w700,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                           Text(
@@ -910,7 +910,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
             style: widget.updateService.availableUpdate != null
                 ? TextStyle(
                     color: colorScheme.primary,
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                   )
                 : null,
           ),
@@ -964,7 +964,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                   Text(
                     '我',
                     style: theme.textTheme.labelMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                   if (widget.updateService.availableUpdate != null) ...[
@@ -1652,7 +1652,7 @@ class _SidebarSectionLabel extends StatelessWidget {
         label,
         style: theme.textTheme.labelSmall?.copyWith(
           color: theme.colorScheme.onSurfaceVariant,
-          fontWeight: FontWeight.w700,
+          fontWeight: FontWeight.w600,
           letterSpacing: 0.4,
         ),
       ),
@@ -1725,8 +1725,8 @@ class _SidebarNavItem extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.bodyMedium?.copyWith(
                             fontWeight: selected
-                                ? FontWeight.w700
-                                : FontWeight.w500,
+                                ? FontWeight.w600
+                                : FontWeight.w400,
                             color: selected
                                 ? colorScheme.onPrimaryContainer
                                 : colorScheme.onSurface,
@@ -1762,7 +1762,7 @@ class _SidebarNavItem extends StatelessWidget {
   }
 }
 
-/// 外观昼夜快速三态切换（跟随系统 / 白天 / 夜晚）。
+/// 外观深浅快速三态切换（跟随系统 / 浅色 / 深色）。
 class _ThemeQuickToggle extends StatelessWidget {
   const _ThemeQuickToggle({required this.settingsController});
 
@@ -1800,7 +1800,7 @@ class _ThemeQuickToggle extends StatelessWidget {
                 Text(
                   label,
                   style: theme.textTheme.labelSmall?.copyWith(
-                    fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w600,
                     color: active
                         ? colorScheme.onPrimary
                         : colorScheme.onSurfaceVariant,
@@ -1823,8 +1823,8 @@ class _ThemeQuickToggle extends StatelessWidget {
       child: Row(
         children: [
           chip(ThemeMode.system, '跟随系统', Icons.brightness_auto_outlined),
-          chip(ThemeMode.light, '白天', Icons.light_mode_outlined),
-          chip(ThemeMode.dark, '夜晚', Icons.dark_mode_outlined),
+          chip(ThemeMode.light, '浅色', Icons.light_mode_outlined),
+          chip(ThemeMode.dark, '深色', Icons.dark_mode_outlined),
         ],
       ),
     );

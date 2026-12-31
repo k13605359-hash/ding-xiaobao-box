@@ -627,7 +627,7 @@ class _SearchPageState extends State<SearchPage> {
                         Text(
                           '搜索影片',
                           style: theme.textTheme.headlineSmall?.copyWith(
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -813,7 +813,7 @@ class _SearchPageState extends State<SearchPage> {
                                           '搜索历史',
                                           style: theme.textTheme.titleSmall
                                               ?.copyWith(
-                                                fontWeight: FontWeight.w700,
+                                                fontWeight: FontWeight.w600,
                                               ),
                                         ),
                                         const Spacer(),
@@ -856,17 +856,17 @@ class _SearchPageState extends State<SearchPage> {
                                     const SizedBox(height: 12),
                                     Row(
                                       children: [
-                                        const Icon(
+                                        Icon(
                                           Icons.local_fire_department_rounded,
                                           size: 16,
-                                          color: Color(0xFFF59E0B),
+                                          color: theme.colorScheme.primary,
                                         ),
                                         const SizedBox(width: 4),
                                         Text(
                                           '热门搜索',
                                           style: theme.textTheme.titleSmall
                                               ?.copyWith(
-                                                fontWeight: FontWeight.w700,
+                                                fontWeight: FontWeight.w600,
                                               ),
                                         ),
                                       ],

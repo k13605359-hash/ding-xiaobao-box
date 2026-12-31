@@ -90,7 +90,7 @@ abstract final class AppButtons {
       theme.textTheme.labelLarge!.copyWith(
         fontSize: 15,
         letterSpacing: .65,
-        fontWeight: FontWeight.w700,
+        fontWeight: FontWeight.w600,
       ),
     ),
   );

@@ -26,7 +26,7 @@ import '../widgets/update_dialog.dart';
 
 /// 播放设置、备份与关于页（由「我」入口打开）：
 /// - 软件名称与图标自定义
-/// - 外观主题（墨夜影院 / 暖纸书房 / 经典青蓝 + 跟随系统 / 白天 / 夜晚 + OLED 纯黑）
+/// - 外观主题（经典 / 墨夜影院 / 暖纸书房 + 跟随系统 / 浅色 / 深色 + OLED 纯黑）
 /// - 播放体验（断点续播 / 自动连播 / 默认倍速）
 /// - 单文件 JSON 备份导入导出（支持官方 file_selector 一键选文件）
 /// - 安全防线、快捷键说明与开源合规免责声明
@@ -397,7 +397,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                   Text(
                                     '播放器名称与图标',
                                     style: theme.textTheme.titleMedium
-                                        ?.copyWith(fontWeight: FontWeight.w700),
+                                        ?.copyWith(fontWeight: FontWeight.w600),
                                   ),
                                   const SizedBox(height: 3),
                                   Text(
@@ -438,7 +438,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '三套精调配色自由搭配深浅模式；播放画布在白天模式下仍保持影院级暗黑背景。',
+                              '三套精调配色自由搭配深浅模式；播放画布在浅色模式下仍保持影院级暗黑背景。',
                               style: theme.textTheme.bodySmall?.copyWith(
                                 color: colorScheme.onSurfaceVariant,
                               ),
@@ -507,7 +507,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       Icons.light_mode_outlined,
                                       size: 18,
                                     ),
-                                    label: Text('白天'),
+                                    label: Text('浅色'),
                                   ),
                                   ButtonSegment(
                                     value: ThemeMode.dark,
@@ -515,7 +515,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       Icons.dark_mode_outlined,
                                       size: 18,
                                     ),
-                                    label: Text('夜晚'),
+                                    label: Text('深色'),
                                   ),
                                 ],
                                 selected: {settings.themeMode},
@@ -529,9 +529,9 @@ class _SettingsPageState extends State<SettingsPage> {
                               contentPadding: EdgeInsets.zero,
                               value: settings.oledPureBlack,
                               onChanged: settings.setOledPureBlack,
-                              title: const Text('OLED 纯黑背景'),
+                              title: const Text('OLED 纯黑深色背景'),
                               subtitle: const Text(
-                                '仅在深色模式下将浏览背景设为纯黑（卡片保持层次灰），浅色模式不受影响',
+                                '默认关闭。仅在深色模式下将浏览背景设为纯黑（卡片保持层次灰），浅色模式不受影响',
                               ),
                             ),
                           ],
@@ -602,7 +602,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                   Text(
                                     '字幕外观',
                                     style: theme.textTheme.bodyMedium?.copyWith(
-                                      fontWeight: FontWeight.w500,
+                                      fontWeight: FontWeight.w400,
                                     ),
                                   ),
                                   const SizedBox(height: 8),
@@ -658,7 +658,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                   Text(
                                     '默认播放倍速',
                                     style: theme.textTheme.bodyMedium?.copyWith(
-                                      fontWeight: FontWeight.w500,
+                                      fontWeight: FontWeight.w400,
                                     ),
                                   ),
                                   const SizedBox(height: 8),
@@ -946,7 +946,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                         '${settings.displayAppName} v${AppMeta.appVersion}',
                                         style: theme.textTheme.titleLarge
                                             ?.copyWith(
-                                              fontWeight: FontWeight.w800,
+                                              fontWeight: FontWeight.w600,
                                             ),
                                       ),
                                       const SizedBox(height: 4),
@@ -1063,7 +1063,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             Text(
                               '6 道客户端真安全防线',
                               style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                             const SizedBox(height: 8),
@@ -1083,7 +1083,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             Text(
                               '开源合规免责声明',
                               style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                             const SizedBox(height: 8),
@@ -1430,7 +1430,7 @@ class _ThemePresetOptionCard extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.labelLarge?.copyWith(
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w600,
                       color: foreground,
                     ),
                   ),

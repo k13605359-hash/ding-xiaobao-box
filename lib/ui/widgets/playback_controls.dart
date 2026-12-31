@@ -40,11 +40,11 @@ class _PlaybackTime extends StatelessWidget {
                     fit: BoxFit.scaleDown,
                     child: Text(
                       '$value / ${known ? formatPlaybackDuration(total) : "--:--"}',
-                      style: TextStyle(
+                      style: AppTheme.tabularStyle(
                         fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: showLeft ? tokens.playerAccent : tokens.playerText,
+                        color: showLeft
+                            ? tokens.playerAccent
+                            : tokens.playerText,
                       ),
                     ),
                   ),
@@ -182,11 +182,9 @@ class _ScreenMessage extends StatelessWidget {
                     textAlign: TextAlign.center,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: tokens.playerText,
+                    style: AppTheme.tabularStyle(
                       fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color: tokens.playerText,
                     ),
                   ),
                 ),
@@ -296,8 +294,8 @@ class _TrackSheet extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontWeight: selected
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
                             ),
                           ),
                           subtitle: details.isEmpty

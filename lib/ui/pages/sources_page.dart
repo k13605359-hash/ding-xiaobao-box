@@ -285,7 +285,7 @@ class _SourcesPageState extends State<SourcesPage> {
                   Text(
                     '视频源',
                     style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w800,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                   const SizedBox(height: 6),
@@ -363,7 +363,7 @@ class _SourcesPageState extends State<SourcesPage> {
                             Text(
                               '尚未添加任何视频源',
                               style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                             const SizedBox(height: 6),
@@ -462,7 +462,7 @@ class _SourceCard extends StatelessWidget {
                 Text(
                   source.name,
                   style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
                 const Chip(
@@ -528,7 +528,7 @@ class _SourceCard extends StatelessWidget {
                         '$latencyMs ms',
                         style: theme.textTheme.labelMedium?.copyWith(
                           color: statusColor,
-                          fontWeight: FontWeight.w800,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     Text(
@@ -1170,7 +1170,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
                       Text(
                         '发现 ${parsed.candidates.length} 个标准 JSON 源',
                         style: theme.textTheme.bodySmall?.copyWith(
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                       if (parsed.totalSkipped > 0)

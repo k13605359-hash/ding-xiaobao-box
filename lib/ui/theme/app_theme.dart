@@ -7,23 +7,33 @@ part 'app_buttons.dart';
 
 /// 明暗主题共享尺寸和交互反馈。视频画布单独使用深色表面。
 abstract final class AppTheme {
-  // 保持数字和拉丁字符的系统字形，中文交给平台本地字体。
+  /// 经典主题沿用系统拉丁字体；中文始终回退到平台黑体。
   static String get family =>
       defaultTargetPlatform == TargetPlatform.windows ? 'Segoe UI' : 'Roboto';
   static const fonts = [
     'Microsoft YaHei UI',
     'Microsoft YaHei',
     'Noto Sans CJK SC',
+    'Noto Sans SC',
     'Roboto',
   ];
-  static TextTheme _typography() {
+  static const interFamily = 'Inter';
+  static const nunitoFamily = 'Nunito Sans';
+
+  static String familyFor(AppThemePreset preset) => switch (preset) {
+    AppThemePreset.inkCinema => interFamily,
+    AppThemePreset.warmPaper => nunitoFamily,
+    AppThemePreset.classic => family,
+  };
+
+  static TextTheme _typography(String fontFamily) {
     TextStyle type(
       double size,
       FontWeight weight,
       double height,
       double spacing,
     ) => TextStyle(
-      fontFamily: family,
+      fontFamily: fontFamily,
       fontFamilyFallback: fonts,
       fontSize: size,
       fontWeight: weight,
@@ -32,19 +42,34 @@ abstract final class AppTheme {
     );
 
     // 中文短标题适当留出字距，连续阅读的正文优先保证行间留白。
+    // 全界面只使用 400 / 600 两档字重。
     return TextTheme(
-      headlineSmall: type(26, FontWeight.w700, 1.28, .5),
-      titleLarge: type(21, FontWeight.w700, 1.32, .4),
-      titleMedium: type(17, FontWeight.w700, 1.35, .3),
+      headlineSmall: type(26, FontWeight.w600, 1.28, .5),
+      titleLarge: type(21, FontWeight.w600, 1.32, .4),
+      titleMedium: type(17, FontWeight.w600, 1.35, .3),
       titleSmall: type(15, FontWeight.w600, 1.35, .2),
       bodyLarge: type(15, FontWeight.w400, 1.55, .15),
       bodyMedium: type(14, FontWeight.w400, 1.5, .15),
       bodySmall: type(13, FontWeight.w400, 1.5, .1),
       labelLarge: type(14, FontWeight.w600, 1.35, .35),
-      labelMedium: type(13, FontWeight.w500, 1.32, .25),
-      labelSmall: type(12, FontWeight.w500, 1.3, .2),
+      labelMedium: type(13, FontWeight.w400, 1.32, .25),
+      labelSmall: type(12, FontWeight.w400, 1.3, .2),
     );
   }
+
+  /// 进度、时长、倍速使用 Inter 等宽数字，避免 Nunito Sans 缺 tabular figures。
+  static TextStyle tabularStyle({
+    double fontSize = 13,
+    FontWeight fontWeight = FontWeight.w600,
+    Color? color,
+  }) => TextStyle(
+    fontFamily: interFamily,
+    fontFamilyFallback: fonts,
+    fontSize: fontSize,
+    fontWeight: fontWeight,
+    color: color,
+    fontFeatures: const [FontFeature.tabularFigures()],
+  );
 
   static const double controlRadius = 12;
   static const double panelRadius = 16;
@@ -126,7 +151,7 @@ abstract final class AppTheme {
       surfaceContainerHighest: p.surfaceContainerHighest,
     );
 
-    return _build(scheme, canvas, p.toTokens());
+    return _build(scheme, canvas, p.toTokens(), familyFor(preset));
   }
 
   static ThemeData light({AppThemePreset preset = AppThemePreset.inkCinema}) =>
@@ -174,13 +199,14 @@ abstract final class AppTheme {
       surfaceContainerHighest: p.surfaceContainerHighest,
     );
 
-    return _build(scheme, p.canvas, p.toTokens());
+    return _build(scheme, p.canvas, p.toTokens(), familyFor(preset));
   }
 
   static ThemeData _build(
     ColorScheme c,
     Color canvas,
     AppThemeTokens tokens,
+    String fontFamily,
   ) {
     final dark = c.brightness == Brightness.dark;
     final raised = dark ? c.surfaceContainerHigh : c.surface;
@@ -203,7 +229,7 @@ abstract final class AppTheme {
             : border,
       ),
     );
-    final type = _typography();
+    final type = _typography(fontFamily);
     final title = type.titleLarge!.copyWith(fontSize: 19, color: c.onSurface);
     final button = AppButtons._base(type.labelLarge!);
     final panel = shape(tokens.panelRadius, c.outlineVariant);
@@ -214,7 +240,7 @@ abstract final class AppTheme {
         );
     return ThemeData(
       useMaterial3: true,
-      fontFamily: family,
+      fontFamily: fontFamily,
       textTheme: type,
       fontFamilyFallback: fonts,
       colorScheme: c,
@@ -319,7 +345,7 @@ abstract final class AppTheme {
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
           return type.labelSmall!.copyWith(
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
             color: selected ? c.primary : c.onSurfaceVariant,
           );
         }),
@@ -344,7 +370,7 @@ abstract final class AppTheme {
         labelStyle: type.labelMedium!.copyWith(color: c.onSurface),
         secondaryLabelStyle: type.labelMedium!.copyWith(
           color: c.onPrimaryContainer,
-          fontWeight: FontWeight.w700,
+          fontWeight: FontWeight.w600,
         ),
         shape: const StadiumBorder(),
       ),
@@ -767,7 +793,7 @@ class _PresetPalette {
         marqueeAperture: marqueeAperture,
       );
 
-  // ---------- 经典青蓝 classic ----------
+  // ---------- 经典 classic ----------
   static const classicDark = _PresetPalette(
     canvas: Color(0xFF050911),
     surface: Color(0xFF101925),

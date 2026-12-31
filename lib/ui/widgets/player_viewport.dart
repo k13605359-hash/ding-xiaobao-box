@@ -1095,11 +1095,9 @@ class _PlayerViewportState extends State<PlayerViewport> {
               fit: BoxFit.scaleDown,
               child: Text(
                 formatPlaybackSpeed(currentSpeed),
-                style: TextStyle(
-                  color: tokens.playerText,
+                style: AppTheme.tabularStyle(
                   fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  fontFeatures: [FontFeature.tabularFigures()],
+                  color: tokens.playerText,
                 ),
               ),
             ),
@@ -1334,10 +1332,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: player.hasPlaybackError
-                    ? const Color(0xFFFFACAC)
+                    ? tokens.playerAccent
                     : tokens.playerText.withValues(alpha: .82),
                 fontSize: 12.5,
-                fontWeight: FontWeight.w500,
+                fontWeight: FontWeight.w400,
               ),
             ),
           );
@@ -1543,24 +1541,46 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   if (hasVideo)
                     fade(
                       IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                tokens.playerScrimBase.withValues(
-                                  alpha: tokens.playerScrimTopAlpha,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    tokens.playerScrimBase.withValues(
+                                      alpha: tokens.playerScrimTopAlpha,
+                                    ),
+                                    tokens.playerScrimBase.withValues(
+                                      alpha: tokens.playerScrimTopAlpha,
+                                    ),
+                                    Colors.transparent,
+                                  ],
+                                  stops: const [0, .45, 1],
                                 ),
-                                Colors.transparent,
-                                Colors.transparent,
-                                tokens.playerScrimBase.withValues(
-                                  alpha: tokens.playerScrimBottomAlpha,
-                                ),
-                              ],
-                              stops: const [0, .26, .62, 1],
+                              ),
                             ),
-                          ),
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    Colors.transparent,
+                                    tokens.playerScrimBase.withValues(
+                                      alpha: .80,
+                                    ),
+                                    tokens.playerScrimBase.withValues(
+                                      alpha: tokens.playerScrimBottomAlpha,
+                                    ),
+                                  ],
+                                  stops: const [0, .40, 1],
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -1576,7 +1596,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   if (player.hasPlaybackError && !player.isOpening)
                     IgnorePointer(
                       child: ColoredBox(
-                        color: const Color(0xDF050C17),
+                        color: tokens.playerScrimBase.withValues(alpha: .88),
                         child: Center(
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 40),
@@ -1587,8 +1607,8 @@ class _PlayerViewportState extends State<PlayerViewport> {
                                 textAlign: TextAlign.center,
                                 maxLines: 3,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: Color(0xFFFFCEC9),
+                                style: TextStyle(
+                                  color: tokens.playerText,
                                   height: 1.5,
                                 ),
                               ),
@@ -1681,7 +1701,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                                           overflow: TextOverflow.ellipsis,
                                           style: const TextStyle(
                                             color: Colors.white,
-                                            fontWeight: FontWeight.w700,
+                                            fontWeight: FontWeight.w600,
                                             fontSize: 16,
                                           ),
                                         ),
@@ -1983,7 +2003,7 @@ class NextEpisodeCountdownCard extends StatelessWidget {
               style: TextStyle(
                 color: tokens.playerText,
                 fontSize: 13,
-                fontWeight: FontWeight.w700,
+                fontWeight: FontWeight.w600,
               ),
             ),
             const SizedBox(height: 8),

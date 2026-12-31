@@ -741,16 +741,16 @@ void main() {
       await openSettings(tester, size: const Size(360, 740), textScale: 1.5);
       expect(find.text('主题风格'), findsOneWidget);
       expect(find.text('深浅模式'), findsOneWidget);
-      expect(find.text('OLED 纯黑背景'), findsOneWidget);
+      expect(find.text('OLED 纯黑深色背景'), findsOneWidget);
       expect(find.text('跟随系统'), findsWidgets);
 
       final expectedPresets = {
         '墨夜影院': AppThemePreset.inkCinema,
         '暖纸书房': AppThemePreset.warmPaper,
-        '经典青蓝': AppThemePreset.classic,
+        '经典': AppThemePreset.classic,
       };
 
-      for (final label in ['墨夜影院', '暖纸书房', '经典青蓝']) {
+      for (final label in ['墨夜影院', '暖纸书房', '经典']) {
         final finder = find.text(label);
         await tester.ensureVisible(finder);
         await tester.pumpAndSettle();
@@ -940,16 +940,164 @@ void main() {
     test('ThemeData 缓存键区分目标平台字体（Windows Segoe UI / Android Roboto）', () {
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-      final winDark = AppTheme.dark(preset: AppThemePreset.inkCinema);
-      final winLight = AppTheme.light(preset: AppThemePreset.inkCinema);
+      final winDark = AppTheme.dark(preset: AppThemePreset.classic);
+      final winLight = AppTheme.light(preset: AppThemePreset.classic);
       expect(winDark.textTheme.bodyMedium?.fontFamily, 'Segoe UI');
       expect(winLight.textTheme.bodyMedium?.fontFamily, 'Segoe UI');
 
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
-      final androidDark = AppTheme.dark(preset: AppThemePreset.inkCinema);
-      final androidLight = AppTheme.light(preset: AppThemePreset.inkCinema);
+      final androidDark = AppTheme.dark(preset: AppThemePreset.classic);
+      final androidLight = AppTheme.light(preset: AppThemePreset.classic);
       expect(androidDark.textTheme.bodyMedium?.fontFamily, 'Roboto');
       expect(androidLight.textTheme.bodyMedium?.fontFamily, 'Roboto');
     });
+
+    test('墨夜影院使用 Inter，暖纸书房使用 Nunito Sans，界面字重仅 400/600', () {
+      final ink = AppTheme.dark(preset: AppThemePreset.inkCinema);
+      final paper = AppTheme.light(preset: AppThemePreset.warmPaper);
+      expect(ink.textTheme.bodyMedium?.fontFamily, 'Inter');
+      expect(paper.textTheme.bodyMedium?.fontFamily, 'Nunito Sans');
+      for (final theme in [ink, paper, AppTheme.light()]) {
+        for (final style in [
+          theme.textTheme.headlineSmall,
+          theme.textTheme.titleLarge,
+          theme.textTheme.titleMedium,
+          theme.textTheme.bodyMedium,
+          theme.textTheme.labelLarge,
+          theme.textTheme.labelSmall,
+        ]) {
+          expect(
+            style?.fontWeight,
+            anyOf(FontWeight.w400, FontWeight.w600),
+          );
+        }
+      }
+      expect(
+        AppTheme.tabularStyle().fontFeatures,
+        contains(FontFeature.tabularFigures()),
+      );
+    });
+
+    testWidgets('首页 / 片库 / 详情在 360×740 + 1.5x 大字下三套主题均无溢出', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 740);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      SharedPreferences.setMockInitialValues({
+        AppMeta.sourcesPrefsKey: jsonEncode([
+          {
+            'id': 's1',
+            'name': '测试源',
+            'type': 'standardJson',
+            'url': 'https://example.com/api',
+            'createdAt': '2026-01-01T00:00:00Z',
+          },
+        ]),
+      });
+
+      await tester.pumpWidget(
+        DingXiaoBaoApp(
+          initialDisclaimerAccepted: true,
+          enableNativePlayer: false,
+          enableAutoUpdateCheck: false,
+          vodService: _PreviewCatalogue(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: '首页默认主题零溢出');
+
+      final browse = tester.widget<BrowsePage>(
+        find.byType(BrowsePage, skipOffstage: false),
+      );
+      final settings = browse.settingsController;
+
+      for (final preset in _presets) {
+        await settings.setThemePreset(preset);
+        await settings.setThemeMode(ThemeMode.light);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$preset 浅色首页零溢出');
+        await settings.setThemeMode(ThemeMode.dark);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$preset 深色首页零溢出');
+      }
+
+      await tester.tap(find.text('片库'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: '片库页零溢出');
+
+      await tester.tap(find.text('首页'));
+      await tester.pumpAndSettle();
+      final poster = find.text('山海之间');
+      if (poster.evaluate().isNotEmpty) {
+        await tester.tap(poster.first);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '详情页零溢出');
+      }
+    });
   });
+}
+
+class _PreviewCatalogue extends VodService {
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) async => const VodPageResult(
+    page: 1,
+    pageCount: 1,
+    limit: 16,
+    total: 8,
+    categories: [VodCategory(id: '1', name: '国产剧')],
+    items: [
+      VodSummary(
+        id: 'demo',
+        name: '山海之间',
+        typeId: '1',
+        typeName: '华语剧集',
+        remarks: '更新至第 18 集',
+      ),
+      VodSummary(id: 'film2', name: '长风渡', typeId: '1', typeName: '华语剧集'),
+      VodSummary(id: 'film3', name: '繁花', typeId: '1', typeName: '华语剧集'),
+      VodSummary(id: 'film4', name: '漫长的季节', typeId: '1'),
+    ],
+  );
+
+  @override
+  Future<VodDetail> fetchDetail(
+    VideoSource source,
+    VodSummary summary, {
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+  }) async => VodDetail(
+    id: summary.id,
+    name: summary.name,
+    typeId: summary.typeId,
+    content: '一段穿越山海的旅程，用来检查详情页在窄屏大字下的排版。',
+    typeName: '华语剧集',
+    year: '2026',
+    area: '中国大陆',
+    playSources: [
+      PlaySource(
+        name: '高清线路',
+        episodes: [
+          for (var i = 1; i <= 12; i++)
+            PlayEpisode(
+              title: '第$i集',
+              url: 'https://example.com/demo/$i.m3u8',
+              isDirectStream: true,
+              resumeId: 'ep$i',
+            ),
+        ],
+      ),
+    ],
+  );
 }

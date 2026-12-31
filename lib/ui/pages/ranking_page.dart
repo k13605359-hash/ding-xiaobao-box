@@ -14,6 +14,7 @@ import '../../services/ranking_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/subtitle_service.dart';
 import '../../services/vod_service.dart';
+import '../theme/app_theme.dart';
 import '../widgets/cinema_widgets.dart';
 import '../widgets/safe_cover_image.dart';
 import 'vod_detail_page.dart';
@@ -290,7 +291,7 @@ class _RankingPageState extends State<RankingPage> {
                         Text(
                           '导入视频源后即可实时生成排行榜',
                           style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
+                            fontWeight: FontWeight.w600,
                           ),
                           textAlign: TextAlign.center,
                         ),
@@ -330,9 +331,9 @@ class _RankingPageState extends State<RankingPage> {
                       _buildMobileChannelStrip(),
                     Row(
                       children: [
-                        const Icon(
+                        Icon(
                           Icons.local_fire_department_rounded,
-                          color: Color(0xFFF59E0B),
+                          color: theme.colorScheme.primary,
                           size: 24,
                         ),
                         const SizedBox(width: 8),
@@ -342,7 +343,7 @@ class _RankingPageState extends State<RankingPage> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleLarge?.copyWith(
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
@@ -533,7 +534,7 @@ class _RankedVodTile extends StatelessWidget {
                   '${ranked.rank}',
                   style: TextStyle(
                     color: _badgeFg(colorScheme),
-                    fontWeight: FontWeight.w800,
+                    fontWeight: FontWeight.w600,
                     fontSize: ranked.rank <= 3 ? 15 : 13,
                   ),
                 ),
@@ -551,11 +552,14 @@ class _RankedVodTile extends StatelessWidget {
                     fit: BoxFit.cover,
                     fallback: ExcludeSemantics(
                       child: DecoratedBox(
-                        decoration: const BoxDecoration(
+                        decoration: BoxDecoration(
                           gradient: LinearGradient(
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
-                            colors: [Color(0xFF14314F), Color(0xFF091321)],
+                            colors: [
+                              AppThemeTokens.of(context).bannerSurface,
+                              AppThemeTokens.of(context).playerSurface,
+                            ],
                           ),
                         ),
                         child: Center(
@@ -564,16 +568,17 @@ class _RankedVodTile extends StatelessWidget {
                                   maxLines: 1,
                                   text: TextSpan(
                                     text: item.name.trim().characters.first,
-                                    style: const TextStyle(
-                                      color: Color(0xFFE6F2FF),
+                                    style: TextStyle(
+                                      color: AppThemeTokens.of(context)
+                                          .playerText,
                                       fontSize: 20,
-                                      fontWeight: FontWeight.w800,
+                                      fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                 )
-                              : const Icon(
+                              : Icon(
                                   Icons.movie_outlined,
-                                  color: Color(0xFF8BB8D9),
+                                  color: colorScheme.primary,
                                   size: 22,
                                 ),
                         ),
@@ -592,7 +597,7 @@ class _RankedVodTile extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     const SizedBox(height: 6),
@@ -657,7 +662,7 @@ class _MetaTag extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
         color: accent
-            ? const Color(0xFFF59E0B).withValues(alpha: 0.18)
+            ? colorScheme.primary.withValues(alpha: 0.18)
             : colorScheme.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(6),
       ),
@@ -667,11 +672,9 @@ class _MetaTag extends StatelessWidget {
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
           fontSize: 11,
-          fontWeight: accent ? FontWeight.w700 : FontWeight.w500,
+          fontWeight: accent ? FontWeight.w600 : FontWeight.w400,
           color: accent
-              ? (colorScheme.brightness == Brightness.dark
-                    ? const Color(0xFFFFD58F)
-                    : const Color(0xFF884000))
+              ? colorScheme.primary
               : colorScheme.onSurfaceVariant,
         ),
       ),
