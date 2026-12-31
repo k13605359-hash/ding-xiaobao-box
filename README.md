@@ -4,7 +4,7 @@
   <p><strong>开源 · 纯净 · 安全优先的跨平台通用标准 JSON 协议视频播放器</strong></p>
   <p>
     <a href="https://github.com/k13605359-hash/ding-xiaobao-box/actions/workflows/build.yml"><img src="https://github.com/k13605359-hash/ding-xiaobao-box/actions/workflows/build.yml/badge.svg" alt="Build Status" /></a>
-    <a href="https://github.com/k13605359-hash/ding-xiaobao-box/releases"><img src="https://img.shields.io/badge/version-v1.2.0-00A8E1" alt="Version v1.2.0" /></a>
+    <a href="https://github.com/k13605359-hash/ding-xiaobao-box/releases"><img src="https://img.shields.io/badge/version-v1.2.1-00A8E1" alt="Version v1.2.1" /></a>
     <img src="https://img.shields.io/badge/Flutter-3.35.7-02569B?logo=flutter" alt="Flutter 3.35.7" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License" /></a>
   </p>
@@ -56,7 +56,8 @@
   - 触屏防误触手势：可关闭滑动与长按手势；左侧上下滑调节亮度（纯 Flutter 亮度遮罩），右侧上下滑调节音量，长按临时 2x 倍速。
   - 桌面端提供全套键盘快捷键。
   - 网络代理：跟随系统 / 自定义 HTTP(S) / 关闭。
-  - 应用内只读版本更新检测：仅检查本仓库官方 GitHub Releases。
+  - 三套精调主题（墨夜影院 / 暖纸书房 / 经典青蓝），支持浅色、深色与 OLED 纯黑独立开关。
+  - 应用内 Windows / Android 一键安全自更新：仅检查本仓库官方 GitHub Releases，强制核验官方 SHA-256 与安装包完整性。
   - 本地收藏夹与单文件 JSON 备份：支持导出/导入单个 `.json` 备份文件（兼容官方文件选择器与剪贴板）。
 
 ## 软件安全性与隐私说明（普通用户必读）
@@ -99,7 +100,7 @@
 
 ## 客户端安全防线
 
-针对第三方不可信视频源，以及本地文件、WebDAV 这几类入口，`v1.2.0` 按三条安全铁律做隔离（零新增第三方运行时依赖）：
+针对第三方不可信视频源，以及本地文件、WebDAV 这几类入口，`v1.2.1` 按三条安全铁律做隔离（零新增第三方运行时依赖）：
 
 1. **本地与远程协议严格隔离，并由 libmpv 回读校验**：本地播放只允许 `file` 与 `crypto`；远程播放禁止 `file`、`data`、`ftp`、`smb`。相关属性串行写入后做完整的结构化回读校验；停播失败时锁死后续写入。远程链路仍只放行 `http://` 与 `https://`，并强制 `ytdl=no`。
 2. **WebDAV 每跳校验、IP 固定防重绑定，跨源剥离凭据，并经 `127.0.0.1` 临时转发**：每一跳复核 URL、DNS 和当前的局域网权限；按解析到的 IP 固定直连，同时保留 SNI 与证书校验；跨源重定向会剥离凭据。播放时由仅监听本机 `127.0.0.1` 的临时转发取流，临时令牌仅驻留内存，密码不写入导出/同步文件，也不写入播放器参数。
@@ -109,15 +110,17 @@
 
 ## 安装包下载
 
-前往 [**GitHub Releases**](https://github.com/k13605359-hash/ding-xiaobao-box/releases) 下载 `v1.2.0` 编译产物：
+前往 [**GitHub Releases**](https://github.com/k13605359-hash/ding-xiaobao-box/releases) 下载 `v1.2.1` 编译产物：
 
 | 平台 | 文件名 | 适用设备与说明 |
 | :--- | :--- | :--- |
-| **Windows x64（安装版）** | `DingXiaoBaoBox-v1.2.0-windows-x64-setup.exe` | Windows 10 / 11 64 位，向导式安装（支持桌面快捷方式与卸载） |
-| **Windows x64（便携版）** | `DingXiaoBaoBox-v1.2.0-windows-x64-portable.zip` | 免安装绿色版，解压后在文件夹内双击 `ding_xiaobao_box.exe` 运行 |
-| **Android（主流 64 位）** | `DingXiaoBaoBox-v1.2.0-android-arm64-v8a.apk` | 绝大多数现代安卓手机与平板（推荐首选） |
-| **Android（32 位老设备）** | `DingXiaoBaoBox-v1.2.0-android-armeabi-v7a.apk` | 早期 32 位 ARM 安卓设备或电视盒 |
-| **Android（x86_64）** | `DingXiaoBaoBox-v1.2.0-android-x86_64.apk` | x86_64 架构安卓平板或桌面模拟器 |
+| **Windows x64（安装版）** | `DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe` | Windows 10 / 11 64 位，向导式安装（支持桌面快捷方式与卸载） |
+| **Windows x64（便携版）** | `DingXiaoBaoBox-v1.2.1-windows-x64-portable.zip` | 免安装绿色版，解压后在文件夹内双击 `ding_xiaobao_box.exe` 运行 |
+| **Android（主流 64 位）** | `DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk` | 绝大多数现代安卓手机与平板（推荐首选） |
+| **Android（32 位老设备）** | `DingXiaoBaoBox-v1.2.1-android-armeabi-v7a.apk` | 早期 32 位 ARM 安卓设备或电视盒 |
+| **Android（x86_64）** | `DingXiaoBaoBox-v1.2.1-android-x86_64.apk` | x86_64 架构安卓平板或桌面模拟器 |
+
+> 每个正式 Release 均附带 `SHA256SUMS.txt` 官方校验清单；Windows / Android 也可直接使用应用内一键自更新，自动完成下载与 SHA-256 完整性复验。
 
 > Windows 便携版（ZIP）解压后请保持整个文件夹完整，切勿单独把 `ding_xiaobao_box.exe` 拖到桌面运行。否则会因为找不到同目录的 `.dll` 而报错。如需桌面图标，请右键「发送到 → 桌面快捷方式」，或直接使用安装版 `setup.exe`。
 

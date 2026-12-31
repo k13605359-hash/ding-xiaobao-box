@@ -1112,43 +1112,43 @@ class _PlayerViewportState extends State<PlayerViewport> {
       child: PopupMenuButton<String>(
         tooltip: '解码与手势',
         icon: Icon(Icons.tune_rounded, color: tokens.playerText),
-      onOpened: () => _setMenuOpen(true),
-      onCanceled: () => _setMenuOpen(false),
-      onSelected: (value) async {
-        _setMenuOpen(false);
-        if (value == 'compat_decode') {
-          final next = !widget.settingsController.compatibleDecodeMode;
-          final settings = widget.settingsController;
-          final ok = await widget.playerController.setCompatibleDecodeMode(
-            next,
-          );
-          if (!ok) {
-            _showOsd('切换解码模式失败，请重试。');
-            return;
+        onOpened: () => _setMenuOpen(true),
+        onCanceled: () => _setMenuOpen(false),
+        onSelected: (value) async {
+          _setMenuOpen(false);
+          if (value == 'compat_decode') {
+            final next = !widget.settingsController.compatibleDecodeMode;
+            final settings = widget.settingsController;
+            final ok = await widget.playerController.setCompatibleDecodeMode(
+              next,
+            );
+            if (!ok) {
+              _showOsd('切换解码模式失败，请重试。');
+              return;
+            }
+            await settings.setCompatibleDecodeMode(next);
+            _showOsd(next ? '已开启兼容解码模式（软解）' : '已恢复硬件加速解码');
+          } else if (value == 'touch_gestures') {
+            final next = !widget.settingsController.touchGesturesEnabled;
+            await widget.settingsController.setTouchGesturesEnabled(next);
+            if (!next) {
+              _endTempSpeed(silent: true);
+            }
+            _showOsd(next ? '已开启触屏滑动与长按手势' : '已关闭触屏手势（防误触）');
           }
-          await settings.setCompatibleDecodeMode(next);
-          _showOsd(next ? '已开启兼容解码模式（软解）' : '已恢复硬件加速解码');
-        } else if (value == 'touch_gestures') {
-          final next = !widget.settingsController.touchGesturesEnabled;
-          await widget.settingsController.setTouchGesturesEnabled(next);
-          if (!next) {
-            _endTempSpeed(silent: true);
-          }
-          _showOsd(next ? '已开启触屏滑动与长按手势' : '已关闭触屏手势（防误触）');
-        }
-      },
-      itemBuilder: (_) => [
-        CheckedPopupMenuItem<String>(
-          value: 'compat_decode',
-          checked: widget.settingsController.compatibleDecodeMode,
-          child: const Text('兼容解码模式（黑屏/花屏开启）'),
-        ),
-        CheckedPopupMenuItem<String>(
-          value: 'touch_gestures',
-          checked: widget.settingsController.touchGesturesEnabled,
-          child: const Text('触屏滑动与长按手势'),
-        ),
-      ],
+        },
+        itemBuilder: (_) => [
+          CheckedPopupMenuItem<String>(
+            value: 'compat_decode',
+            checked: widget.settingsController.compatibleDecodeMode,
+            child: const Text('兼容解码模式（黑屏/花屏开启）'),
+          ),
+          CheckedPopupMenuItem<String>(
+            value: 'touch_gestures',
+            checked: widget.settingsController.touchGesturesEnabled,
+            child: const Text('触屏滑动与长按手势'),
+          ),
+        ],
       ),
     );
   }
@@ -1644,30 +1644,45 @@ class _PlayerViewportState extends State<PlayerViewport> {
                               left: 4,
                               right: 110,
                               child: fade(
-                                Row(
-                                  children: [
-                                    IconButton(
-                                      tooltip: '退出全屏播放',
-                                      color: Colors.white,
-                                      icon: const Icon(
-                                        Icons.arrow_back_rounded,
-                                      ),
-                                      onPressed: () =>
-                                          unawaited(exitFullscreen(context)),
+                                Container(
+                                  key: const ValueKey(
+                                    'player_fullscreen_top_scrim',
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: tokens.playerScrimBase.withValues(
+                                      alpha: .72,
                                     ),
-                                    Expanded(
-                                      child: Text(
-                                        player.currentTitle,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.w700,
-                                          fontSize: 16,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      IconButton(
+                                        tooltip: '退出全屏播放',
+                                        color: Colors.white,
+                                        icon: const Icon(
+                                          Icons.arrow_back_rounded,
+                                        ),
+                                        onPressed: () =>
+                                            unawaited(exitFullscreen(context)),
+                                      ),
+                                      Expanded(
+                                        child: Text(
+                                          player.currentTitle,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 16,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -1677,8 +1692,17 @@ class _PlayerViewportState extends State<PlayerViewport> {
                               right: 0,
                               bottom: footer,
                               child: fade(
-                                SizedBox(
+                                Container(
+                                  key: const ValueKey(
+                                    'player_fullscreen_seek_scrim',
+                                  ),
                                   height: 44,
+                                  decoration: BoxDecoration(
+                                    color: tokens.playerScrimBase.withValues(
+                                      alpha: .72,
+                                    ),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
                                   child: _SeekStrip(
                                     key: ValueKey(player.playbackGeneration),
                                     player: player,
@@ -1692,7 +1716,23 @@ class _PlayerViewportState extends State<PlayerViewport> {
                               left: 8,
                               right: 8,
                               bottom: 4,
-                              child: fade(_toolbar(context, fullscreen: true)),
+                              child: fade(
+                                Container(
+                                  key: const ValueKey(
+                                    'player_fullscreen_bottom_scrim',
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: tokens.playerScrimBase.withValues(
+                                      alpha: .72,
+                                    ),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: _toolbar(context, fullscreen: true),
+                                ),
+                              ),
                             ),
                           if (widget.bottomRightOverlay != null)
                             Positioned(
@@ -2023,7 +2063,8 @@ class PlayerKeyboardScope extends StatelessWidget {
         ?.findAncestorStateOfType<_PlayerViewportState>();
     if (viewport != null) {
       if (viewport._locked) {
-        final isPlayerKey = key == LogicalKeyboardKey.space ||
+        final isPlayerKey =
+            key == LogicalKeyboardKey.space ||
             key == LogicalKeyboardKey.mediaPlayPause ||
             key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight ||

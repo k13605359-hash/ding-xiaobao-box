@@ -8,7 +8,8 @@ import 'package:ding_xiaobao_box/services/settings_service.dart';
 import 'package:ding_xiaobao_box/services/vod_service.dart';
 import 'package:ding_xiaobao_box/ui/pages/browse_page.dart';
 import 'package:ding_xiaobao_box/ui/theme/app_theme.dart';
-import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -38,15 +39,14 @@ class _EmptyVodService extends VodService {
     bool Function()? allowLanProvider,
     bool forceRefresh = false,
     Duration? timeout,
-  }) async =>
-      const VodPageResult(
-        page: 1,
-        pageCount: 1,
-        limit: 16,
-        total: 0,
-        categories: [],
-        items: [],
-      );
+  }) async => const VodPageResult(
+    page: 1,
+    pageCount: 1,
+    limit: 16,
+    total: 0,
+    categories: [],
+    items: [],
+  );
 }
 
 void main() {
@@ -88,52 +88,33 @@ void main() {
         expect(c.surfaceContainerLow, hexColor(low));
         expect(c.surfaceContainerHigh, hexColor(high));
         expect(c.surfaceContainerHighest, hexColor(highest));
-        expect(
-          c.outlineVariant,
-          hexColor(outlineVariant),
-        );
+        expect(c.outlineVariant, hexColor(outlineVariant));
         expect(c.outline, hexColor(outline));
         expect(c.onSurface, hexColor(onSurface));
         expect(c.onSurfaceVariant, hexColor(onSurfaceVariant));
         expect(c.primary, hexColor(primary));
         expect(c.onPrimary, hexColor(onPrimary));
-        expect(
-          c.primaryContainer,
-          hexColor(primaryContainer),
-        );
-        expect(
-          c.onPrimaryContainer,
-          hexColor(onPrimaryContainer),
-        );
-        expect(
-          c.secondaryContainer,
-          hexColor(secondaryContainer),
-        );
-        expect(
-          c.onSecondaryContainer,
-          hexColor(onSecondaryContainer),
-        );
+        expect(c.primaryContainer, hexColor(primaryContainer));
+        expect(c.onPrimaryContainer, hexColor(onPrimaryContainer));
+        expect(c.secondaryContainer, hexColor(secondaryContainer));
+        expect(c.onSecondaryContainer, hexColor(onSecondaryContainer));
         expect(tokens.panelRadius, panelRadius);
         expect(tokens.playerScrimBase, hexColor(scrimBase));
         expect(tokens.playerScrimTopAlpha, topAlpha);
         expect(tokens.playerScrimBottomAlpha, bottomAlpha);
         expect(tokens.playerAccent, hexColor(playerAccent));
-        expect(
-          tokens.playerOnAccent,
-          hexColor(playerOnAccent),
-        );
+        expect(tokens.playerOnAccent, hexColor(playerOnAccent));
         expect(tokens.playerText, const Color(0xFFF5F5F5));
         // cardTheme / menuTheme / popupMenuTheme 圆角使用预设 panelRadius
         final cardShape = theme.cardTheme.shape as RoundedRectangleBorder;
         expect(cardShape.borderRadius, BorderRadius.circular(panelRadius));
         final menuShape =
             (theme.menuTheme.style!.shape!
-                    as WidgetStatePropertyAll<OutlinedBorder?>)
-                .value
+                        as WidgetStatePropertyAll<OutlinedBorder?>)
+                    .value
                 as RoundedRectangleBorder;
         expect(menuShape.borderRadius, BorderRadius.circular(panelRadius));
-        final popupShape =
-            theme.popupMenuTheme.shape as RoundedRectangleBorder;
+        final popupShape = theme.popupMenuTheme.shape as RoundedRectangleBorder;
         expect(popupShape.borderRadius, BorderRadius.circular(panelRadius));
         // snackBar 反色令牌与对比度
         expect(theme.snackBarTheme.backgroundColor, c.inverseSurface);
@@ -293,7 +274,13 @@ void main() {
         playerOnAccent: '0xFF35190D',
       );
 
-      expect(AppTheme.dark(preset: AppThemePreset.classic, oledPureBlack: true).colorScheme.surface, const Color(0xFF101925));
+      expect(
+        AppTheme.dark(
+          preset: AppThemePreset.classic,
+          oledPureBlack: true,
+        ).colorScheme.surface,
+        const Color(0xFF101925),
+      );
       // 无参签名向后兼容
       expect(AppTheme.light().colorScheme.primary, const Color(0xFF73551B));
       expect(AppTheme.dark().colorScheme.primary, const Color(0xFFE2C795));
@@ -352,15 +339,27 @@ void main() {
             c.primaryContainer,
           ),
           ('primary/surface', c.primary, c.surface),
-          ('onSecondaryContainer/secondaryContainer', c.onSecondaryContainer, c.secondaryContainer),
+          (
+            'onSecondaryContainer/secondaryContainer',
+            c.onSecondaryContainer,
+            c.secondaryContainer,
+          ),
           (
             'onPrimary/primary+hover',
             c.onPrimary,
             Color.alphaBlend(AppButtons.sheen.colors[0], hoverPressed),
           ),
           for (final tint in AppButtons.sheen.colors) ...[
-            ('onPrimary/primary+tint', c.onPrimary, Color.alphaBlend(tint, c.primary)),
-            ('onPrimary/pressed+tint', c.onPrimary, Color.alphaBlend(tint, pressed)),
+            (
+              'onPrimary/primary+tint',
+              c.onPrimary,
+              Color.alphaBlend(tint, c.primary),
+            ),
+            (
+              'onPrimary/pressed+tint',
+              c.onPrimary,
+              Color.alphaBlend(tint, pressed),
+            ),
             (
               'onPrimaryContainer/primaryContainer+tint',
               c.onPrimaryContainer,
@@ -371,7 +370,11 @@ void main() {
           ('watch/playerAccent', c.onPrimary, c.primary),
           ('snack/onInverse', c.onInverseSurface, c.inverseSurface),
           ('snack/action', c.inversePrimary, c.inverseSurface),
-          ('chip/unselectedThemeFg', c.onSurface, theme.chipTheme.backgroundColor!),
+          (
+            'chip/unselectedThemeFg',
+            c.onSurface,
+            theme.chipTheme.backgroundColor!,
+          ),
           (
             'chip/selectedThemeFg',
             c.onPrimaryContainer,
@@ -385,6 +388,11 @@ void main() {
             reason: '$label [$name] 对比度不足',
           );
         }
+        expect(
+          _contrastRatio(c.tertiary, c.surface),
+          greaterThanOrEqualTo(5.0),
+          reason: '$label 订阅测速成功色 tertiary/surface 必须 ≥ 5.0:1',
+        );
 
         // OLED 纯黑规则
         final isOled = label.endsWith('-oled');
@@ -400,27 +408,52 @@ void main() {
           // OLED 与普通深色层级灰保持一致，绝不全部涂黑
           expect(
             c.surface,
-            AppTheme.dark(preset: _presets.firstWhere(
-              (p) => label.startsWith(p.name),
-            )).colorScheme.surface,
+            AppTheme.dark(
+              preset: _presets.firstWhere((p) => label.startsWith(p.name)),
+            ).colorScheme.surface,
           );
         } else if (isDark) {
-          expect(theme.scaffoldBackgroundColor, isNot(Colors.black), reason: label);
+          expect(
+            theme.scaffoldBackgroundColor,
+            isNot(Colors.black),
+            reason: label,
+          );
           expect(c.surfaceContainerLowest, isNot(Colors.black), reason: label);
         } else {
-          expect(theme.scaffoldBackgroundColor, isNot(Colors.black), reason: label);
+          expect(
+            theme.scaffoldBackgroundColor,
+            isNot(Colors.black),
+            reason: label,
+          );
           expect(theme.scaffoldBackgroundColor, isNot(Colors.transparent));
           expect(c.surfaceContainerLowest, isNot(Colors.black), reason: label);
         }
 
         // 播放器遮罩基色在浅色模式下也保持深色（luminance < 0.05）
         final tokens = theme.extension<AppThemeTokens>()!;
-        expect(tokens.playerScrimBase.computeLuminance(), lessThan(0.05), reason: label);
-        expect(tokens.playerSurface.computeLuminance(), lessThan(0.05), reason: label);
+        expect(
+          tokens.playerScrimBase.computeLuminance(),
+          lessThan(0.05),
+          reason: label,
+        );
+        expect(
+          tokens.playerSurface.computeLuminance(),
+          lessThan(0.05),
+          reason: label,
+        );
         expect(tokens.playerText, const Color(0xFFF5F5F5));
         expect(
           _contrastRatio(tokens.playerText, tokens.playerScrimBase),
           greaterThanOrEqualTo(4.5),
+        );
+        final brightVideoScrim = Color.alphaBlend(
+          tokens.playerScrimBase.withValues(alpha: .72),
+          Colors.white,
+        );
+        expect(
+          _contrastRatio(tokens.playerText, brightVideoScrim),
+          greaterThanOrEqualTo(4.5),
+          reason: '$label 全屏局部衬底叠加全白画面后仍需满足 AA',
         );
 
         // AppThemeTokens.copyWith 与 lerp 完整性冒烟检查
@@ -430,11 +463,16 @@ void main() {
         expect(copy.playerText, tokens.playerText);
         final mid = tokens.lerp(copy, 0.5);
         expect(mid.panelRadius, (tokens.panelRadius + 99) / 2);
-        expect(mid.bannerGradientColors.length, tokens.bannerGradientColors.length);
+        expect(
+          mid.bannerGradientColors.length,
+          tokens.bannerGradientColors.length,
+        );
       }
     });
 
-    testWidgets('9 组主题下真实 ChoiceChip / FilterChip 选中与未选中渲染对比度均 ≥ 4.5', (tester) async {
+    testWidgets('9 组主题下真实 ChoiceChip / FilterChip 选中与未选中渲染对比度均 ≥ 4.5', (
+      tester,
+    ) async {
       final cases = <String, ThemeData>{
         for (final preset in _presets) ...{
           '${preset.name}-light': AppTheme.light(preset: preset),
@@ -515,7 +553,9 @@ void main() {
       }
     });
 
-    testWidgets('AppThemeTokens.of 在无扩展的默认 MaterialApp 上安全回退且浅色播放器遮罩为深色', (tester) async {
+    testWidgets('AppThemeTokens.of 在无扩展的默认 MaterialApp 上安全回退且浅色播放器遮罩为深色', (
+      tester,
+    ) async {
       late AppThemeTokens tokens;
       await tester.pumpWidget(
         MaterialApp(
@@ -546,10 +586,7 @@ void main() {
           final watchFg = watch.foregroundColor!.resolve({});
           expect(watchBg, isNotNull);
           expect(watchFg, isNotNull);
-          expect(
-            _contrastRatio(watchFg!, watchBg!),
-            greaterThanOrEqualTo(4.5),
-          );
+          expect(_contrastRatio(watchFg!, watchBg!), greaterThanOrEqualTo(4.5));
           for (final s in [fav, favSel]) {
             final bg = s.backgroundColor!.resolve({});
             final fg = s.foregroundColor!.resolve({});
@@ -596,58 +633,75 @@ void main() {
       expect(AppMeta.oledPureBlackPrefsKey, 'ui_oled_pure_black_v1');
     });
 
-    test('toBackupJson / applyBackupJson 往返还原准确，老版本备份缺字段不报错且不影响其他字段恢复', () async {
-      final source = AppSettingsController();
-      await source.load();
-      await source.setThemePreset(AppThemePreset.classic);
-      await source.setOledPureBlack(true);
-      await source.setThemeMode(ThemeMode.dark);
-      await source.setAutoPlayNext(false);
-      await source.setPlaybackSpeed(1.5);
-      final exported = jsonDecode(jsonEncode(source.toBackupJson())) as Map<String, dynamic>;
-      expect(exported['themePreset'], 'classic');
-      expect(exported['oledPureBlack'], true);
-      source.dispose();
+    test(
+      'toBackupJson / applyBackupJson 往返还原准确，老版本备份缺字段不报错且不影响其他字段恢复',
+      () async {
+        final source = AppSettingsController();
+        await source.load();
+        await source.setThemePreset(AppThemePreset.classic);
+        await source.setOledPureBlack(true);
+        await source.setThemeMode(ThemeMode.dark);
+        await source.setAutoPlayNext(false);
+        await source.setPlaybackSpeed(1.5);
+        final exported =
+            jsonDecode(jsonEncode(source.toBackupJson()))
+                as Map<String, dynamic>;
+        expect(exported['themePreset'], 'classic');
+        expect(exported['oledPureBlack'], true);
+        expect(exported['hiddenHomeShelves'], isEmpty);
+        expect(exported['sidebarCollapsed'], isFalse);
+        source.dispose();
 
-      // 往返还原
-      final restored = AppSettingsController();
-      await restored.load();
-      await restored.applyBackupJson(exported);
-      expect(restored.themePreset, AppThemePreset.classic);
-      expect(restored.oledPureBlack, isTrue);
-      expect(restored.themeMode, ThemeMode.dark);
-      expect(restored.autoPlayNext, isFalse);
-      expect(restored.playbackSpeed, 1.5);
-      restored.dispose();
+        // 独立空存储 + 先写入相反值，确保恢复不是“默认值碰巧相等”。
+        SharedPreferences.setMockInitialValues({});
+        final restored = AppSettingsController();
+        await restored.load();
+        await restored.setThemePreset(AppThemePreset.warmPaper);
+        await restored.setOledPureBlack(false);
+        await restored.setThemeMode(ThemeMode.light);
+        await restored.setAutoPlayNext(true);
+        await restored.setPlaybackSpeed(0.5);
+        await restored.setHiddenHomeShelves(const ['anime']);
+        await restored.setSidebarCollapsed(true);
+        await restored.applyBackupJson(exported);
+        expect(restored.themePreset, AppThemePreset.classic);
+        expect(restored.oledPureBlack, isTrue);
+        expect(restored.themeMode, ThemeMode.dark);
+        expect(restored.autoPlayNext, isFalse);
+        expect(restored.playbackSpeed, 1.5);
+        expect(restored.hiddenHomeShelves, isEmpty);
+        expect(restored.sidebarCollapsed, isFalse);
+        restored.dispose();
 
-      // 老版本备份缺少 themePreset 与 oledPureBlack 两字段
-      final legacyTarget = AppSettingsController();
-      await legacyTarget.load();
-      await legacyTarget.setThemePreset(AppThemePreset.warmPaper);
-      await legacyTarget.setOledPureBlack(true);
-      await legacyTarget.applyBackupJson({
-        'themeMode': 'light',
-        'autoPlayNext': false,
-        'playbackSpeed': 2.0,
-      });
-      expect(legacyTarget.themeMode, ThemeMode.light);
-      expect(legacyTarget.autoPlayNext, isFalse);
-      expect(legacyTarget.playbackSpeed, 2.0);
-      // 缺少字段时保持原值不被错误覆盖
-      expect(legacyTarget.themePreset, AppThemePreset.warmPaper);
-      expect(legacyTarget.oledPureBlack, isTrue);
+        // 老版本备份缺少 themePreset 与 oledPureBlack 两字段
+        final legacyTarget = AppSettingsController();
+        await legacyTarget.load();
+        await legacyTarget.setThemePreset(AppThemePreset.warmPaper);
+        await legacyTarget.setOledPureBlack(true);
+        await legacyTarget.applyBackupJson({
+          'themeMode': 'light',
+          'autoPlayNext': false,
+          'playbackSpeed': 2.0,
+        });
+        expect(legacyTarget.themeMode, ThemeMode.light);
+        expect(legacyTarget.autoPlayNext, isFalse);
+        expect(legacyTarget.playbackSpeed, 2.0);
+        // 缺少字段时保持原值不被错误覆盖
+        expect(legacyTarget.themePreset, AppThemePreset.warmPaper);
+        expect(legacyTarget.oledPureBlack, isTrue);
 
-      // 非法字段类型安全忽略、非法字符串安全回退
-      await legacyTarget.applyBackupJson({
-        'themePreset': 12345,
-        'oledPureBlack': 'yes',
-      });
-      expect(legacyTarget.themePreset, AppThemePreset.warmPaper);
-      expect(legacyTarget.oledPureBlack, isTrue);
-      await legacyTarget.applyBackupJson({'themePreset': 'invalid'});
-      expect(legacyTarget.themePreset, AppThemePreset.inkCinema);
-      legacyTarget.dispose();
-    });
+        // 非法字段类型安全忽略、非法字符串安全回退
+        await legacyTarget.applyBackupJson({
+          'themePreset': 12345,
+          'oledPureBlack': 'yes',
+        });
+        expect(legacyTarget.themePreset, AppThemePreset.warmPaper);
+        expect(legacyTarget.oledPureBlack, isTrue);
+        await legacyTarget.applyBackupJson({'themePreset': 'invalid'});
+        expect(legacyTarget.themePreset, AppThemePreset.inkCinema);
+        legacyTarget.dispose();
+      },
+    );
   });
 
   group('设置页交互与应用级无中断切换', () {
@@ -681,7 +735,9 @@ void main() {
       expect(find.text('外观主题'), findsOneWidget);
     }
 
-    testWidgets('设置页 360×740 + 1.5x 大字下依次切换三套主题风格与 OLED 开关，零溢出且持久化生效', (tester) async {
+    testWidgets('设置页 360×740 + 1.5x 大字下依次切换三套主题风格与 OLED 开关，零溢出且持久化生效', (
+      tester,
+    ) async {
       await openSettings(tester, size: const Size(360, 740), textScale: 1.5);
       expect(find.text('主题风格'), findsOneWidget);
       expect(find.text('深浅模式'), findsOneWidget);
@@ -706,7 +762,11 @@ void main() {
         // 通过全新控制器重载验证持久化真实落盘
         final reloaded = AppSettingsController();
         await reloaded.load();
-        expect(reloaded.themePreset, expectedPresets[label], reason: '$label 持久化生效');
+        expect(
+          reloaded.themePreset,
+          expectedPresets[label],
+          reason: '$label 持久化生效',
+        );
         reloaded.dispose();
 
         // 应用根主题同步切换
@@ -726,10 +786,7 @@ void main() {
       expect(tester.widget<SwitchListTile>(oledTileFinder).value, isFalse);
 
       await tester.tap(
-        find.descendant(
-          of: oledTileFinder,
-          matching: find.byType(Switch),
-        ),
+        find.descendant(of: oledTileFinder, matching: find.byType(Switch)),
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull, reason: '打开 OLED 开关零溢出');
@@ -740,16 +797,16 @@ void main() {
       expect(reloaded.oledPureBlack, isTrue, reason: 'OLED 开启状态已持久化');
       reloaded.dispose();
       expect(
-        tester.widget<MaterialApp>(find.byType(MaterialApp)).darkTheme!.scaffoldBackgroundColor,
+        tester
+            .widget<MaterialApp>(find.byType(MaterialApp))
+            .darkTheme!
+            .scaffoldBackgroundColor,
         Colors.black,
       );
 
       // 再次关闭开关，持久化同步关闭
       await tester.tap(
-        find.descendant(
-          of: oledTileFinder,
-          matching: find.byType(Switch),
-        ),
+        find.descendant(of: oledTileFinder, matching: find.byType(Switch)),
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
@@ -760,11 +817,7 @@ void main() {
     });
 
     testWidgets('设置页主题卡片支持键盘 Enter 激活选中', (tester) async {
-      await openSettings(
-        tester,
-        size: const Size(700, 900),
-        textScale: 1.0,
-      );
+      await openSettings(tester, size: const Size(700, 900), textScale: 1.0);
       final cardFinder = find.byKey(const ValueKey('theme_preset_warmPaper'));
       await tester.ensureVisible(cardFinder);
       await tester.pumpAndSettle();
@@ -786,7 +839,9 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('app.dart 切换主题预设/深浅/OLED 只更新 ThemeData，不重建播放器控制器或中断播放会话', (tester) async {
+    testWidgets('app.dart 切换主题预设/深浅/OLED 只更新 ThemeData，不重建播放器控制器或中断播放会话', (
+      tester,
+    ) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1280, 800);
       addTearDown(tester.view.resetPhysicalSize);
@@ -817,6 +872,13 @@ void main() {
       final beforeBrowse = tester.widget<BrowsePage>(browseFinder);
       final playerBefore = beforeBrowse.playerController;
       final settings = beforeBrowse.settingsController;
+      final opened = await playerBefore.openRemoteStream(
+        'https://example.com/demo/theme-session.m3u8',
+        title: '主题切换活动会话',
+        allowLan: false,
+      );
+      expect(opened, isTrue);
+      expect(playerBefore.hasActiveMedia, isTrue);
       final generationBefore = playerBefore.playbackGeneration;
 
       await settings.setThemePreset(AppThemePreset.warmPaper);
@@ -841,7 +903,10 @@ void main() {
       await settings.setThemePreset(AppThemePreset.classic);
       await tester.pumpAndSettle();
       app = tester.widget<MaterialApp>(find.byType(MaterialApp));
-      expect(app.darkTheme, AppTheme.dark(preset: AppThemePreset.classic, oledPureBlack: true));
+      expect(
+        app.darkTheme,
+        AppTheme.dark(preset: AppThemePreset.classic, oledPureBlack: true),
+      );
 
       await settings.setOledPureBlack(false);
       await tester.pumpAndSettle();
@@ -850,9 +915,26 @@ void main() {
         isNot(Colors.black),
       );
 
-      final playerAfter = tester.widget<BrowsePage>(browseFinder).playerController;
-      expect(identical(playerBefore, playerAfter), isTrue, reason: '_playerController 实例不得重建');
-      expect(playerAfter.playbackGeneration, generationBefore, reason: '不得重置播放会话代数（不打断播放）');
+      final playerAfter = tester
+          .widget<BrowsePage>(browseFinder)
+          .playerController;
+      expect(
+        identical(playerBefore, playerAfter),
+        isTrue,
+        reason: '_playerController 实例不得重建',
+      );
+      expect(
+        playerAfter.playbackGeneration,
+        generationBefore,
+        reason: '不得重置播放会话代数（不打断播放）',
+      );
+      expect(
+        playerAfter.hasActiveMedia,
+        isTrue,
+        reason: '主题切换不得调用 stop() 清除活动媒体',
+      );
+      expect(playerAfter.currentTitle, '主题切换活动会话');
+      expect(playerAfter.statusText, contains('测试模式'));
     });
 
     test('ThemeData 缓存键区分目标平台字体（Windows Segoe UI / Android Roboto）', () {

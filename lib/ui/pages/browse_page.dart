@@ -117,6 +117,7 @@ class _BrowsePageState extends State<BrowsePage> {
   // 首页分频道横滑货架状态（与主列表独立刷新，受 _shelfSeq 严格防并发串台）。
   Map<BrowseChannel, List<VodSummary>> _channelShelves = const {};
   bool _shelvesLoading = false;
+  bool _shelvesForceRefreshing = false;
   int _shelfSeq = 0;
   String? _shelvesLoadedSourceKey;
 
@@ -365,6 +366,7 @@ class _BrowsePageState extends State<BrowsePage> {
           _loadingMore = false;
           _channelShelves = const {};
           _shelvesLoading = false;
+          _shelvesForceRefreshing = false;
           _shelvesLoadedSourceKey = null;
           _homeTagFilter = null;
           _crossSourceItems = const [];
@@ -389,6 +391,7 @@ class _BrowsePageState extends State<BrowsePage> {
       _loadMoreError = null;
       _shelfSeq += 1;
       _shelvesLoading = false;
+      _shelvesForceRefreshing = false;
       _loadCurrentChannel(
         source: active,
         page: 1,
@@ -630,6 +633,8 @@ class _BrowsePageState extends State<BrowsePage> {
     CategoryChannelDirectory directory, {
     required bool forceRefresh,
   }) {
+    // 已完整缓存不代表进行中的强制刷新已完成；关闭底栏等普通调用不得误杀该代次。
+    if (!forceRefresh && _shelvesForceRefreshing) return;
     final visibleShelves = directory.availableShelves
         .where(
           (g) => !widget.settingsController.isHomeShelfHidden(g.channel.name),
@@ -672,6 +677,7 @@ class _BrowsePageState extends State<BrowsePage> {
     }
 
     final shelfSeq = ++_shelfSeq;
+    if (forceRefresh) _shelvesForceRefreshing = true;
     final prevShelves = _shelvesLoadedSourceKey == cacheKey && !forceRefresh
         ? Map<BrowseChannel, List<VodSummary>>.from(_channelShelves)
         : <BrowseChannel, List<VodSummary>>{};
@@ -679,50 +685,56 @@ class _BrowsePageState extends State<BrowsePage> {
     setState(() => _shelvesLoading = true);
 
     unawaited(() async {
-      final fetched = <BrowseChannel, List<VodSummary>>{...prevShelves};
-      await Future.wait([
-        for (final group in toFetch)
-          () async {
-            final primaryCat = group.subCategories.first;
-            try {
-              final res = await widget.vodService
-                  .fetchPage(
-                    source,
-                    typeId: primaryCat.id,
-                    page: 1,
-                    allowLan: widget.settingsController.allowLanSources,
-                    allowLanProvider: () =>
-                        widget.settingsController.allowLanSources,
-                    forceRefresh: forceRefresh,
-                    timeout: const Duration(seconds: 10),
-                  )
-                  .timeout(const Duration(seconds: 10));
-              if (shelfSeq != _shelfSeq) return;
-              final live = widget.sourceRepository.findById(source.id);
-              if (live == null || live.url != source.url) return;
-              if (res.items.isNotEmpty) {
-                fetched[group.channel] = res.items.take(14).toList();
+      try {
+        final fetched = <BrowseChannel, List<VodSummary>>{...prevShelves};
+        await Future.wait([
+          for (final group in toFetch)
+            () async {
+              final primaryCat = group.subCategories.first;
+              try {
+                final res = await widget.vodService
+                    .fetchPage(
+                      source,
+                      typeId: primaryCat.id,
+                      page: 1,
+                      allowLan: widget.settingsController.allowLanSources,
+                      allowLanProvider: () =>
+                          widget.settingsController.allowLanSources,
+                      forceRefresh: forceRefresh,
+                      timeout: const Duration(seconds: 10),
+                    )
+                    .timeout(const Duration(seconds: 10));
+                if (shelfSeq != _shelfSeq) return;
+                final live = widget.sourceRepository.findById(source.id);
+                if (live == null || live.url != source.url) return;
+                if (res.items.isNotEmpty) {
+                  fetched[group.channel] = res.items.take(14).toList();
+                }
+              } catch (_) {
+                // 单个频道货架失败静默跳过，绝不阻断首页主列表与其它货架。
               }
-            } catch (_) {
-              // 单个频道货架失败静默跳过，绝不阻断首页主列表与其它货架。
-            }
-          }(),
-      ]);
+            }(),
+        ]);
 
-      if (!mounted || shelfSeq != _shelfSeq) return;
-      final live = widget.sourceRepository.findById(source.id);
-      if (live == null || live.url != source.url) {
-        if (_shelvesLoading) {
-          setState(() => _shelvesLoading = false);
+        if (!mounted || shelfSeq != _shelfSeq) return;
+        final live = widget.sourceRepository.findById(source.id);
+        if (live == null || live.url != source.url) {
+          if (_shelvesLoading) {
+            setState(() => _shelvesLoading = false);
+          }
+          return;
         }
-        return;
+        setState(() {
+          _channelShelves = Map<BrowseChannel, List<VodSummary>>.unmodifiable(
+            fetched,
+          );
+          _shelvesLoading = false;
+        });
+      } finally {
+        if (forceRefresh && shelfSeq == _shelfSeq) {
+          _shelvesForceRefreshing = false;
+        }
       }
-      setState(() {
-        _channelShelves = Map<BrowseChannel, List<VodSummary>>.unmodifiable(
-          fetched,
-        );
-        _shelvesLoading = false;
-      });
     }());
   }
 
@@ -803,7 +815,7 @@ class _BrowsePageState extends State<BrowsePage> {
     final latestActive = _activeSource;
     if (latestActive != null && _directory.hasStructuredChannels) {
       _maybeLoadHomeShelves(latestActive, _directory, forceRefresh: false);
-    } else if (_shelvesLoading) {
+    } else if (_shelvesLoading && !_shelvesForceRefreshing) {
       _shelfSeq += 1;
       setState(() => _shelvesLoading = false);
     }
@@ -1055,9 +1067,7 @@ class _BrowsePageState extends State<BrowsePage> {
             ActionChip(
               key: const ValueKey('manage_home_shelves_chip'),
               avatar: const Icon(Icons.view_agenda_outlined, size: 16),
-              label: Text(
-                hiddenCount > 0 ? '频道货架（隐 $hiddenCount）' : '频道货架',
-              ),
+              label: Text(hiddenCount > 0 ? '频道货架（隐 $hiddenCount）' : '频道货架'),
               onPressed: () => unawaited(_openShelfVisibilitySheet(active)),
             ),
           if (tags.isNotEmpty)
@@ -2011,7 +2021,11 @@ class _HeroCarouselState extends State<_HeroCarousel> {
           const SizedBox(width: 12),
           Expanded(
             child: OutlinedButton.icon(
-              style: AppButtons.favorite(theme, selected: isFav, context: context),
+              style: AppButtons.favorite(
+                theme,
+                selected: isFav,
+                context: context,
+              ),
               onPressed: () => widget.onToggleFavorite(featured),
               icon: AnimatedSwitcher(
                 duration: MediaQuery.disableAnimationsOf(context)

@@ -810,7 +810,7 @@ class _SourceEditorDialogState extends State<_SourceEditorDialog> {
                     color:
                         (_quickImportIsWarning
                                 ? const Color(0xFFF59E0B)
-                                : const Color(0xFF22C55E))
+                                : colorScheme.tertiary)
                             .withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(8),
                   ),
@@ -1306,7 +1306,7 @@ class _BatchSubscriptionDialogState extends State<_BatchSubscriptionDialog> {
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.labelSmall?.copyWith(
                                     color: status == SubscriptionProbeStatus.ok
-                                        ? const Color(0xFF22C55E)
+                                        ? colorScheme.tertiary
                                         : status ==
                                               SubscriptionProbeStatus.failed
                                         ? colorScheme.error

@@ -1398,6 +1398,7 @@ class _VodDetailPageState extends State<VodDetailPage> {
   Future<void> _openEpisodes(BuildContext anchor) async {
     final detail = _detail;
     if (detail == null || detail.playSources.isEmpty) return;
+    final openedGen = widget.playerController.playbackGeneration;
     var sheetLineIndex = (_playingLineIndex ?? _selectedLineIndex).clamp(
       0,
       detail.playSources.length - 1,
@@ -1412,145 +1413,154 @@ class _VodDetailPageState extends State<VodDetailPage> {
     final canSwitchSource = (widget.sourceRepository?.sources.length ?? 0) >= 2;
     String? sheetHint;
 
-    final result = await showModalBottomSheet<({String kind, int? line, int? ep})>(
-      context: anchor,
-      useRootNavigator: true,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheet) => StatefulBuilder(
-        builder: (sheetCtx, setSheetState) {
-          final line = detail.playSources[sheetLineIndex];
-          final theme = Theme.of(sheetCtx);
-          final colorScheme = theme.colorScheme;
-          return SafeArea(
-            child: SizedBox(
-              height: MediaQuery.sizeOf(sheetCtx).height * .72,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
+    final result =
+        await showModalBottomSheet<({String kind, int? line, int? ep})>(
+          context: anchor,
+          useRootNavigator: true,
+          isScrollControlled: true,
+          showDragHandle: true,
+          builder: (sheet) => StatefulBuilder(
+            builder: (sheetCtx, setSheetState) {
+              final line = detail.playSources[sheetLineIndex];
+              final theme = Theme.of(sheetCtx);
+              final colorScheme = theme.colorScheme;
+              return SafeArea(
+                child: SizedBox(
+                  height: MediaQuery.sizeOf(sheetCtx).height * .72,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Expanded(
-                          child: Text(
-                            '选集 · ${line.name}（${line.episodes.length}）',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w800,
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '选集 · ${line.name}（${line.episodes.length}）',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
                             ),
-                          ),
+                            if (line.episodes.length > 1)
+                              TextButton.icon(
+                                key: const ValueKey(
+                                  'sheet_episode_reverse_toggle',
+                                ),
+                                onPressed: () {
+                                  setState(
+                                    () => _reverseOrder = !_reverseOrder,
+                                  );
+                                  setSheetState(() {});
+                                },
+                                icon: const Icon(Icons.sort_rounded, size: 17),
+                                label: Text(_reverseOrder ? '倒序' : '正序'),
+                              ),
+                            if (canSwitchSource)
+                              TextButton.icon(
+                                key: const ValueKey('sheet_switch_source_btn'),
+                                onPressed: _switchingSource
+                                    ? null
+                                    : () => Navigator.pop(sheetCtx, (
+                                        kind: 'switch_source',
+                                        line: null,
+                                        ep: null,
+                                      )),
+                                icon: const Icon(
+                                  Icons.swap_horiz_rounded,
+                                  size: 18,
+                                ),
+                                label: const Text('换源'),
+                              ),
+                            IconButton(
+                              tooltip: '关闭选集',
+                              onPressed: () => Navigator.pop(sheetCtx),
+                              icon: const Icon(Icons.close_rounded),
+                            ),
+                          ],
                         ),
-                        if (line.episodes.length > 1)
-                          TextButton.icon(
-                            key: const ValueKey('sheet_episode_reverse_toggle'),
-                            onPressed: () {
-                              setState(() => _reverseOrder = !_reverseOrder);
-                              setSheetState(() {});
-                            },
-                            icon: const Icon(Icons.sort_rounded, size: 17),
-                            label: Text(_reverseOrder ? '倒序' : '正序'),
-                          ),
-                        if (canSwitchSource)
-                          TextButton.icon(
-                            key: const ValueKey('sheet_switch_source_btn'),
-                            onPressed: _switchingSource
-                                ? null
-                                : () => Navigator.pop(sheetCtx, (
-                                    kind: 'switch_source',
-                                    line: null,
-                                    ep: null,
-                                  )),
-                            icon: const Icon(
-                              Icons.swap_horiz_rounded,
-                              size: 18,
+                        if (detail.playSources.length > 1) ...[
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            height: 40,
+                            child: ListView(
+                              primary: false,
+                              scrollDirection: Axis.horizontal,
+                              children: [
+                                for (final i in orderedLineIndices) ...[
+                                  ChoiceChip(
+                                    key: ValueKey('sheet_line_chip_$i'),
+                                    showCheckmark: false,
+                                    label: Text(
+                                      detail.playSources[i].isNonDirectLine
+                                          ? '${detail.playSources[i].name}（非直链）'
+                                          : detail.playSources[i].name,
+                                    ),
+                                    selected: i == sheetLineIndex,
+                                    onSelected: (_) => setSheetState(() {
+                                      sheetLineIndex = i;
+                                      sheetHint =
+                                          detail.playSources[i].isNonDirectLine
+                                          ? '该线路为网页分享线，暂不支持直链播放。'
+                                          : null;
+                                    }),
+                                  ),
+                                  const SizedBox(width: 8),
+                                ],
+                              ],
                             ),
-                            label: const Text('换源'),
                           ),
-                        IconButton(
-                          tooltip: '关闭选集',
-                          onPressed: () => Navigator.pop(sheetCtx),
-                          icon: const Icon(Icons.close_rounded),
+                        ],
+                        if (sheetHint != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            sheetHint!,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colorScheme.error,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        Expanded(
+                          child: _episodeGrid(
+                            sheetLineIndex,
+                            line,
+                            columns: MediaQuery.sizeOf(sheetCtx).width < 360
+                                ? 3
+                                : 4,
+                            scrollable: true,
+                            onSelected: (i) {
+                              final ep = line.episodes[i];
+                              if (!ep.isDirectStream) {
+                                setSheetState(() {
+                                  sheetHint = ep.blockReason ?? '非标准直链，暂不支持播放';
+                                });
+                                return;
+                              }
+                              Navigator.pop(sheetCtx, (
+                                kind: 'episode',
+                                line: sheetLineIndex,
+                                ep: i,
+                              ));
+                            },
+                          ),
                         ),
                       ],
                     ),
-                    if (detail.playSources.length > 1) ...[
-                      const SizedBox(height: 6),
-                      SizedBox(
-                        height: 40,
-                        child: ListView(
-                          primary: false,
-                          scrollDirection: Axis.horizontal,
-                          children: [
-                            for (final i in orderedLineIndices) ...[
-                              ChoiceChip(
-                                key: ValueKey('sheet_line_chip_$i'),
-                                showCheckmark: false,
-                                label: Text(
-                                  detail.playSources[i].isNonDirectLine
-                                      ? '${detail.playSources[i].name}（非直链）'
-                                      : detail.playSources[i].name,
-                                ),
-                                selected: i == sheetLineIndex,
-                                onSelected: (_) => setSheetState(() {
-                                  sheetLineIndex = i;
-                                  sheetHint =
-                                      detail.playSources[i].isNonDirectLine
-                                      ? '该线路为网页分享线，暂不支持直链播放。'
-                                      : null;
-                                }),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ],
-                    if (sheetHint != null) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        sheetHint!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.error,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    Expanded(
-                      child: _episodeGrid(
-                        sheetLineIndex,
-                        line,
-                        columns: MediaQuery.sizeOf(sheetCtx).width < 360
-                            ? 3
-                            : 4,
-                        scrollable: true,
-                        onSelected: (i) {
-                          final ep = line.episodes[i];
-                          if (!ep.isDirectStream) {
-                            setSheetState(() {
-                              sheetHint =
-                                  ep.blockReason ?? '非标准直链，暂不支持播放';
-                            });
-                            return;
-                          }
-                          Navigator.pop(sheetCtx, (
-                            kind: 'episode',
-                            line: sheetLineIndex,
-                            ep: i,
-                          ));
-                        },
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-    if (!mounted || result == null || _detail != detail) return;
+              );
+            },
+          ),
+        );
+    if (!mounted ||
+        result == null ||
+        _detail != detail ||
+        widget.playerController.playbackGeneration != openedGen) {
+      return;
+    }
     if (result.kind == 'switch_source') {
       if (_videoKey.currentState?.isFullscreen() ?? false) {
         await _videoKey.currentState!.exitFullscreen();

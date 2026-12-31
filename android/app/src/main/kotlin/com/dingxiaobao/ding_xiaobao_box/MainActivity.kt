@@ -11,9 +11,13 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -23,6 +27,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private val hashExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val activeHashTasks = ConcurrentHashMap<String, Future<*>>()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -50,27 +55,49 @@ class MainActivity : FlutterActivity() {
 
                 "computeSha256" -> {
                     val rawPath = call.argument<String>("path")
+                    val taskId = call.argument<String>("taskId")?.trim().orEmpty().ifEmpty {
+                        UUID.randomUUID().toString()
+                    }
                     val trusted = resolveTrustedUpdateFile(rawPath, allowPart = true)
                     if (trusted == null || isDestroyed || isFinishing) {
                         result.success(null)
                         return@setMethodCallHandler
                     }
                     try {
-                        hashExecutor.execute {
-                            val digestHex = computeSha256Hex(trusted)
-                            runOnUiThread {
-                                if (isDestroyed || isFinishing) {
-                                    return@runOnUiThread
+                        val futureRef = AtomicReference<Future<*>?>()
+                        val future = hashExecutor.submit {
+                            try {
+                                val digestHex = computeSha256Hex(trusted)
+                                runOnUiThread {
+                                    if (isDestroyed || isFinishing) {
+                                        return@runOnUiThread
+                                    }
+                                    try {
+                                        result.success(digestHex)
+                                    } catch (_: Exception) {
+                                    }
                                 }
-                                try {
-                                    result.success(digestHex)
-                                } catch (_: Exception) {
+                            } finally {
+                                futureRef.get()?.let { running ->
+                                    activeHashTasks.remove(taskId, running)
                                 }
                             }
+                        }
+                        futureRef.set(future)
+                        activeHashTasks[taskId] = future
+                        // 极短任务可能在登记前完成，补一次精准清理避免残留。
+                        if (future.isDone) {
+                            activeHashTasks.remove(taskId, future)
                         }
                     } catch (_: RejectedExecutionException) {
                         result.success(null)
                     }
+                }
+
+                "cancelSha256" -> {
+                    val taskId = call.argument<String>("taskId")?.trim().orEmpty()
+                    val future = if (taskId.isEmpty()) null else activeHashTasks[taskId]
+                    result.success(future?.cancel(true) ?: false)
                 }
 
                 "installApk" -> {
@@ -105,6 +132,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        activeHashTasks.values.forEach { it.cancel(true) }
+        activeHashTasks.clear()
         hashExecutor.shutdownNow()
         super.onDestroy()
     }

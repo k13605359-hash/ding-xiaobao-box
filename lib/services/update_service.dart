@@ -138,10 +138,11 @@ class UpdateService extends ChangeNotifier {
     this.apiUrl = AppMeta.latestReleaseApiUrl,
     DateTime Function()? clock,
     String? preferredAssetSuffixOverride,
-  })  : _httpClient = httpClient ?? SafeHttpClient(),
-        _installer = installer ?? UpdateInstaller(),
-        _clock = clock ?? DateTime.now,
-        _preferredAssetSuffixOverride = preferredAssetSuffixOverride;
+  }) : _httpClient = httpClient ?? SafeHttpClient(),
+       _usesInjectedHttpClient = httpClient != null,
+       _installer = installer ?? UpdateInstaller(),
+       _clock = clock ?? DateTime.now,
+       _preferredAssetSuffixOverride = preferredAssetSuffixOverride;
 
   static const Duration autoCheckCooldown = Duration(hours: 12);
   static const Duration requestTimeout = Duration(seconds: 8);
@@ -152,6 +153,7 @@ class UpdateService extends ChangeNotifier {
   );
 
   final SafeHttpClient _httpClient;
+  final bool _usesInjectedHttpClient;
   final UpdateInstaller _installer;
   final String currentVersion;
   final String apiUrl;
@@ -160,6 +162,7 @@ class UpdateService extends ChangeNotifier {
 
   bool _checking = false;
   bool _installing = false;
+  bool _hasAuthoritativeUpdateCheck = false;
   bool _disposed = false;
   int _downloadGeneration = 0;
   Future<void>? _activeTaskFuture;
@@ -180,8 +183,9 @@ class UpdateService extends ChangeNotifier {
   /// Windows 当前程序目录是否不可写（将回退到用户默认目录安装），结果在单次运行期内缓存避免高频磁盘探测。
   bool get windowsInstallDirReadOnly {
     if (_installer.currentPlatform != UpdatePlatform.windows) return false;
-    return _cachedWindowsDirReadOnly ??=
-        _installer.resolveWindowsInstallTarget().fallbackToUserDir;
+    return _cachedWindowsDirReadOnly ??= _installer
+        .resolveWindowsInstallTarget()
+        .fallbackToUserDir;
   }
 
   /// 当前设备与该发行版本是否满足应用内一键下载安装条件。
@@ -325,6 +329,61 @@ class UpdateService extends ChangeNotifier {
     return trimmed;
   }
 
+  /// 更新元数据仅允许官方 GitHub API HTTPS 地址，拒绝明文、内网、凭据与路径穿越。
+  static String? sanitizeGithubApiUrl(String? rawUrl) {
+    final trimmed = (rawUrl ?? '').trim();
+    if (trimmed.isEmpty ||
+        trimmed.contains('..') ||
+        trimmed.toLowerCase().contains('%2e')) {
+      return null;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host.toLowerCase() != 'api.github.com' ||
+        uri.userInfo.isNotEmpty ||
+        (uri.hasPort && uri.port != 443) ||
+        uri.hasFragment ||
+        uri.pathSegments.any((seg) => seg == '.' || seg == '..')) {
+      return null;
+    }
+    return uri.toString();
+  }
+
+  static String? _normalizedReleaseSha256(UpdateReleaseInfo release) {
+    final raw = release.recommendedAssetSha256?.trim().toLowerCase();
+    return UpdateInstaller.isValidSha256Hex(raw) ? raw : null;
+  }
+
+  static bool _sameReleaseTarget(UpdateReleaseInfo a, UpdateReleaseInfo b) {
+    if (a.version != b.version ||
+        a.recommendedAssetName != b.recommendedAssetName) {
+      return false;
+    }
+    final aSha = _normalizedReleaseSha256(a);
+    final bSha = _normalizedReleaseSha256(b);
+    return aSha == null || bSha == null || aSha == bSha;
+  }
+
+  bool _packageMatchesRelease(
+    VerifiedUpdatePackage pkg,
+    UpdateReleaseInfo release,
+  ) {
+    if (pkg.platform != _installer.currentPlatform ||
+        pkg.version != release.version ||
+        pkg.fileName != release.recommendedAssetName) {
+      return false;
+    }
+    final expectedSha = _normalizedReleaseSha256(release);
+    return expectedSha == null ||
+        pkg.sha256.trim().toLowerCase() == expectedSha;
+  }
+
+  bool _packageMatchesAvailableUpdate(VerifiedUpdatePackage pkg) {
+    final current = _availableUpdate;
+    return current != null && _packageMatchesRelease(pkg, current);
+  }
+
   /// 在桌面端安全打开经严格正则校验的官方 GitHub Release 页面（不经过 Shell）；移动端返回 false 由调用方复制链接。
   static Future<bool> openReleasePageInBrowser(String rawUrl) async {
     final safeUrl = sanitizeReleasePageUrl(rawUrl);
@@ -397,22 +456,19 @@ class UpdateService extends ChangeNotifier {
     _safeNotify();
 
     try {
-      final response = await _httpClient.getText(
-        apiUrl,
-        allowLan: false,
-        timeout: requestTimeout,
-        headers: const {
-          'Accept': 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-        },
-      );
+      final safeApiUrl = sanitizeGithubApiUrl(apiUrl);
+      if (safeApiUrl == null) {
+        throw SafeHttpException('更新接口仅允许官方 GitHub API HTTPS 地址。');
+      }
+      final responseBody = await _fetchReleaseMetadata(safeApiUrl);
 
-      final parsed = _parseLatestRelease(response.body);
+      final parsed = _parseLatestRelease(responseBody);
       if (settings != null) {
         await settings.setLastUpdateCheckMs(now.millisecondsSinceEpoch);
       }
 
       if (parsed == null) {
+        _hasAuthoritativeUpdateCheck = true;
         _availableUpdate = null;
         _invalidateStalePackageIfIdle(null);
         _lastStatusMessage = '当前已是最新版本（v$currentVersion）。';
@@ -424,8 +480,9 @@ class UpdateService extends ChangeNotifier {
       }
 
       if (compareVersions(parsed.version, currentVersion) > 0) {
+        _hasAuthoritativeUpdateCheck = true;
         _availableUpdate = parsed;
-        _invalidateStalePackageIfIdle(parsed.version);
+        _invalidateStalePackageIfIdle(parsed);
         _lastStatusMessage = '发现新版本 v${parsed.version}（当前 v$currentVersion）。';
         final ignored = settings?.ignoredUpdateVersion ?? '';
         final shouldPrompt = manual || ignored != parsed.version;
@@ -438,6 +495,7 @@ class UpdateService extends ChangeNotifier {
         );
       }
 
+      _hasAuthoritativeUpdateCheck = true;
       _availableUpdate = null;
       _invalidateStalePackageIfIdle(null);
       _lastStatusMessage = '当前已是最新版本（v$currentVersion）。';
@@ -451,8 +509,7 @@ class UpdateService extends ChangeNotifier {
         if (!manual && settings != null) {
           await settings.setLastUpdateCheckMs(now.millisecondsSinceEpoch);
         }
-        _lastStatusMessage =
-            '未检测到公开新版本（若仓库仍为私有或尚未公开正式版，设为公开后即可自动接收更新）。';
+        _lastStatusMessage = '未检测到公开新版本（若仓库仍为私有或尚未公开正式版，设为公开后即可自动接收更新）。';
         return UpdateCheckResult(
           status: UpdateCheckStatus.privateOrUnavailable,
           currentVersion: currentVersion,
@@ -485,6 +542,35 @@ class UpdateService extends ChangeNotifier {
     }
   }
 
+  Future<String> _fetchReleaseMetadata(String safeApiUrl) async {
+    const headers = <String, String>{
+      'Accept': 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (_usesInjectedHttpClient) {
+      // 保留既有 SafeHttpClient 注入测试路径；生产默认走下述严格专用通道。
+      final response = await _httpClient.getText(
+        safeApiUrl,
+        allowLan: false,
+        timeout: requestTimeout,
+        headers: headers,
+      );
+      return response.body;
+    }
+    try {
+      return await _installer.downloadTrustedText(
+        safeApiUrl,
+        cancelToken: UpdateCancelToken(),
+        maxBytes: 256 * 1024,
+        timeout: requestTimeout,
+        headers: headers,
+        extraAllowedHosts: const {'api.github.com'},
+      );
+    } on UpdateInstallException catch (e) {
+      throw SafeHttpException(e.message, statusCode: e.statusCode);
+    }
+  }
+
   /// 一键应用内下载 → 官方 SHA-256 强制核验 → 自动启动安装（Windows 静默覆盖重启 / Android 调起系统安装器）。
   Future<bool> startInAppUpdate({
     UpdateReleaseInfo? release,
@@ -505,13 +591,17 @@ class UpdateService extends ChangeNotifier {
       return false;
     }
 
-    // 若同版本已校验安装包仍在本地就绪且无旧任务收尾，直接进入安装避免重复下载。
+    // 测试及兼容调用可显式传入目标；一旦完成过权威重查，则绝不恢复已撤回的旧目标。
+    if (release != null && !_hasAuthoritativeUpdateCheck) {
+      _availableUpdate = release;
+    }
+
+    // 若同一有效目标已校验安装包仍在本地就绪且无旧任务收尾，直接进入安装避免重复下载。
     final existing = _verifiedPackage;
     if (_activeTaskFuture == null &&
         existing != null &&
-        existing.version == target.version &&
-        existing.fileName == target.recommendedAssetName &&
-        existing.platform == _installer.currentPlatform) {
+        _packageMatchesRelease(existing, target) &&
+        _packageMatchesAvailableUpdate(existing)) {
       return installReadyUpdate(onBeforeAppExit: onBeforeAppExit);
     }
 
@@ -551,8 +641,7 @@ class UpdateService extends ChangeNotifier {
           UpdateInstallState(
             stage: UpdateInstallStage.failed,
             targetVersion: target.version,
-            errorMessage:
-                '未获取到官方 SHA-256 校验值，出于安全已中止自动安装，请前往官方发布页核验下载。',
+            errorMessage: '未获取到官方 SHA-256 校验值，出于安全已中止自动安装，请前往官方发布页核验下载。',
           ),
         );
         return false;
@@ -602,9 +691,12 @@ class UpdateService extends ChangeNotifier {
         return false;
       }
 
-      // 若下载期间已检测到更新的发行版本，中止自动安装旧包，交由用户改下最新版（P1-2）。
-      if (_availableUpdate != null &&
-          _availableUpdate!.version != target.version) {
+      // 下载完成后同时复核版本、文件名与摘要；撤回、换包或同版本改摘要均不得安装。
+      final available = _availableUpdate;
+      if (available == null ||
+          !_sameReleaseTarget(available, target) ||
+          !_packageMatchesRelease(verified, target) ||
+          !_packageMatchesRelease(verified, available)) {
         _verifiedPackage = null;
         _setInstallState(UpdateInstallState.idle);
         return false;
@@ -673,6 +765,11 @@ class UpdateService extends ChangeNotifier {
     if (_disposed || _installing) return false;
     final pkg = _verifiedPackage;
     if (pkg == null) return false;
+    if (!_packageMatchesAvailableUpdate(pkg)) {
+      _verifiedPackage = null;
+      _setInstallState(UpdateInstallState.idle);
+      return false;
+    }
 
     _installing = true;
     _setInstallState(
@@ -692,6 +789,7 @@ class UpdateService extends ChangeNotifier {
       final result = await _installer.installVerifiedPackage(
         pkg,
         onBeforeAppExit: onBeforeAppExit,
+        beforeLaunchCheck: () => _packageMatchesAvailableUpdate(pkg),
       );
       if (_disposed) return result == UpdateLaunchResult.launched;
 
@@ -738,6 +836,11 @@ class UpdateService extends ChangeNotifier {
       return true;
     } on UpdateInstallException catch (e) {
       if (_disposed) return false;
+      if (e.staleTarget) {
+        _verifiedPackage = null;
+        _setInstallState(UpdateInstallState.idle);
+        return false;
+      }
       if (e.message.contains('复验失败')) {
         _verifiedPackage = null;
       }
@@ -828,10 +931,11 @@ class UpdateService extends ChangeNotifier {
     }
   }
 
-  void _invalidateStalePackageIfIdle(String? latestVersion) {
+  void _invalidateStalePackageIfIdle(UpdateReleaseInfo? latest) {
     if (_installState.isBusy || _installing) return;
-    if (_verifiedPackage != null &&
-        (latestVersion == null || _verifiedPackage!.version != latestVersion)) {
+    final pkg = _verifiedPackage;
+    if (pkg != null &&
+        (latest == null || !_packageMatchesRelease(pkg, latest))) {
       _verifiedPackage = null;
       _installState = UpdateInstallState.idle;
     }
@@ -880,8 +984,9 @@ class UpdateService extends ChangeNotifier {
       notes = '${notes.substring(0, maxNotesLength)}…';
     }
     final pageUrl = sanitizeReleasePageUrl(map['html_url']?.toString());
-    final publishedAt =
-        DateTime.tryParse(map['published_at']?.toString() ?? '');
+    final publishedAt = DateTime.tryParse(
+      map['published_at']?.toString() ?? '',
+    );
 
     String? assetName;
     String? assetUrl;
@@ -895,8 +1000,9 @@ class UpdateService extends ChangeNotifier {
         if (entry is! Map) continue;
         final name = entry['name']?.toString().trim() ?? '';
         final lower = name.toLowerCase();
-        final url =
-            sanitizeAssetDownloadUrl(entry['browser_download_url']?.toString());
+        final url = sanitizeAssetDownloadUrl(
+          entry['browser_download_url']?.toString(),
+        );
         if (name.isEmpty || url == null) continue;
 
         if (lower == 'sha256sums.txt') {

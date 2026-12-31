@@ -103,9 +103,9 @@ class _UpdateDialogState extends State<UpdateDialog>
   }) async {
     await Clipboard.setData(ClipboardData(text: url));
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已复制官方下载页链接，请打开浏览器粘贴下载。')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('已复制官方下载页链接，请打开浏览器粘贴下载。')));
     if (closeDialog) {
       Navigator.of(context).pop();
     }
@@ -130,9 +130,7 @@ class _UpdateDialogState extends State<UpdateDialog>
     final opened = await service.openAndroidInstallPermissionSettings();
     if (!context.mounted || opened) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('无法直接打开系统权限页，请在系统设置 → 应用管理中手动开启「安装未知应用」。'),
-      ),
+      const SnackBar(content: Text('无法直接打开系统权限页，请在系统设置 → 应用管理中手动开启「安装未知应用」。')),
     );
   }
 
@@ -146,24 +144,40 @@ class _UpdateDialogState extends State<UpdateDialog>
       settings: widget.settingsController,
     );
     if (!context.mounted) return;
-    if (res.status == UpdateCheckStatus.updateAvailable &&
-        res.release != null &&
-        res.release!.version != widget.release.version) {
+    if (res.status == UpdateCheckStatus.upToDate) {
+      final messenger = ScaffoldMessenger.of(context);
       Navigator.of(context).pop();
-      await UpdateDialog.show(
-        context,
-        currentVersion: res.currentVersion,
-        release: res.release!,
-        settingsController: widget.settingsController,
-        updateService: service,
-        onBeforeAppExit: widget.onBeforeAppExit,
-      );
+      messenger.showSnackBar(const SnackBar(content: Text('当前已是最新版本')));
       return;
     }
+    if (res.status == UpdateCheckStatus.updateAvailable &&
+        res.release != null) {
+      final latest = res.release!;
+      String? normalizedSha(UpdateReleaseInfo release) =>
+          release.recommendedAssetSha256?.trim().toLowerCase();
+      final changed =
+          latest.version != widget.release.version ||
+          latest.recommendedAssetName != widget.release.recommendedAssetName ||
+          latest.recommendedAssetUrl != widget.release.recommendedAssetUrl ||
+          normalizedSha(latest) != normalizedSha(widget.release) ||
+          latest.checksumAssetUrl != widget.release.checksumAssetUrl;
+      if (changed) {
+        Navigator.of(context).pop();
+        await UpdateDialog.show(
+          context,
+          currentVersion: res.currentVersion,
+          release: latest,
+          settingsController: widget.settingsController,
+          updateService: service,
+          onBeforeAppExit: widget.onBeforeAppExit,
+        );
+        return;
+      }
+    }
     if (res.message.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(res.message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(res.message)));
     }
   }
 
@@ -383,8 +397,7 @@ class _UpdateDialogState extends State<UpdateDialog>
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                state.message ??
-                    '请先在系统设置中开启「允许安装未知应用」，开启后返回会自动继续或点击「继续安装」。',
+                state.message ?? '请先在系统设置中开启「允许安装未知应用」，开启后返回会自动继续或点击「继续安装」。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colorScheme.onTertiaryContainer,
                 ),
@@ -664,8 +677,7 @@ class _UpdateDialogState extends State<UpdateDialog>
             rawState.targetVersion == widget.release.version)
         ? rawState
         : UpdateInstallState.idle;
-    final showReadOnlyDirHint =
-        canInApp && (service.windowsInstallDirReadOnly);
+    final showReadOnlyDirHint = canInApp && (service.windowsInstallDirReadOnly);
 
     return AlertDialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
@@ -694,8 +706,9 @@ class _UpdateDialogState extends State<UpdateDialog>
                   ),
                   const Icon(Icons.arrow_forward_rounded, size: 16),
                   Chip(
-                    backgroundColor:
-                        colorScheme.primary.withValues(alpha: 0.16),
+                    backgroundColor: colorScheme.primary.withValues(
+                      alpha: 0.16,
+                    ),
                     label: Text(
                       '最新 v${widget.release.version}',
                       style: TextStyle(

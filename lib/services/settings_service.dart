@@ -77,7 +77,7 @@ enum SubtitleBgOpacityPreset {
 /// 应用级设置控制器：安全开关、激活源、主题（默认跟随系统）、播放偏好及软件自身名称/图标自定义。
 class AppSettingsController extends ChangeNotifier {
   AppSettingsController({Directory? iconStorageDirOverride})
-      : _iconStorageDirOverride = iconStorageDirOverride;
+    : _iconStorageDirOverride = iconStorageDirOverride;
 
   static const List<double> supportedSpeeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
   static const int maxCustomNameLength = 24;
@@ -159,8 +159,9 @@ class AppSettingsController extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     _allowLanSources = prefs.getBool(AppMeta.allowLanPrefsKey) ?? false;
     final savedActive = prefs.getString(AppMeta.activeSourcePrefsKey);
-    _activeSourceId =
-        (savedActive != null && savedActive.isNotEmpty) ? savedActive : null;
+    _activeSourceId = (savedActive != null && savedActive.isNotEmpty)
+        ? savedActive
+        : null;
     _themeMode = parseThemeMode(prefs.getString(AppMeta.themeModePrefsKey));
     _themePreset = AppThemePreset.parse(
       prefs.getString(AppMeta.themePresetPrefsKey),
@@ -168,10 +169,12 @@ class AppSettingsController extends ChangeNotifier {
     _oledPureBlack = prefs.getBool(AppMeta.oledPureBlackPrefsKey) ?? false;
     _autoPlayNext = prefs.getBool(AppMeta.autoPlayNextPrefsKey) ?? true;
     _resumePlayback = prefs.getBool(AppMeta.resumePlaybackPrefsKey) ?? true;
-    _playbackSpeed =
-        normalizeSpeed(prefs.getDouble(AppMeta.playbackSpeedPrefsKey) ?? 1.0);
-    _customAppName =
-        _sanitizeCustomName(prefs.getString(AppMeta.customAppNamePrefsKey));
+    _playbackSpeed = normalizeSpeed(
+      prefs.getDouble(AppMeta.playbackSpeedPrefsKey) ?? 1.0,
+    );
+    _customAppName = _sanitizeCustomName(
+      prefs.getString(AppMeta.customAppNamePrefsKey),
+    );
     _autoCheckUpdate = prefs.getBool(AppMeta.autoCheckUpdatePrefsKey) ?? true;
     _ignoredUpdateVersion =
         (prefs.getString(AppMeta.ignoredUpdateVersionPrefsKey) ?? '').trim();
@@ -245,9 +248,7 @@ class AppSettingsController extends ChangeNotifier {
   }
 
   static String _sanitizeCustomName(String? raw) {
-    final clean = (raw ?? '')
-        .replaceAll(RegExp(r'[\r\n\0]'), ' ')
-        .trim();
+    final clean = (raw ?? '').replaceAll(RegExp(r'[\r\n\0]'), ' ').trim();
     if (clean.isEmpty) return '';
     // 按可见字形簇截取，避免 23 汉字 + 1 表情时截断 UTF-16 代理项。
     final chars = clean.characters;
@@ -577,10 +578,7 @@ class AppSettingsController extends ChangeNotifier {
     _subtitleBgOpacityPreset = preset;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      AppMeta.subtitleBgOpacityPresetPrefsKey,
-      preset.name,
-    );
+    await prefs.setString(AppMeta.subtitleBgOpacityPresetPrefsKey, preset.name);
   }
 
   Future<void> setCompatibleDecodeMode(bool enabled) async {
@@ -659,24 +657,23 @@ class AppSettingsController extends ChangeNotifier {
 
   /// 备份导出：包含体验偏好与自定义软件名；安全开关与本机图标路径刻意不导出。
   Map<String, dynamic> toBackupJson() => {
-        'themeMode': _themeMode.name,
-        'themePreset': _themePreset.name,
-        'oledPureBlack': _oledPureBlack,
-        'autoPlayNext': _autoPlayNext,
-        'resumePlayback': _resumePlayback,
-        'playbackSpeed': _playbackSpeed,
-        'subtitleFontSize': _subtitleFontSize,
-        'subtitleColorPreset': _subtitleColorPreset.name,
-        'subtitleShadowEnabled': _subtitleShadowEnabled,
-        'subtitleBgOpacityPreset': _subtitleBgOpacityPreset.name,
-        'compatibleDecodeMode': _compatibleDecodeMode,
-        'touchGesturesEnabled': _touchGesturesEnabled,
-        'autoCheckUpdate': _autoCheckUpdate,
-        if (_hiddenHomeShelves.isNotEmpty)
-          'hiddenHomeShelves': _hiddenHomeShelves.toList()..sort(),
-        if (_sidebarCollapsed) 'sidebarCollapsed': _sidebarCollapsed,
-        if (_customAppName.isNotEmpty) 'customAppName': _customAppName,
-      };
+    'themeMode': _themeMode.name,
+    'themePreset': _themePreset.name,
+    'oledPureBlack': _oledPureBlack,
+    'autoPlayNext': _autoPlayNext,
+    'resumePlayback': _resumePlayback,
+    'playbackSpeed': _playbackSpeed,
+    'subtitleFontSize': _subtitleFontSize,
+    'subtitleColorPreset': _subtitleColorPreset.name,
+    'subtitleShadowEnabled': _subtitleShadowEnabled,
+    'subtitleBgOpacityPreset': _subtitleBgOpacityPreset.name,
+    'compatibleDecodeMode': _compatibleDecodeMode,
+    'touchGesturesEnabled': _touchGesturesEnabled,
+    'autoCheckUpdate': _autoCheckUpdate,
+    'hiddenHomeShelves': _hiddenHomeShelves.toList()..sort(),
+    'sidebarCollapsed': _sidebarCollapsed,
+    if (_customAppName.isNotEmpty) 'customAppName': _customAppName,
+  };
 
   Future<void> applyBackupJson(Map<String, dynamic> json) async {
     final theme = json['themeMode'];

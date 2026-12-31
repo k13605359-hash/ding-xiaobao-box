@@ -79,11 +79,23 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           python3 - <<'PY'
-          import base64, os, pathlib
+          import base64, os, pathlib, sys
           b64 = os.environ.get("ANDROID_KEYSTORE_BASE64", "").strip()
           sp = os.environ.get("ANDROID_KEYSTORE_PASSWORD", "")
           alias = os.environ.get("ANDROID_KEY_ALIAS", "").strip()
           kp = os.environ.get("ANDROID_KEY_PASSWORD", "")
+          is_formal_tag = os.environ.get("GITHUB_REF", "").startswith("refs/tags/v")
+          if is_formal_tag and not (b64 and sp and alias and kp):
+              missing = [
+                  name for name, value in {
+                      "ANDROID_KEYSTORE_BASE64": b64,
+                      "ANDROID_KEYSTORE_PASSWORD": sp,
+                      "ANDROID_KEY_ALIAS": alias,
+                      "ANDROID_KEY_PASSWORD": kp,
+                  }.items() if not value
+              ]
+              print("ERROR: 正式 Tag 构建必须配置完整 Android 发行签名 Secrets / Formal tag builds require all signing Secrets: " + ", ".join(missing))
+              sys.exit(1)
           if b64 and sp and alias and kp:
               pathlib.Path("android/upload-keystore.jks").write_bytes(base64.b64decode(b64))
               def esc_prop(s: str) -> str:
@@ -125,6 +137,58 @@ jobs:
           cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk dist/android/DingXiaoBaoBox-v1.2.1-android-armeabi-v7a.apk
           cp build/app/outputs/flutter-apk/app-x86_64-release.apk dist/android/DingXiaoBaoBox-v1.2.1-android-x86_64.apk
           ls -lh dist/android
+
+      - name: Verify formal APK signatures
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, sys
+          expected = {
+              "DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk",
+              "DingXiaoBaoBox-v1.2.1-android-armeabi-v7a.apk",
+              "DingXiaoBaoBox-v1.2.1-android-x86_64.apk",
+          }
+          apks = sorted(pathlib.Path("dist/android").glob("*.apk"))
+          if {p.name for p in apks} != expected:
+              print("ERROR: formal tag requires exactly the three architecture APKs.", file=sys.stderr)
+              sys.exit(1)
+          sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+          if not sdk:
+              print("ERROR: Android SDK path is unavailable for apksigner verification.", file=sys.stderr)
+              sys.exit(1)
+          candidates = sorted(
+              (pathlib.Path(sdk) / "build-tools").glob("*/apksigner"),
+              key=lambda p: [int(x) if x.isdigit() else x for x in re.split(r"[.-]", p.parent.name)],
+          )
+          if not candidates:
+              print("ERROR: apksigner was not found in Android SDK build-tools.", file=sys.stderr)
+              sys.exit(1)
+          apksigner = str(candidates[-1])
+          fingerprints = []
+          for apk in apks:
+              proc = subprocess.run(
+                  [apksigner, "verify", "--print-certs", str(apk)],
+                  text=True, capture_output=True,
+              )
+              output = proc.stdout + proc.stderr
+              if proc.returncode != 0:
+                  print(output, file=sys.stderr)
+                  sys.exit(proc.returncode)
+              digest = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)", output)
+              dn = re.search(r"Signer #1 certificate DN:\s*(.+)", output)
+              if not digest or not dn:
+                  print(f"ERROR: unable to read signer certificate for {apk.name}.\n{output}", file=sys.stderr)
+                  sys.exit(1)
+              if "cn=android debug" in dn.group(1).strip().lower():
+                  print(f"ERROR: {apk.name} uses the Android Debug issuer.", file=sys.stderr)
+                  sys.exit(1)
+              fingerprints.append(digest.group(1).lower())
+              print(f"{apk.name}: SHA-256 {digest.group(1).lower()} | {dn.group(1).strip()}")
+          if len(set(fingerprints)) != 1:
+              print("ERROR: APK SHA-256 signing fingerprints differ across architectures.", file=sys.stderr)
+              sys.exit(1)
+          print("Formal APK signature verification passed for all three architectures.")
+          PY
 
       - name: Upload Android APKs
         uses: actions/upload-artifact@v4
@@ -209,6 +273,11 @@ jobs:
         with:
           name: DingXiaoBaoBox-Windows-x64
           path: release-assets
+
+      - name: Generate official SHA256SUMS.txt
+        run: |
+          (cd release-assets && sha256sum DingXiaoBaoBox-* > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
