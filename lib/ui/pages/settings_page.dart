@@ -16,6 +16,7 @@ import '../../services/backup_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/update_service.dart';
 import '../../services/webdav_service.dart';
+import '../theme/app_theme.dart';
 import '../widgets/app_brand_logo.dart';
 import '../widgets/brand_customize_dialog.dart';
 import '../widgets/cinema_widgets.dart';
@@ -25,7 +26,7 @@ import '../widgets/update_dialog.dart';
 
 /// 播放设置、备份与关于页（由「我」入口打开）：
 /// - 软件名称与图标自定义
-/// - 外观主题（默认跟随系统 / 白天 / 夜晚）
+/// - 外观主题（墨夜影院 / 暖纸书房 / 经典青蓝 + 跟随系统 / 白天 / 夜晚 + OLED 纯黑）
 /// - 播放体验（断点续播 / 自动连播 / 默认倍速）
 /// - 单文件 JSON 备份导入导出（支持官方 file_selector 一键选文件）
 /// - 安全防线、快捷键说明与开源合规免责声明
@@ -424,7 +425,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 14),
 
-                    // 2. 外观与昼夜跟随系统
+                    // 2. 外观主题（主题风格 + 深浅模式 + OLED 纯黑）
                     Card(
                       child: Padding(
                         padding: const EdgeInsets.all(18),
@@ -437,42 +438,101 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '默认跟随系统自动切换白天/夜晚；播放画布在白天模式下仍保持影院级暗黑背景。',
+                              '三套精调配色自由搭配深浅模式；播放画布在白天模式下仍保持影院级暗黑背景。',
                               style: theme.textTheme.bodySmall?.copyWith(
                                 color: colorScheme.onSurfaceVariant,
                               ),
                             ),
-                            const SizedBox(height: 12),
-                            SegmentedButton<ThemeMode>(
-                              segments: const [
-                                ButtonSegment(
-                                  value: ThemeMode.system,
-                                  icon: Icon(
-                                    Icons.brightness_auto_outlined,
-                                    size: 18,
+                            const SizedBox(height: 14),
+                            Text('主题风格', style: theme.textTheme.titleSmall),
+                            const SizedBox(height: 8),
+                            LayoutBuilder(
+                              builder: (context, constraints) {
+                                final maxW = constraints.maxWidth;
+                                final double itemWidth;
+                                if (maxW >= 560) {
+                                  itemWidth = (maxW - 20) / 3;
+                                } else if (maxW >= 220) {
+                                  itemWidth = (maxW - 10) / 2;
+                                } else {
+                                  itemWidth = maxW;
+                                }
+                                return Wrap(
+                                  spacing: 10,
+                                  runSpacing: 10,
+                                  children: [
+                                    for (final preset
+                                        in AppThemePreset.values)
+                                      _ThemePresetOptionCard(
+                                        key: ValueKey(
+                                          'theme_preset_${preset.name}',
+                                        ),
+                                        preset: preset,
+                                        selected:
+                                            settings.themePreset == preset,
+                                        width: itemWidth,
+                                        onTap: () => settings.setThemePreset(
+                                          preset,
+                                        ),
+                                      ),
+                                  ],
+                                );
+                              },
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              settings.themePreset.description,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Text('深浅模式', style: theme.textTheme.titleSmall),
+                            const SizedBox(height: 8),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: SegmentedButton<ThemeMode>(
+                                segments: const [
+                                  ButtonSegment(
+                                    value: ThemeMode.system,
+                                    icon: Icon(
+                                      Icons.brightness_auto_outlined,
+                                      size: 18,
+                                    ),
+                                    label: Text('跟随系统'),
                                   ),
-                                  label: Text('跟随系统'),
-                                ),
-                                ButtonSegment(
-                                  value: ThemeMode.light,
-                                  icon: Icon(
-                                    Icons.light_mode_outlined,
-                                    size: 18,
+                                  ButtonSegment(
+                                    value: ThemeMode.light,
+                                    icon: Icon(
+                                      Icons.light_mode_outlined,
+                                      size: 18,
+                                    ),
+                                    label: Text('白天'),
                                   ),
-                                  label: Text('白天'),
-                                ),
-                                ButtonSegment(
-                                  value: ThemeMode.dark,
-                                  icon: Icon(
-                                    Icons.dark_mode_outlined,
-                                    size: 18,
+                                  ButtonSegment(
+                                    value: ThemeMode.dark,
+                                    icon: Icon(
+                                      Icons.dark_mode_outlined,
+                                      size: 18,
+                                    ),
+                                    label: Text('夜晚'),
                                   ),
-                                  label: Text('夜晚'),
-                                ),
-                              ],
-                              selected: {settings.themeMode},
-                              onSelectionChanged: (sel) =>
-                                  settings.setThemeMode(sel.first),
+                                ],
+                                selected: {settings.themeMode},
+                                onSelectionChanged: (sel) =>
+                                    settings.setThemeMode(sel.first),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            SwitchListTile(
+                              key: const ValueKey('settings_oled_pure_black'),
+                              contentPadding: EdgeInsets.zero,
+                              value: settings.oledPureBlack,
+                              onChanged: settings.setOledPureBlack,
+                              title: const Text('OLED 纯黑背景'),
+                              subtitle: const Text(
+                                '仅在深色模式下将浏览背景设为纯黑（卡片保持层次灰），浅色模式不受影响',
+                              ),
                             ),
                           ],
                         ),
@@ -1261,6 +1321,122 @@ class _InfoRow extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _ThemePresetOptionCard extends StatelessWidget {
+  const _ThemePresetOptionCard({
+    super.key,
+    required this.preset,
+    required this.selected,
+    required this.width,
+    required this.onTap,
+  });
+
+  final AppThemePreset preset;
+  final bool selected;
+  final double width;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final c = theme.colorScheme;
+    final darkPreview = AppTheme.dark(preset: preset).colorScheme;
+    final lightPreview = AppTheme.light(preset: preset).colorScheme;
+    final foreground = selected ? c.onPrimaryContainer : c.onSurface;
+
+    return Semantics(
+      label: preset.label,
+      button: true,
+      selected: selected,
+      child: SizedBox(
+        width: width,
+        child: Material(
+          color: selected ? c.primaryContainer : c.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 84),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: selected ? c.primary : c.outlineVariant,
+                  width: selected ? 1.8 : 1,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 42,
+                        height: 24,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: c.outlineVariant),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(5),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: ColoredBox(
+                                      color: darkPreview.surface,
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: ColoredBox(
+                                      color: lightPreview.surface,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              Align(
+                                alignment: Alignment.bottomCenter,
+                                child: ColoredBox(
+                                  color: darkPreview.primary,
+                                  child: SizedBox(height: 6, width: 42),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const Spacer(),
+                      if (selected)
+                        Icon(
+                          Icons.check_circle_rounded,
+                          size: 18,
+                          color: foreground,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    preset.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                      color: foreground,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

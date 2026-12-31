@@ -80,10 +80,6 @@ class PlayerViewport extends StatefulWidget {
 
 class _PlayerViewportState extends State<PlayerViewport> {
   static const double _singleRowWidth = 592;
-  static const Color _theaterBarBg = Color(0xFF0B111B);
-  static const Color _theaterBorder = Color(0xFF1F2B3D);
-  static const Color _primeAccent = AppTheme.primeCyan;
-  static const Color _osdBrightText = Color(0xFFF3F6FA);
 
   // media_kit 全屏是另一条路由。普通/全屏共用状态，通过 controls 构建同一套画面控件。
   final _surface = ValueNotifier<int>(0);
@@ -1050,7 +1046,8 @@ class _PlayerViewportState extends State<PlayerViewport> {
     };
   }
 
-  Widget _speedButton() {
+  Widget _speedButton(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
     final currentSpeed = widget.playerController.rate;
     return PopupMenuButton<double>(
       tooltip: '播放倍速（快捷键 [ / ]）',
@@ -1078,10 +1075,15 @@ class _PlayerViewportState extends State<PlayerViewport> {
             decoration: ShapeDecoration(
               color: currentSpeed == 1
                   ? Colors.white10
-                  : const Color(0xE0104056),
+                  : Color.alphaBlend(
+                      tokens.playerAccent.withValues(alpha: .24),
+                      tokens.playerSurface,
+                    ),
               shape: StadiumBorder(
                 side: BorderSide(
-                  color: currentSpeed == 1 ? Colors.white30 : _primeAccent,
+                  color: currentSpeed == 1
+                      ? tokens.playerText.withValues(alpha: .3)
+                      : tokens.playerAccent,
                 ),
               ),
             ),
@@ -1089,8 +1091,8 @@ class _PlayerViewportState extends State<PlayerViewport> {
               fit: BoxFit.scaleDown,
               child: Text(
                 formatPlaybackSpeed(currentSpeed),
-                style: const TextStyle(
-                  color: Colors.white,
+                style: TextStyle(
+                  color: tokens.playerText,
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
                   fontFeatures: [FontFeature.tabularFigures()],
@@ -1103,11 +1105,13 @@ class _PlayerViewportState extends State<PlayerViewport> {
     );
   }
 
-  Widget _preferencesButton() => SizedBox.square(
-    dimension: 44,
-    child: PopupMenuButton<String>(
-      tooltip: '解码与手势',
-      icon: const Icon(Icons.tune_rounded, color: _osdBrightText),
+  Widget _preferencesButton(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
+    return SizedBox.square(
+      dimension: 44,
+      child: PopupMenuButton<String>(
+        tooltip: '解码与手势',
+        icon: Icon(Icons.tune_rounded, color: tokens.playerText),
       onOpened: () => _setMenuOpen(true),
       onCanceled: () => _setMenuOpen(false),
       onSelected: (value) async {
@@ -1145,10 +1149,12 @@ class _PlayerViewportState extends State<PlayerViewport> {
           child: const Text('触屏滑动与长按手势'),
         ),
       ],
-    ),
-  );
+      ),
+    );
+  }
 
   Widget _toolbar(BuildContext context, {required bool fullscreen}) {
+    final tokens = AppThemeTokens.of(context);
     final player = widget.playerController;
     final active = player.hasActiveMedia;
     final openEpisodes = widget.onOpenEpisodes;
@@ -1165,15 +1171,15 @@ class _PlayerViewportState extends State<PlayerViewport> {
           padding: EdgeInsets.zero,
           style: main
               ? IconButton.styleFrom(
-                  backgroundColor: _primeAccent,
+                  backgroundColor: tokens.playerAccent,
                   disabledBackgroundColor: Colors.white10,
-                  foregroundColor: AppTheme.darkCanvas,
+                  foregroundColor: tokens.playerOnAccent,
                   disabledForegroundColor: Colors.white38,
                   hoverColor: Colors.white24,
                   shape: const CircleBorder(),
                 )
               : null,
-          color: main ? null : Colors.white,
+          color: main ? null : tokens.playerText,
           disabledColor: Colors.white30,
           icon: Icon(icon, size: main ? 28 : 23),
           onPressed: press,
@@ -1206,7 +1212,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
       },
     );
     final tools = [
-      _speedButton(),
+      _speedButton(context),
       button(
         '字幕',
         player.subtitlesEnabled
@@ -1225,7 +1231,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
           Icons.video_library_outlined,
           () => _present(() => openEpisodes(context)),
         ),
-      _preferencesButton(),
+      _preferencesButton(context),
       button('停止', Icons.stop_rounded, player.stop),
     ];
     final expand = button(
@@ -1260,7 +1266,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                       value: player.volume.clamp(0.0, 100.0),
                       max: 100,
                       label: '${player.volume.round()}%',
-                      activeColor: _primeAccent,
+                      activeColor: tokens.playerAccent,
                       inactiveColor: Colors.white24,
                       onChangeStart: (_) => _setDragging(true),
                       onChangeEnd: (_) => _setDragging(false),
@@ -1304,11 +1310,12 @@ class _PlayerViewportState extends State<PlayerViewport> {
   }
 
   Widget _buildFooter(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
     final player = widget.playerController;
     return Container(
-      decoration: const BoxDecoration(
-        color: _theaterBarBg,
-        border: Border(top: BorderSide(color: _theaterBorder)),
+      decoration: BoxDecoration(
+        color: tokens.playerSurface,
+        border: Border(top: BorderSide(color: tokens.playerBorder)),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       child: LayoutBuilder(
@@ -1324,7 +1331,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
               style: TextStyle(
                 color: player.hasPlaybackError
                     ? const Color(0xFFFFACAC)
-                    : const Color(0xFFB8C6DA),
+                    : tokens.playerText.withValues(alpha: .82),
                 fontSize: 12.5,
                 fontWeight: FontWeight.w500,
               ),
@@ -1426,6 +1433,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
         widget.settingsController,
       ]),
       builder: (context, _) {
+        final tokens = AppThemeTokens.of(context);
         final player = widget.playerController;
         final fullscreen = isFullscreen(context);
         final visible = _controlsVisible && !_locked;
@@ -1469,10 +1477,16 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   if (!hasVideo)
                     IgnorePointer(
                       child: DecoratedBox(
-                        decoration: const BoxDecoration(
+                        decoration: BoxDecoration(
                           gradient: RadialGradient(
                             radius: 1,
-                            colors: [Color(0xFF13263B), Color(0xFF040811)],
+                            colors: [
+                              Color.alphaBlend(
+                                tokens.playerAccent.withValues(alpha: .12),
+                                tokens.playerSurface,
+                              ),
+                              Colors.black,
+                            ],
                           ),
                         ),
                         child: Center(
@@ -1495,8 +1509,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                     textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      color: Color(0xFFCBDAEC),
+                                    style: TextStyle(
+                                      color: tokens.playerText.withValues(
+                                        alpha: .85,
+                                      ),
                                       fontSize: 13,
                                     ),
                                   ),
@@ -1521,19 +1537,23 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     ),
                   if (hasVideo)
                     fade(
-                      const IgnorePointer(
+                      IgnorePointer(
                         child: DecoratedBox(
                           decoration: BoxDecoration(
                             gradient: LinearGradient(
                               begin: Alignment.topCenter,
                               end: Alignment.bottomCenter,
                               colors: [
-                                Color(0xC000040B),
+                                tokens.playerScrimBase.withValues(
+                                  alpha: tokens.playerScrimTopAlpha,
+                                ),
                                 Colors.transparent,
                                 Colors.transparent,
-                                Color(0xDB00040B),
+                                tokens.playerScrimBase.withValues(
+                                  alpha: tokens.playerScrimBottomAlpha,
+                                ),
                               ],
-                              stops: [0, .26, .62, 1],
+                              stops: const [0, .26, .62, 1],
                             ),
                           ),
                         ),
@@ -1589,11 +1609,11 @@ class _PlayerViewportState extends State<PlayerViewport> {
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const SizedBox.square(
+                              SizedBox.square(
                                 dimension: 14,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
-                                  color: _primeAccent,
+                                  color: tokens.playerAccent,
                                 ),
                               ),
                               const SizedBox(width: 8),
@@ -1719,11 +1739,16 @@ class _PlayerViewportState extends State<PlayerViewport> {
                                 tooltip: _locked ? '解锁' : '锁定画面',
                                 style: IconButton.styleFrom(
                                   fixedSize: const Size.square(46),
-                                  backgroundColor: const Color(0xB505101E),
+                                  backgroundColor: tokens.playerScrimBase
+                                      .withValues(alpha: .71),
                                   foregroundColor: _locked
-                                      ? AppTheme.primeCyan
-                                      : Colors.white,
-                                  side: const BorderSide(color: Colors.white24),
+                                      ? tokens.playerAccent
+                                      : tokens.playerText,
+                                  side: BorderSide(
+                                    color: tokens.playerText.withValues(
+                                      alpha: .24,
+                                    ),
+                                  ),
                                 ),
                                 onPressed: _toggleLock,
                                 icon: Icon(
@@ -1777,6 +1802,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
         widget.settingsController,
       ]),
       builder: (context, _) {
+        final tokens = AppThemeTokens.of(context);
         final player = widget.playerController;
         final videoController = player.videoController;
         final screen = MediaQuery.sizeOf(context);
@@ -1786,9 +1812,9 @@ class _PlayerViewportState extends State<PlayerViewport> {
             : screen.height * .72;
         return Container(
           decoration: BoxDecoration(
-            color: _theaterBarBg,
-            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
-            border: Border.all(color: _theaterBorder),
+            color: tokens.playerSurface,
+            borderRadius: BorderRadius.circular(tokens.panelRadius),
+            border: Border.all(color: tokens.playerBorder),
           ),
           clipBehavior: Clip.antiAlias,
           child: Column(
@@ -1886,6 +1912,7 @@ class NextEpisodeCountdownCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
     final safeSeconds = remainingSeconds < 0 ? 0 : remainingSeconds;
     return Material(
       color: Colors.transparent,
@@ -1894,10 +1921,10 @@ class NextEpisodeCountdownCard extends StatelessWidget {
         constraints: const BoxConstraints(maxWidth: 320),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         decoration: BoxDecoration(
-          color: const Color(0xEB0B111B),
+          color: tokens.playerSurface.withValues(alpha: .92),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: const Color(0xFF62D9FF).withValues(alpha: 0.55),
+            color: tokens.playerAccent.withValues(alpha: 0.55),
           ),
         ),
         child: Column(
@@ -1908,8 +1935,8 @@ class NextEpisodeCountdownCard extends StatelessWidget {
               '即将播放下一集：$nextEpisodeTitle（${safeSeconds}s）',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Color(0xFFF3F6FA),
+              style: TextStyle(
+                color: tokens.playerText,
                 fontSize: 13,
                 fontWeight: FontWeight.w700,
               ),
@@ -1923,8 +1950,8 @@ class NextEpisodeCountdownCard extends StatelessWidget {
                   onPressed: onPlayNow,
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
-                    backgroundColor: const Color(0xFF62D9FF),
-                    foregroundColor: const Color(0xFF04101B),
+                    backgroundColor: tokens.playerAccent,
+                    foregroundColor: tokens.playerOnAccent,
                   ),
                   child: const Text('立即播放'),
                 ),
@@ -1934,7 +1961,7 @@ class NextEpisodeCountdownCard extends StatelessWidget {
                   onPressed: onCancel,
                   style: TextButton.styleFrom(
                     visualDensity: VisualDensity.compact,
-                    foregroundColor: const Color(0xFFD6E0EC),
+                    foregroundColor: tokens.playerText.withValues(alpha: .88),
                   ),
                   child: const Text('取消'),
                 ),

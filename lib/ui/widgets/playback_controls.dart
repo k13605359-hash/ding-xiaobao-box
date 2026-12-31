@@ -13,6 +13,7 @@ class _PlaybackTime extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
     final total = player.duration;
     final known = total > Duration.zero;
     return Tooltip(
@@ -43,7 +44,7 @@ class _PlaybackTime extends StatelessWidget {
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
                         fontFeatures: const [FontFeature.tabularFigures()],
-                        color: showLeft ? AppTheme.primeCyan : Colors.white,
+                        color: showLeft ? tokens.playerAccent : tokens.playerText,
                       ),
                     ),
                   ),
@@ -72,6 +73,7 @@ class _SeekStripState extends State<_SeekStrip> {
 
   @override
   Widget build(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
     final player = widget.player;
     final duration = player.duration.inMilliseconds;
     final enabled = duration > 0 && player.hasActiveMedia;
@@ -85,10 +87,10 @@ class _SeekStripState extends State<_SeekStrip> {
           data: SliderTheme.of(context).copyWith(
             showValueIndicator: ShowValueIndicator.onDrag,
             trackHeight: 3,
-            activeTrackColor: AppTheme.primeCyan,
-            inactiveTrackColor: Colors.white38,
-            thumbColor: Colors.white,
-            overlayColor: AppTheme.primeCyan.withValues(alpha: .18),
+            activeTrackColor: tokens.playerAccent,
+            inactiveTrackColor: tokens.playerText.withValues(alpha: .38),
+            thumbColor: tokens.playerText,
+            overlayColor: tokens.playerAccent.withValues(alpha: .18),
             thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
             overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
           ),
@@ -150,6 +152,7 @@ class _ScreenMessage extends StatelessWidget {
   final String? message;
   @override
   Widget build(BuildContext context) {
+    final tokens = AppThemeTokens.of(context);
     final text = message;
     return IgnorePointer(
       child: AnimatedSwitcher(
@@ -160,9 +163,11 @@ class _ScreenMessage extends StatelessWidget {
             ? const SizedBox.shrink()
             : DecoratedBox(
                 decoration: BoxDecoration(
-                  color: const Color(0xE509121F),
+                  color: tokens.playerSurface.withValues(alpha: .90),
                   borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: Colors.white24),
+                  border: Border.all(
+                    color: tokens.playerText.withValues(alpha: .24),
+                  ),
                   boxShadow: const [
                     BoxShadow(color: Colors.black26, blurRadius: 10),
                   ],
@@ -177,11 +182,11 @@ class _ScreenMessage extends StatelessWidget {
                     textAlign: TextAlign.center,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: tokens.playerText,
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
-                      fontFeatures: [FontFeature.tabularFigures()],
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ),

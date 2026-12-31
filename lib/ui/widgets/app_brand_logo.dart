@@ -3,7 +3,6 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../../services/settings_service.dart';
-import '../theme/app_theme.dart';
 
 /// 应用品牌图标：优先展示用户自定义的本地光栅图标，未设置时回退默认原创图标。
 class AppBrandLogo extends StatelessWidget {
@@ -35,10 +34,10 @@ class AppBrandLogo extends StatelessWidget {
             fit: BoxFit.cover,
             cacheWidth: (size * 3).round(),
             gaplessPlayback: true,
-            errorBuilder: (_, _, _) => _defaultAsset(size),
+            errorBuilder: (context, _, _) => _defaultAsset(context, size),
           );
         } else {
-          content = _defaultAsset(size);
+          content = _defaultAsset(context, size);
         }
 
         return ClipRRect(
@@ -49,7 +48,8 @@ class AppBrandLogo extends StatelessWidget {
     );
   }
 
-  static Widget _defaultAsset(double size) {
+  static Widget _defaultAsset(BuildContext context, double size) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Image.asset(
       'assets/icon/app_icon.png',
       width: size,
@@ -58,12 +58,12 @@ class AppBrandLogo extends StatelessWidget {
       errorBuilder: (_, _, _) => Container(
         width: size,
         height: size,
-        color: AppTheme.primeCyan,
+        color: colorScheme.primary,
         alignment: Alignment.center,
         child: Icon(
           Icons.play_arrow_rounded,
           size: size * 0.68,
-          color: const Color(0xFF00131C),
+          color: colorScheme.onPrimary,
         ),
       ),
     );

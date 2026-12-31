@@ -10,7 +10,7 @@ abstract final class AppButtons {
   static const sheen = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0x0C8FF3FF), Color(0x006BDFFF), Color(0x204065DA)],
+    colors: [Color(0x0AFFFFFF), Color(0x00FFFFFF), Color(0x16000000)],
   );
 
   static ButtonStyle _base(TextStyle label) => ButtonStyle(
@@ -95,42 +95,77 @@ abstract final class AppButtons {
     ),
   );
 
-  static ButtonStyle watch(ThemeData theme) => _feature(theme).copyWith(
-    backgroundBuilder: _sheen(_pill),
-    backgroundColor: const WidgetStatePropertyAll(Colors.white),
-    foregroundColor: const WidgetStatePropertyAll(Color(0xFF07182C)),
-    overlayColor: WidgetStateProperty.resolveWith(
-      (states) => states.contains(WidgetState.pressed)
-          ? const Color(0x30006898)
-          : const Color(0x1862D9FF),
-    ),
-    shadowColor: const WidgetStatePropertyAll(Color(0x805BC6FF)),
-    side: WidgetStateBorderSide.resolveWith(
-      (states) => states.contains(WidgetState.focused)
-          ? const BorderSide(color: AppTheme.primeBlueLight, width: 2)
-          : BorderSide.none,
-    ),
-  );
+  static AppThemeTokens _tokensOf(ThemeData theme, BuildContext? context) =>
+      context != null
+          ? AppThemeTokens.of(context)
+          : (theme.extension<AppThemeTokens>() ??
+                AppThemeTokens._fallback(theme.brightness));
 
-  static ButtonStyle favorite(ThemeData theme, {required bool selected}) =>
-      _feature(theme).copyWith(
-        foregroundColor: WidgetStatePropertyAll(
-          selected ? const Color(0xFFB8F2FF) : Colors.white,
-        ),
-        backgroundColor: WidgetStatePropertyAll(
-          selected ? const Color(0xE0104056) : const Color(0xBD1A2839),
-        ),
-        overlayColor: const WidgetStatePropertyAll(Colors.white12),
-        side: WidgetStateBorderSide.resolveWith((states) {
-          final focus = states.contains(WidgetState.focused);
-          return BorderSide(
-            color: focus || states.contains(WidgetState.hovered)
-                ? Colors.white
-                : selected
-                ? AppTheme.primeCyan
-                : Colors.white38,
-            width: focus ? 2 : 1,
-          );
-        }),
-      );
+  static ButtonStyle watch(ThemeData theme, {BuildContext? context}) {
+    final tokens = _tokensOf(theme, context);
+    final onAccent = tokens.playerOnAccent;
+    return _feature(theme).copyWith(
+      backgroundBuilder: _sheen(_pill),
+      backgroundColor: WidgetStatePropertyAll(tokens.playerAccent),
+      foregroundColor: WidgetStatePropertyAll(onAccent),
+      overlayColor: WidgetStateProperty.resolveWith(
+        (states) {
+          if (states.contains(WidgetState.pressed)) {
+            return onAccent.withValues(alpha: .10);
+          }
+          if (states.contains(WidgetState.hovered) ||
+              states.contains(WidgetState.focused)) {
+            return onAccent.withValues(alpha: .06);
+          }
+          return null;
+        },
+      ),
+      shadowColor: WidgetStatePropertyAll(
+        tokens.playerAccent.withValues(alpha: .28),
+      ),
+      side: WidgetStateBorderSide.resolveWith(
+        (states) => states.contains(WidgetState.focused)
+            ? BorderSide(color: tokens.playerText, width: 2)
+            : BorderSide.none,
+      ),
+    );
+  }
+
+  static ButtonStyle favorite(
+    ThemeData theme, {
+    required bool selected,
+    BuildContext? context,
+  }) {
+    final tokens = _tokensOf(theme, context);
+    final surface = tokens.playerSurface;
+    final textColor = tokens.playerText;
+    final accent = tokens.playerAccent;
+    return _feature(theme).copyWith(
+      foregroundColor: WidgetStatePropertyAll(
+        selected ? accent : textColor,
+      ),
+      backgroundColor: WidgetStatePropertyAll(
+        selected
+            ? Color.alphaBlend(accent.withValues(alpha: .22), surface)
+            : surface.withValues(alpha: .74),
+      ),
+      overlayColor: WidgetStateProperty.resolveWith(
+        (states) => states.contains(WidgetState.pressed)
+            ? textColor.withValues(alpha: .12)
+            : textColor.withValues(alpha: .06),
+      ),
+      side: WidgetStateBorderSide.resolveWith((states) {
+        final focus = states.contains(WidgetState.focused);
+        final hover = states.contains(WidgetState.hovered);
+        return BorderSide(
+          color: focus || hover
+              ? (selected ? accent : textColor)
+              : selected
+              ? accent
+              : textColor.withValues(alpha: .38),
+          width: focus ? 2 : 1,
+        );
+      }),
+    );
+  }
 }

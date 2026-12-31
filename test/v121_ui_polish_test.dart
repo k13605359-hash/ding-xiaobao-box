@@ -8,7 +8,9 @@ import 'package:ding_xiaobao_box/data/models/vod_models.dart';
 import 'package:ding_xiaobao_box/services/app_player_controller.dart';
 import 'package:ding_xiaobao_box/services/settings_service.dart';
 import 'package:ding_xiaobao_box/services/vod_service.dart';
+import 'package:ding_xiaobao_box/ui/pages/browse_page.dart';
 import 'package:ding_xiaobao_box/ui/theme/app_theme.dart';
+import 'package:ding_xiaobao_box/ui/widgets/cinema_widgets.dart';
 import 'package:ding_xiaobao_box/ui/widgets/player_viewport.dart';
 import 'package:ding_xiaobao_box/ui/widgets/vod_poster_card.dart';
 import 'package:flutter/gestures.dart';
@@ -162,9 +164,14 @@ class _MultiLineCatalogue extends _Catalogue {
   );
 }
 
-class _SlowShelfCatalogue extends _MultiLineCatalogue {
-  _SlowShelfCatalogue(this._shelfFuture);
-  final Future<VodPageResult> _shelfFuture;
+class _ShelfGateCatalogue extends _MultiLineCatalogue {
+  _ShelfGateCatalogue({required this.shouldHang});
+
+  final bool Function(VideoSource source, String typeId) shouldHang;
+  final List<Completer<VodPageResult>> _gates = [];
+
+  int get pendingCount =>
+      _gates.where((c) => !c.isCompleted).length;
 
   @override
   Future<VodPageResult> fetchPage(
@@ -176,7 +183,11 @@ class _SlowShelfCatalogue extends _MultiLineCatalogue {
     bool forceRefresh = false,
     Duration? timeout,
   }) {
-    if (typeId == '2') return _shelfFuture;
+    if (typeId != null && shouldHang(source, typeId)) {
+      final completer = Completer<VodPageResult>();
+      _gates.add(completer);
+      return completer.future;
+    }
     return super.fetchPage(
       source,
       typeId: typeId,
@@ -186,6 +197,23 @@ class _SlowShelfCatalogue extends _MultiLineCatalogue {
       forceRefresh: forceRefresh,
       timeout: timeout,
     );
+  }
+
+  void completeAll() {
+    for (final c in _gates) {
+      if (!c.isCompleted) {
+        c.complete(
+          const VodPageResult(
+            page: 1,
+            pageCount: 1,
+            limit: 16,
+            total: 1,
+            categories: [VodCategory(id: '2', name: '国产动漫')],
+            items: [VodSummary(id: 'ani1', name: '山海动画', typeId: '2')],
+          ),
+        );
+      }
+    }
   }
 }
 
@@ -836,25 +864,27 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('P2-4：首页货架加载期间删除当前源不会残留加载状态', (tester) async {
-    final shelfGate = Completer<VodPageResult>();
-    final slowCat = _SlowShelfCatalogue(shelfGate.future);
+  testWidgets('P2-4：首页货架加载期间删除唯一源不会残留 LoadingPreview 骨架或异常', (tester) async {
+    final cat = _ShelfGateCatalogue(
+      shouldHang: (source, typeId) => typeId == '2',
+    );
+    addTearDown(cat.completeAll);
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1280, 800);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final prefsSource = jsonEncode([
-      {
-        'id': 's1',
-        'name': '主力源',
-        'type': 'standardJson',
-        'url': 'https://example.com/api1',
-        'createdAt': '2026-01-01T00:00:00Z',
-      },
-    ]);
     SharedPreferences.setMockInitialValues({
-      AppMeta.sourcesPrefsKey: prefsSource,
+      AppMeta.sourcesPrefsKey: jsonEncode([
+        {
+          'id': 's1',
+          'name': '主力源',
+          'type': 'standardJson',
+          'url': 'https://example.com/api1',
+          'createdAt': '2026-01-01T00:00:00Z',
+        },
+      ]),
+      AppMeta.activeSourcePrefsKey: 's1',
     });
 
     await tester.pumpWidget(
@@ -862,13 +892,25 @@ void main() {
         initialDisclaimerAccepted: true,
         enableNativePlayer: false,
         enableAutoUpdateCheck: false,
-        vodService: slowCat,
+        vodService: cat,
       ),
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
 
-    // 货架请求尚在挂起时进入「视频源」删除该源，再放行挂起的货架请求，确认不残留加载态且零异常。
+    // 确认删除前货架请求确实挂起且首页确实展示了骨架 LoadingPreview（避免空断言）。
+    for (var i = 0; i < 20 && find.byType(LoadingPreview).evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(cat.pendingCount, greaterThan(0), reason: '货架请求应处于挂起中');
+    expect(
+      find.byType(LoadingPreview),
+      findsWidgets,
+      reason: '删除唯一源前首页应正在展示 LoadingPreview 骨架',
+    );
+
+    // 货架请求仍在挂起时进入「视频源」删除唯一源。
     await tester.tap(find.text('视频源').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('删除').first);
@@ -876,20 +918,197 @@ void main() {
     await tester.tap(find.text('删除').last);
     await tester.pumpAndSettle();
 
-    shelfGate.complete(
-      const VodPageResult(
-        page: 1,
-        pageCount: 1,
-        limit: 16,
-        total: 1,
-        categories: [VodCategory(id: '2', name: '国产动漫')],
-        items: [VodSummary(id: 'ani1', name: '山海动画', typeId: '2')],
+    // 不先完成挂起请求，直接回到首页验证骨架已随源删除复位。
+    await tester.tap(find.text('首页').first);
+    await tester.pump();
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(LoadingPreview), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    // 再放行旧挂起请求，确认迟到的旧回调不会重新带出加载态。
+    cat.completeAll();
+    await tester.pump();
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(find.byType(LoadingPreview), findsNothing);
+    expect(find.text('还没有配置视频源'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('R2-C：多源货架请求挂起时删除当前活跃源自动切到备用源，无 LoadingPreview 残留', (tester) async {
+    // 仅 s1 的动漫货架挂起；备用源 s2 的请求正常快速返回。
+    final cat = _ShelfGateCatalogue(
+      shouldHang: (source, typeId) =>
+          source.id == 's1' && typeId == '2',
+    );
+    addTearDown(cat.completeAll);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({
+      AppMeta.sourcesPrefsKey: jsonEncode([
+        {
+          'id': 's1',
+          'name': '主力源',
+          'type': 'standardJson',
+          'url': 'https://example.com/api1',
+          'createdAt': '2026-01-01T00:00:00Z',
+        },
+        {
+          'id': 's2',
+          'name': '备用源',
+          'type': 'standardJson',
+          'url': 'https://example.com/api2',
+          'createdAt': '2026-01-02T00:00:00Z',
+        },
+      ]),
+      AppMeta.activeSourcePrefsKey: 's1',
+    });
+
+    await tester.pumpWidget(
+      DingXiaoBaoApp(
+        initialDisclaimerAccepted: true,
+        enableNativePlayer: false,
+        enableAutoUpdateCheck: false,
+        vodService: cat,
       ),
     );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 20 && find.byType(LoadingPreview).evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    expect(cat.pendingCount, greaterThan(0), reason: 's1 货架请求确实挂起');
+    expect(find.byType(LoadingPreview), findsWidgets);
+
+    // 货架挂起期间切到「视频源」删除当前活跃源 s1，自动切到备用源 s2。
+    await tester.tap(find.text('视频源').first);
     await tester.pumpAndSettle();
+    await tester.tap(find.text('删除').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除').last);
+    await tester.pumpAndSettle();
+
+    // 回到首页，s1 的旧货架请求仍挂起未完成，验证不残留骨架。
     await tester.tap(find.text('首页').first);
-    await tester.pumpAndSettle();
-    expect(find.byType(LinearProgressIndicator), findsNothing);
+    await tester.pump();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(cat.pendingCount, greaterThan(0), reason: 's1 旧货架请求尚未完成');
+    expect(find.byType(LoadingPreview), findsNothing);
+    expect(find.text('主力源'), findsNothing);
+    expect(find.text('备用源'), findsWidgets);
+    expect(find.byType(VodPosterCard), findsWidgets);
+    expect(tester.takeException(), isNull);
+
+    // 最后放行 s1 迟到的货架响应，确认不会串台污染当前 s2 或残留加载骨架。
+    cat.completeAll();
+    await tester.pump();
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(LoadingPreview), findsNothing);
+    expect(find.byType(VodPosterCard), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('R2-C：打开「首页频道货架」底栏期间切换/修改源并调整货架开关后关闭底栏，加载状态正确复位', (tester) async {
+    var hangEnabled = true;
+    final cat = _ShelfGateCatalogue(
+      shouldHang: (source, typeId) => hangEnabled && typeId == '2',
+    );
+    addTearDown(cat.completeAll);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({
+      AppMeta.sourcesPrefsKey: jsonEncode([
+        {
+          'id': 's1',
+          'name': '主力源',
+          'type': 'standardJson',
+          'url': 'https://example.com/api1',
+          'createdAt': '2026-01-01T00:00:00Z',
+        },
+        {
+          'id': 's2',
+          'name': '备用源',
+          'type': 'standardJson',
+          'url': 'https://example.com/api2',
+          'createdAt': '2026-01-02T00:00:00Z',
+        },
+      ]),
+      AppMeta.activeSourcePrefsKey: 's1',
+    });
+
+    await tester.pumpWidget(
+      DingXiaoBaoApp(
+        initialDisclaimerAccepted: true,
+        enableNativePlayer: false,
+        enableAutoUpdateCheck: false,
+        vodService: cat,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 20 && find.byType(LoadingPreview).evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    expect(cat.pendingCount, greaterThan(0));
+    expect(find.byType(LoadingPreview), findsWidgets);
+
+    // 货架仍挂起时打开「首页频道货架」底栏（不调用 pumpAndSettle 以免被骨架呼吸动画阻塞）。
+    await tester.tap(_key('manage_home_shelves_chip'));
+    await tester.pump();
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.text('首页频道货架'), findsOneWidget);
+    expect(_key('shelf_toggle_anime'), findsOneWidget);
+
+    // 底栏打开期间：切换货架可见开关 -> 切换活跃源到 s2 -> 修改 s2 地址 -> 再切回货架开关。
+    await tester.tap(_key('shelf_toggle_anime'));
+    await tester.pump(const Duration(milliseconds: 80));
+
+    final browse = tester.widget<BrowsePage>(
+      find.byType(BrowsePage, skipOffstage: false),
+    );
+    await browse.settingsController.setActiveSourceId('s2');
+    await tester.pump(const Duration(milliseconds: 80));
+
+    final s2 = browse.sourceRepository.findById('s2')!;
+    await browse.sourceRepository.updateSource(
+      s2.copyWith(url: 'https://example.com/api2-updated'),
+    );
+    await tester.pump(const Duration(milliseconds: 80));
+
+    if (_key('shelf_toggle_anime').evaluate().isNotEmpty) {
+      await tester.tap(_key('shelf_toggle_anime').last);
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+
+    // 关闭底栏后，停止新的货架挂起并放行所有已挂起请求，确认加载态彻底复位。
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 350));
+    hangEnabled = false;
+    cat.completeAll();
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+      cat.completeAll();
+      expect(tester.takeException(), isNull);
+    }
+
+    expect(find.text('首页频道货架'), findsNothing, reason: '底栏应已关闭');
+    expect(find.byType(LoadingPreview), findsNothing, reason: '不得残留货架骨架');
+    expect(find.byType(VodPosterCard), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 

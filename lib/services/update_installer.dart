@@ -767,7 +767,11 @@ class UpdateInstaller {
           'text/plain, application/octet-stream, */*',
         );
 
-        final response = await request.close().timeout(connBudget);
+        final headerBudget = _minDuration(
+          timeout,
+          _remainingOverall(overallDeadline),
+        );
+        final response = await request.close().timeout(headerBudget);
         _throwIfCancelled(cancelToken);
         final statusCode = response.statusCode;
 
@@ -968,7 +972,11 @@ class UpdateInstaller {
           'application/octet-stream, */*',
         );
 
-        final response = await request.close().timeout(connBudget);
+        final headerBudget = _minDuration(
+          connectTimeout,
+          _remainingOverall(overallDeadline),
+        );
+        final response = await request.close().timeout(headerBudget);
         _throwIfCancelled(cancelToken);
         final statusCode = response.statusCode;
 

@@ -34,6 +34,25 @@ enum SubtitleColorPreset {
   }
 }
 
+/// 应用外观主题预设（三套精调色板，独立于昼夜深浅模式）。
+enum AppThemePreset {
+  inkCinema('墨夜影院', '深炭金 · 夜间追剧'),
+  warmPaper('暖纸书房', '奶油暖 · 白天护眼'),
+  classic('经典青蓝', '深海青 · 原版配色');
+
+  const AppThemePreset(this.label, this.description);
+
+  final String label;
+  final String description;
+
+  static AppThemePreset parse(String? raw) {
+    return AppThemePreset.values.firstWhere(
+      (e) => e.name == raw,
+      orElse: () => AppThemePreset.inkCinema,
+    );
+  }
+}
+
 /// 字幕底条背景透明度预设。
 enum SubtitleBgOpacityPreset {
   none('无底', 0x00000000),
@@ -69,6 +88,8 @@ class AppSettingsController extends ChangeNotifier {
   bool _allowLanSources = false;
   String? _activeSourceId;
   ThemeMode _themeMode = ThemeMode.system;
+  AppThemePreset _themePreset = AppThemePreset.inkCinema;
+  bool _oledPureBlack = false;
   bool _autoPlayNext = true;
   bool _resumePlayback = true;
   double _playbackSpeed = 1.0;
@@ -93,6 +114,8 @@ class AppSettingsController extends ChangeNotifier {
   bool get allowLanSources => _allowLanSources;
   String? get activeSourceId => _activeSourceId;
   ThemeMode get themeMode => _themeMode;
+  AppThemePreset get themePreset => _themePreset;
+  bool get oledPureBlack => _oledPureBlack;
   bool get autoPlayNext => _autoPlayNext;
   bool get resumePlayback => _resumePlayback;
   double get playbackSpeed => _playbackSpeed;
@@ -139,6 +162,10 @@ class AppSettingsController extends ChangeNotifier {
     _activeSourceId =
         (savedActive != null && savedActive.isNotEmpty) ? savedActive : null;
     _themeMode = parseThemeMode(prefs.getString(AppMeta.themeModePrefsKey));
+    _themePreset = AppThemePreset.parse(
+      prefs.getString(AppMeta.themePresetPrefsKey),
+    );
+    _oledPureBlack = prefs.getBool(AppMeta.oledPureBlackPrefsKey) ?? false;
     _autoPlayNext = prefs.getBool(AppMeta.autoPlayNextPrefsKey) ?? true;
     _resumePlayback = prefs.getBool(AppMeta.resumePlaybackPrefsKey) ?? true;
     _playbackSpeed =
@@ -276,6 +303,22 @@ class AppSettingsController extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(AppMeta.themeModePrefsKey, mode.name);
+  }
+
+  Future<void> setThemePreset(AppThemePreset preset) async {
+    if (_themePreset == preset) return;
+    _themePreset = preset;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(AppMeta.themePresetPrefsKey, preset.name);
+  }
+
+  Future<void> setOledPureBlack(bool enabled) async {
+    if (_oledPureBlack == enabled) return;
+    _oledPureBlack = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppMeta.oledPureBlackPrefsKey, enabled);
   }
 
   Future<void> setAutoPlayNext(bool value) async {
@@ -617,6 +660,8 @@ class AppSettingsController extends ChangeNotifier {
   /// 备份导出：包含体验偏好与自定义软件名；安全开关与本机图标路径刻意不导出。
   Map<String, dynamic> toBackupJson() => {
         'themeMode': _themeMode.name,
+        'themePreset': _themePreset.name,
+        'oledPureBlack': _oledPureBlack,
         'autoPlayNext': _autoPlayNext,
         'resumePlayback': _resumePlayback,
         'playbackSpeed': _playbackSpeed,
@@ -637,6 +682,14 @@ class AppSettingsController extends ChangeNotifier {
     final theme = json['themeMode'];
     if (theme is String) {
       await setThemeMode(parseThemeMode(theme));
+    }
+    final themePreset = json['themePreset'];
+    if (themePreset is String) {
+      await setThemePreset(AppThemePreset.parse(themePreset));
+    }
+    final oledPureBlack = json['oledPureBlack'];
+    if (oledPureBlack is bool) {
+      await setOledPureBlack(oledPureBlack);
     }
     final autoNext = json['autoPlayNext'];
     if (autoNext is bool) {

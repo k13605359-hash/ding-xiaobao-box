@@ -1219,7 +1219,7 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       expect(service.installState.stage, UpdateInstallStage.idle);
     });
 
-    test('P2-1 / P2-11 / P2-12：拒绝 206 响应、拒绝超限分块流、拒绝 >5 跳重定向、支持 DNS 与 SHA256SUMS 取消', () async {
+    test('P2-1 / P2-11 / P2-12：安装包拒绝 206、拒绝超限分块流、拒绝 >5 跳重定向、安装包 DNS 挂起取消及校验清单恶意跳转拦截', () async {
       final payload = _fakePeBytes(64);
       final release = UpdateReleaseInfo(
         version: '1.2.1',
@@ -1352,6 +1352,275 @@ $_shaB *dist/DingXiaoBaoBox-v1.2.1-android-arm64-v8a.apk
       );
     });
 
+    test('R2-B-1：downloadTrustedText 在 DNS 挂起或请求响应头挂起期间触发 cancel 立即抛出 cancelled=true 的 UpdateInstallException', () async {
+      // 场景 A：DNS 解析挂起期间取消
+      final neverDns = Completer<List<InternetAddress>>();
+      final dnsCancelInstaller = UpdateInstaller(
+        dnsLookup: (_) => neverDns.future,
+        updatesDirectoryProvider: () async => tempDir,
+        platformOverride: UpdatePlatform.windows,
+      );
+      final dnsToken = UpdateCancelToken();
+      final dnsWatch = Stopwatch()..start();
+      final dnsFuture = dnsCancelInstaller.downloadTrustedText(
+        _sumsUrl,
+        cancelToken: dnsToken,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      dnsToken.cancel();
+      await expectLater(
+        dnsFuture,
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.cancelled,
+            'cancelled == true',
+          ),
+        ),
+      );
+      expect(dnsWatch.elapsedMilliseconds, lessThan(2000));
+
+      // 场景 B：请求已发出但响应头挂起期间取消（强制关闭底层 HttpClient 立即中止）
+      final hangingClient = _HangingHeaderHttpClient();
+      final headerCancelInstaller = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => hangingClient,
+        updatesDirectoryProvider: () async => tempDir,
+        platformOverride: UpdatePlatform.windows,
+      );
+      final headerToken = UpdateCancelToken();
+      final headerWatch = Stopwatch()..start();
+      final headerFuture = headerCancelInstaller.downloadTrustedText(
+        _sumsUrl,
+        cancelToken: headerToken,
+        timeout: const Duration(seconds: 30),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      headerToken.cancel();
+      await expectLater(
+        headerFuture,
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.cancelled,
+            'cancelled == true',
+          ),
+        ),
+      );
+      expect(headerWatch.elapsedMilliseconds, lessThan(2000));
+      expect(hangingClient.forceClosed, isTrue);
+    });
+
+    test('R2-B-2：downloadTrustedText 收到 HTTP 206 Partial Content 时拒绝并抛出 UpdateInstallException', () async {
+      final text206Installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 206,
+            chunks: [utf8.encode('partial checksum line')],
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        platformOverride: UpdatePlatform.windows,
+      );
+      await expectLater(
+        text206Installer.downloadTrustedText(
+          _sumsUrl,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('HTTP 206'),
+          ),
+        ),
+      );
+    });
+
+    test('R2-B-3：downloadTrustedText 响应体超过 64 KB（maxChecksumsTextBytes）时中止并抛出 UpdateInstallException', () async {
+      const limit = UpdateInstaller.maxChecksumsTextBytes;
+      expect(limit, 64 * 1024);
+
+      // 声明 Content-Length 超过 64 KB -> 响应头阶段直接拒绝
+      final headerTooLarge = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 200,
+            chunks: [List<int>.filled(128, 0x41)],
+            contentLengthOverride: limit + 1,
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        platformOverride: UpdatePlatform.windows,
+      );
+      await expectLater(
+        headerTooLarge.downloadTrustedText(
+          _sumsUrl,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('超过体积安全上限'),
+          ),
+        ),
+      );
+
+      // 无 Content-Length 分块流累计超过 64 KB -> 读取流中途截停
+      final streamTooLarge = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _RoutingStubHttpClient(
+          (_) => _DownloadStubResponse(
+            statusCode: 200,
+            chunks: [
+              List<int>.filled(limit, 0x41),
+              List<int>.filled(2048, 0x42),
+            ],
+            contentLengthOverride: -1,
+          ),
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        platformOverride: UpdatePlatform.windows,
+      );
+      await expectLater(
+        streamTooLarge.downloadTrustedText(
+          _sumsUrl,
+          cancelToken: UpdateCancelToken(),
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('超过体积安全上限'),
+          ),
+        ),
+      );
+    });
+
+    test('R2-B-4：downloadTrustedText 当 DNS 解析到 127.0.0.1 / 192.168.1.1 内网或回环地址时拒绝并抛出 UpdateInstallException', () async {
+      for (final badIp in ['127.0.0.1', '192.168.1.1']) {
+        var httpClientCreated = false;
+        final lanDnsInstaller = UpdateInstaller(
+          dnsLookup: (_) async => [InternetAddress(badIp)],
+          httpClientFactory: () {
+            httpClientCreated = true;
+            return _RoutingStubHttpClient(
+              (_) => _DownloadStubResponse(
+                statusCode: 200,
+                chunks: [utf8.encode('should never be fetched')],
+              ),
+            );
+          },
+          updatesDirectoryProvider: () async => tempDir,
+          platformOverride: UpdatePlatform.windows,
+        );
+        await expectLater(
+          lanDnsInstaller.downloadTrustedText(
+            _sumsUrl,
+            cancelToken: UpdateCancelToken(),
+          ),
+          throwsA(
+            predicate<UpdateInstallException>(
+              (e) => e.message.contains('非公网地址') && e.message.contains('拦截'),
+            ),
+          ),
+          reason: 'DNS 指向 $badIp 必须拒绝',
+        );
+        expect(httpClientCreated, isFalse, reason: '内网地址不得发起 HTTP 连接');
+      }
+    });
+
+    test('R2-B-5：Windows installVerifiedPackage 在 onBeforeAppExit 期间安装包被外部篡改时复验拦截、删除文件、抛出含复验失败的异常且零次拉起安装器', () async {
+      final payload = _fakePeBytes(96);
+      const fileName = 'DingXiaoBaoBox-v1.2.1-windows-x64-setup.exe';
+      final packageFile = File(
+        '${tempDir.path}${Platform.pathSeparator}$fileName',
+      );
+      await packageFile.writeAsBytes(payload, flush: true);
+
+      var launchCount = 0;
+      var exitCount = 0;
+      var beforeExitCalled = false;
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        updatesDirectoryProvider: () async => tempDir,
+        windowsTargetResolver: () => const WindowsInstallTarget(
+          installDir: r'D:\MyApp',
+          isPortable: true,
+        ),
+        windowsLauncher: (_, __) async => launchCount += 1,
+        appExiter: () async => exitCount += 1,
+        platformOverride: UpdatePlatform.windows,
+      );
+      // 使用 OS 原生 certutil 计算真实 SHA-256（不手写哈希算法，也不注入固定假哈希）。
+      final expectedSha = await installer.computeFileSha256(packageFile.path);
+      expect(expectedSha, isNotNull);
+
+      final pkg = VerifiedUpdatePackage(
+        version: '1.2.1',
+        filePath: packageFile.path,
+        fileName: fileName,
+        fileSize: payload.length,
+        sha256: expectedSha!,
+        platform: UpdatePlatform.windows,
+      );
+
+      await expectLater(
+        installer.installVerifiedPackage(
+          pkg,
+          onBeforeAppExit: () async {
+            beforeExitCalled = true;
+            // 外部篡改：保持文件长度不变且保留 MZ 魔数，确保只能由 SHA-256 复验捕获。
+            final tampered = List<int>.of(payload);
+            tampered[4] = tampered[4] ^ 0x5A;
+            await packageFile.writeAsBytes(tampered, flush: true);
+          },
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('复验失败') && !e.cancelled,
+          ),
+        ),
+      );
+      expect(beforeExitCalled, isTrue);
+      expect(launchCount, 0, reason: '_windowsLauncher 绝不被调用');
+      expect(exitCount, 0, reason: '被篡改时不得退出应用进入安装流程');
+      expect(packageFile.existsSync(), isFalse, reason: '被篡改安装包已自动删除');
+      expect(tempDir.listSync(), isEmpty);
+    });
+
+    test('R2-A：downloadTrustedText 在 getUrl 返回后按剩余整体预算重新计算响应头 headerBudget', () async {
+      var fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      final installer = UpdateInstaller(
+        dnsLookup: (_) async => publicIp,
+        httpClientFactory: () => _HangingHeaderHttpClient(
+          onGetUrl: () {
+            // 模拟 getUrl（连接建立等）消耗了 600ms 总预算中的 400ms。
+            fakeNow = fakeNow.add(const Duration(milliseconds: 400));
+          },
+        ),
+        updatesDirectoryProvider: () async => tempDir,
+        clock: () => fakeNow,
+        platformOverride: UpdatePlatform.windows,
+      );
+      final watch = Stopwatch()..start();
+      // timeout=600ms，headerBudget 应为剩余 200ms（旧实现复用 connBudget 会等待 600ms）。
+      await expectLater(
+        installer.downloadTrustedText(
+          _sumsUrl,
+          cancelToken: UpdateCancelToken(),
+          timeout: const Duration(milliseconds: 600),
+        ),
+        throwsA(
+          predicate<UpdateInstallException>(
+            (e) => e.message.contains('超时'),
+          ),
+        ),
+      );
+      watch.stop();
+      expect(watch.elapsedMilliseconds, greaterThanOrEqualTo(80));
+      expect(
+        watch.elapsedMilliseconds,
+        lessThan(420),
+        reason: '响应头超时预算应复用前 400ms 消耗后的剩余 ~200ms，而非完整 600ms',
+      );
+    });
+
     test('P2-6 & P2-10：兼容 unins001.exe 安装版探测，且 SystemRoot 为空串时正确回退', () async {
       final uninsFile = File('${tempDir.path}${Platform.pathSeparator}unins001.exe');
       uninsFile.writeAsBytesSync(const [0x4D, 0x5A]);
@@ -1450,6 +1719,73 @@ class _FakeAndroidBridge extends AndroidUpdaterBridge {
   @override
   Future<UpdateLaunchResult> installApk(String filePath) async =>
       onInstall(filePath);
+}
+
+class _HangingHeaderHttpClient implements HttpClient {
+  _HangingHeaderHttpClient({this.onGetUrl});
+
+  final void Function()? onGetUrl;
+  final Completer<HttpClientResponse> closeCompleter =
+      Completer<HttpClientResponse>();
+  bool forceClosed = false;
+
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  bool autoUncompress = true;
+
+  @override
+  set findProxy(String Function(Uri url)? f) {}
+
+  @override
+  set connectionFactory(
+    Future<ConnectionTask<Socket>> Function(
+      Uri url,
+      String? proxyHost,
+      int? proxyPort,
+    )?
+        f,
+  ) {}
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    onGetUrl?.call();
+    return _HangingHeaderHttpRequest(url, this);
+  }
+
+  @override
+  void close({bool force = false}) {
+    if (force) {
+      forceClosed = true;
+      if (!closeCompleter.isCompleted) {
+        closeCompleter.completeError(const HttpException('client force closed'));
+      }
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _HangingHeaderHttpRequest implements HttpClientRequest {
+  _HangingHeaderHttpRequest(this.uri, this._client);
+
+  @override
+  final Uri uri;
+  final _HangingHeaderHttpClient _client;
+
+  @override
+  bool followRedirects = true;
+
+  @override
+  final HttpHeaders headers = _StubHeaders();
+
+  @override
+  Future<HttpClientResponse> close() => _client.closeCompleter.future;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _RoutingStubHttpClient implements HttpClient {

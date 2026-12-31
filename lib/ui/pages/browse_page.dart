@@ -343,6 +343,9 @@ class _BrowsePageState extends State<BrowsePage> {
           _crossSourceItems.isNotEmpty ||
           _channelShelves.isNotEmpty ||
           _homeTagFilter != null ||
+          _loading ||
+          _loadingMore ||
+          _shelvesLoading ||
           crossDirty) {
         _requestSeq += 1;
         _shelfSeq += 1;
@@ -385,6 +388,7 @@ class _BrowsePageState extends State<BrowsePage> {
       _shelvesLoadedSourceKey = null;
       _loadMoreError = null;
       _shelfSeq += 1;
+      _shelvesLoading = false;
       _loadCurrentChannel(
         source: active,
         page: 1,
@@ -632,7 +636,10 @@ class _BrowsePageState extends State<BrowsePage> {
         )
         .toList();
     if (visibleShelves.isEmpty) {
-      if (_shelvesLoading) setState(() => _shelvesLoading = false);
+      if (_shelvesLoading) {
+        _shelfSeq += 1;
+        setState(() => _shelvesLoading = false);
+      }
       return;
     }
 
@@ -644,6 +651,10 @@ class _BrowsePageState extends State<BrowsePage> {
         _shelvesLoadedSourceKey == cacheKey &&
         visibleShelves.every((g) => _channelShelves.containsKey(g.channel));
     if (!forceRefresh && allVisibleLoaded) {
+      if (_shelvesLoading) {
+        _shelfSeq += 1;
+        setState(() => _shelvesLoading = false);
+      }
       return;
     }
 
@@ -652,7 +663,13 @@ class _BrowsePageState extends State<BrowsePage> {
         : visibleShelves
               .where((g) => !_channelShelves.containsKey(g.channel))
               .toList();
-    if (toFetch.isEmpty) return;
+    if (toFetch.isEmpty) {
+      if (_shelvesLoading) {
+        _shelfSeq += 1;
+        setState(() => _shelvesLoading = false);
+      }
+      return;
+    }
 
     final shelfSeq = ++_shelfSeq;
     final prevShelves = _shelvesLoadedSourceKey == cacheKey && !forceRefresh
@@ -786,6 +803,9 @@ class _BrowsePageState extends State<BrowsePage> {
     final latestActive = _activeSource;
     if (latestActive != null && _directory.hasStructuredChannels) {
       _maybeLoadHomeShelves(latestActive, _directory, forceRefresh: false);
+    } else if (_shelvesLoading) {
+      _shelfSeq += 1;
+      setState(() => _shelvesLoading = false);
     }
   }
 
@@ -1979,7 +1999,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
         children: [
           Expanded(
             child: FilledButton.icon(
-              style: AppButtons.watch(theme),
+              style: AppButtons.watch(theme, context: context),
               onPressed: () => widget.onWatch(featured),
               icon: const Icon(Icons.play_arrow_rounded, size: 24),
               label: const FittedBox(
@@ -1991,7 +2011,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
           const SizedBox(width: 12),
           Expanded(
             child: OutlinedButton.icon(
-              style: AppButtons.favorite(theme, selected: isFav),
+              style: AppButtons.favorite(theme, selected: isFav, context: context),
               onPressed: () => widget.onToggleFavorite(featured),
               icon: AnimatedSwitcher(
                 duration: MediaQuery.disableAnimationsOf(context)
@@ -2017,6 +2037,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final tokens = AppThemeTokens.of(context);
     final multi = widget.slides.length > 1;
 
     return MouseRegion(
@@ -2026,13 +2047,9 @@ class _HeroCarouselState extends State<_HeroCarousel> {
         height: widget.isWide ? 304 : 240,
         margin: const EdgeInsets.only(bottom: 20),
         decoration: BoxDecoration(
-          color: const Color(0xFF0A111D),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: theme.brightness == Brightness.dark
-                ? AppTheme.darkBorder
-                : const Color(0xFF233044),
-          ),
+          color: tokens.bannerSurface,
+          borderRadius: BorderRadius.circular(tokens.panelRadius),
+          border: Border.all(color: tokens.bannerBorder),
         ),
         clipBehavior: Clip.antiAlias,
         child: Stack(
@@ -2060,7 +2077,15 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      const CustomPaint(painter: _MarqueeLights()),
+                      CustomPaint(
+                        painter: _MarqueeLights(
+                          glowInner: tokens.marqueeGlowInner,
+                          glowMid: tokens.marqueeGlowMid,
+                          glowOuter: tokens.marqueeGlowOuter,
+                          accent: tokens.bannerAccent,
+                          aperture: tokens.marqueeAperture,
+                        ),
+                      ),
                       if (featured.pic.isNotEmpty)
                         FractionallySizedBox(
                           alignment: Alignment.centerRight,
@@ -2074,32 +2099,23 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                             fallback: const SizedBox.shrink(),
                           ),
                         ),
-                      const DecoratedBox(
+                      DecoratedBox(
                         decoration: BoxDecoration(
                           gradient: LinearGradient(
                             begin: Alignment.centerLeft,
                             end: Alignment.centerRight,
-                            stops: [0, .39, .77, 1],
-                            colors: [
-                              Color(0xFF07101D),
-                              Color(0xEE091425),
-                              Color(0x82091629),
-                              Color(0x21091629),
-                            ],
+                            stops: const [0, .39, .77, 1],
+                            colors: tokens.bannerGradientColors,
                           ),
                         ),
                       ),
-                      const DecoratedBox(
+                      DecoratedBox(
                         decoration: BoxDecoration(
                           gradient: LinearGradient(
                             begin: Alignment.topCenter,
                             end: Alignment.bottomCenter,
-                            colors: [
-                              Colors.transparent,
-                              Color(0x08030A15),
-                              Color(0x94030A15),
-                            ],
-                            stops: [0, .4, 1],
+                            colors: tokens.bannerBottomGradientColors,
+                            stops: const [0, .4, 1],
                           ),
                         ),
                       ),
@@ -2126,18 +2142,18 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                                       vertical: 4,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: const Color(0xCC103B50),
+                                      color: tokens.bannerTagBackground,
                                       borderRadius: BorderRadius.circular(8),
                                       border: Border.all(
-                                        color: const Color(0x605DD9FF),
+                                        color: tokens.bannerTagBorder,
                                       ),
                                     ),
                                     child: Text(
                                       widget.source.name,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: Color(0xFFBCEFFF),
+                                      style: TextStyle(
+                                        color: tokens.bannerTagText,
                                         fontSize: 12,
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -2251,7 +2267,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                                 height: 7,
                                 decoration: BoxDecoration(
                                   color: i == _currentIndex
-                                      ? AppTheme.primeCyan
+                                      ? tokens.bannerAccent
                                       : Colors.white.withValues(alpha: 0.35),
                                   borderRadius: BorderRadius.circular(4),
                                 ),
@@ -2286,7 +2302,7 @@ class _CircleArrowButton extends StatelessWidget {
     return Tooltip(
       message: tooltip,
       child: Material(
-        color: Colors.black.withValues(alpha: 0.52),
+        color: AppThemeTokens.of(context).bannerArrowBackground,
         shape: const CircleBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -2499,7 +2515,9 @@ class _ContinueCard extends StatelessWidget {
                     Center(
                       child: Container(
                         decoration: BoxDecoration(
-                          color: const Color(0xAD071220),
+                          color: AppThemeTokens.of(
+                            context,
+                          ).playerSurface.withValues(alpha: .68),
                           border: Border.all(color: Colors.white54),
                           shape: BoxShape.circle,
                         ),
@@ -2643,7 +2661,19 @@ class _OnboardingChoiceCard extends StatelessWidget {
 
 /// 无封面时沿用放映光束和胶片盘的几何轮廓，无需网络素材。
 class _MarqueeLights extends CustomPainter {
-  const _MarqueeLights();
+  const _MarqueeLights({
+    required this.glowInner,
+    required this.glowMid,
+    required this.glowOuter,
+    required this.accent,
+    required this.aperture,
+  });
+
+  final Color glowInner;
+  final Color glowMid;
+  final Color glowOuter;
+  final Color accent;
+  final Color aperture;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -2653,16 +2683,16 @@ class _MarqueeLights extends CustomPainter {
     canvas.drawRect(
       bounds,
       Paint()
-        ..shader = const RadialGradient(
-          colors: [Color(0xFF227496), Color(0xFF14324D), Color(0xFF08101E)],
-          stops: [0, .55, 1],
+        ..shader = RadialGradient(
+          colors: [glowInner, glowMid, glowOuter],
+          stops: const [0, .55, 1],
         ).createShader(Rect.fromCircle(center: center, radius: radius * 1.45)),
     );
     final stroke = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.2;
     for (var i = 0; i < 8; i++) {
-      stroke.color = AppTheme.primeCyan.withValues(alpha: .30 - i * .03);
+      stroke.color = accent.withValues(alpha: .30 - i * .03);
       canvas.drawCircle(center, radius * (.21 + i * .09), stroke);
     }
     final beam = Path()
@@ -2670,21 +2700,33 @@ class _MarqueeLights extends CustomPainter {
       ..lineTo(0, size.height)
       ..lineTo(0, 0)
       ..close();
-    canvas.drawPath(beam, Paint()..color = const Color(0x2062D9FF));
+    canvas.drawPath(
+      beam,
+      Paint()..color = accent.withValues(alpha: 0x20 / 255),
+    );
     final unit = radius * .10;
     canvas.drawCircle(
       center,
       unit * 1.77,
-      Paint()..color = const Color(0x3362D9FF),
+      Paint()..color = accent.withValues(alpha: 0x33 / 255),
     );
-    final aperture = Path()
+    final aperturePath = Path()
       ..moveTo(center.dx - unit * .55, center.dy - unit)
       ..lineTo(center.dx + unit, center.dy)
       ..lineTo(center.dx - unit * .55, center.dy + unit)
       ..close();
-    canvas.drawPath(aperture, Paint()..color = const Color(0xAA9AE9FF));
+    canvas.drawPath(
+      aperturePath,
+      Paint()..color = aperture.withValues(alpha: 0xAA / 255),
+    );
   }
 
   @override
-  bool shouldRepaint(_MarqueeLights oldDelegate) => false;
+  bool shouldRepaint(_MarqueeLights oldDelegate) {
+    return oldDelegate.glowInner != glowInner ||
+        oldDelegate.glowMid != glowMid ||
+        oldDelegate.glowOuter != glowOuter ||
+        oldDelegate.accent != accent ||
+        oldDelegate.aperture != aperture;
+  }
 }

@@ -12,6 +12,8 @@ abstract final class AppMeta {
   static const String watchHistoryPrefsKey = 'watch_history_v1';
   static const String favoritesPrefsKey = 'favorites_v1';
   static const String themeModePrefsKey = 'ui_theme_mode_v1';
+  static const String themePresetPrefsKey = 'ui_theme_preset_v1';
+  static const String oledPureBlackPrefsKey = 'ui_oled_pure_black_v1';
   static const String autoPlayNextPrefsKey = 'player_auto_next_v1';
   static const String resumePlaybackPrefsKey = 'player_resume_v1';
   static const String playbackSpeedPrefsKey = 'player_speed_v1';

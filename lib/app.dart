@@ -188,8 +188,11 @@ class _DingXiaoBaoAppState extends State<DingXiaoBaoApp> {
           title: _settingsController.displayAppName,
           debugShowCheckedModeBanner: false,
           themeMode: _settingsController.themeMode,
-          theme: AppTheme.light(),
-          darkTheme: AppTheme.dark(),
+          theme: AppTheme.light(preset: _settingsController.themePreset),
+          darkTheme: AppTheme.dark(
+            preset: _settingsController.themePreset,
+            oledPureBlack: _settingsController.oledPureBlack,
+          ),
           home: _disclaimerAccepted
               ? AdaptiveHomeShell(
                   sourceRepository: _sourceRepository,
