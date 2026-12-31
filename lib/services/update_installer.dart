@@ -1330,14 +1330,17 @@ class UpdateInstaller {
     }
 
     if (platform == UpdatePlatform.android) {
+      final rootDir = await resolveUpdatesDirectory();
+      final rootCanonical = rootDir.resolveSymbolicLinksSync();
       final verifiedSize = await verifyLocalPackageFile(
         filePath: pkg.filePath,
         expectedSize: pkg.fileSize,
         expectedSha256: pkg.sha256,
         platform: platform,
+        updatesDir: rootDir,
       );
       if (verifiedSize == null) {
-        await _safeDelete(File(pkg.filePath));
+        await _safeDeleteWithinUpdatesDir(pkg.filePath, rootCanonical);
         throw UpdateInstallException('安装前复验失败：安装包已变动或损坏，已自动删除，请重新下载。');
       }
       final canInstall = await _androidBridge.canRequestPackageInstalls();
@@ -1345,13 +1348,14 @@ class UpdateInstaller {
         return UpdateLaunchResult.permissionRequired;
       }
       if (beforeLaunchCheck?.call() == false) {
-        await _safeDelete(File(pkg.filePath));
+        await _safeDeleteWithinUpdatesDir(pkg.filePath, rootCanonical);
         throw UpdateInstallException(
           '更新目标已变化，安装包已失效，请重新检查更新。',
           staleTarget: true,
         );
       }
-      return _androidBridge.installApk(pkg.filePath);
+      final canonicalApkPath = await File(pkg.filePath).resolveSymbolicLinks();
+      return _androidBridge.installApk(canonicalApkPath);
     }
 
     // Windows：先温和停止播放/释放媒体句柄，再紧邻启动前做最终复验。
@@ -2147,10 +2151,15 @@ class UpdateInstaller {
   ) async {
     if (targetPath.trim().isEmpty || rootCanonical.trim().isEmpty) return;
     try {
+      // 不跟随符号链接判断实体类型：只允许删除缓存根目录内的真实普通文件，绝不删除越界目标或符号链接目标。
+      final entityType = FileSystemEntity.typeSync(
+        targetPath,
+        followLinks: false,
+      );
+      if (entityType != FileSystemEntityType.file) return;
       final file = File(targetPath);
-      if (!_pathsEqualForPlatform(file.parent.path, rootCanonical)) return;
-      if (!file.existsSync()) return;
-      // 目标本身若是符号链接，解析后必须仍然落在缓存根目录内，否则拒绝删除。
+      final parentCanonical = file.parent.resolveSymbolicLinksSync();
+      if (!_pathsEqualForPlatform(parentCanonical, rootCanonical)) return;
       final resolved = file.resolveSymbolicLinksSync();
       if (!_pathsEqualForPlatform(File(resolved).parent.path, rootCanonical)) {
         return;

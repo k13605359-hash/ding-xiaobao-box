@@ -107,9 +107,7 @@ class MainActivity : FlutterActivity() {
                             if (running != null) {
                                 activeHashTasks.remove(taskId, running)
                             }
-                            if (isCancelled) {
-                                replyOnce(null)
-                            }
+                            replyOnce(null)
                         }
                     }
                     val pending = PendingHashTask(futureTask, replyOnce)
