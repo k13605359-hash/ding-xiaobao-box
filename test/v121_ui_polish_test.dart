@@ -90,6 +90,77 @@ class _Catalogue extends VodService {
   );
 }
 
+class _MultiLineCatalogue extends _Catalogue {
+  @override
+  Future<VodPageResult> fetchPage(
+    VideoSource source, {
+    String? typeId,
+    int page = 1,
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+    bool forceRefresh = false,
+    Duration? timeout,
+  }) async => VodPageResult(
+    page: 1,
+    pageCount: 1,
+    limit: 16,
+    total: 16,
+    categories: const [
+      VodCategory(id: '1', name: '国产剧'),
+      VodCategory(id: '2', name: '国产动漫'),
+    ],
+    items: [
+      _movie,
+      const VodSummary(id: 'ani1', name: '山海动画', typeId: '2', typeName: '国产动漫'),
+    ],
+  );
+
+  @override
+  Future<VodDetail> fetchDetail(
+    VideoSource source,
+    VodSummary summary, {
+    required bool allowLan,
+    bool Function()? allowLanProvider,
+  }) async => VodDetail(
+    id: summary.id,
+    name: summary.name,
+    typeId: summary.typeId,
+    content: '多线路测试简介。',
+    typeName: '华语剧集',
+    playSources: const [
+      PlaySource(
+        name: '直链 m3u8',
+        episodes: [
+          PlayEpisode(
+            title: '第1集',
+            url: 'https://example.com/1.m3u8',
+            isDirectStream: true,
+            resumeId: 'ep1',
+          ),
+          PlayEpisode(
+            title: '第2集',
+            url: 'https://example.com/2.m3u8',
+            isDirectStream: true,
+            resumeId: 'ep2',
+          ),
+        ],
+      ),
+      PlaySource(
+        name: '网页分享线',
+        episodes: [
+          PlayEpisode(
+            title: '第1集',
+            url: 'https://example.com/share/1.html',
+            isDirectStream: false,
+            blockReason: '网页分享页非标准直链',
+            resumeId: 'share1',
+          ),
+        ],
+      ),
+    ],
+  );
+}
+
 // 保留真实 Video、全屏路由和 Flutter 手势树，仅替代原生纹理、解码和时钟。
 class _Streams extends Fake implements PlayerStream {
   @override
@@ -291,7 +362,7 @@ void main() {
     }
     await tester.tap(find.byTooltip('选集'));
     await tester.pumpAndSettle();
-    expect(find.text('选集 · 高清线路'), findsOneWidget);
+    expect(find.text('选集 · 高清线路（30）'), findsOneWidget);
     await tester.tap(find.text('第2集').last);
     await tester.pumpAndSettle();
     final viewport = tester.widget<PlayerViewport>(find.byType(PlayerViewport));
@@ -508,8 +579,12 @@ void main() {
     }
   });
 
-  testWidgets('锁住后不响应拖动和长按，解锁后恢复', (tester) async {
-    final player = await _viewport(tester, _sizes.first);
+  testWidgets('锁住后不响应拖动和长按，解锁后恢复（仅全屏生效）', (tester) async {
+    final player = await _viewport(tester, _sizes[3]);
+    // 非全屏不显示锁屏键，不破坏底部工具栏布局。
+    expect(_key('player_lock'), findsNothing);
+    await tester.tap(find.byTooltip('全屏'));
+    await tester.pumpAndSettle();
     final area = tester.getRect(_key('player_touch_gesture_layer'));
     await tester.tap(_key('player_lock'));
     await tester.pumpAndSettle();
@@ -523,6 +598,13 @@ void main() {
     expect(player.rate, 1);
     expect(player.volume, 100);
     await touch.up();
+    // 锁屏提示 3.5 秒后自动淡出不遮挡画面，轻触画面重新浮现。
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(_key('player_unlock').hitTestable(), findsNothing);
+    await tester.tap(_key('player_locked_shield'));
+    await tester.pumpAndSettle();
+    expect(_key('player_unlock').hitTestable(), findsOneWidget);
     await tester.tap(_key('player_unlock'));
     await tester.pumpAndSettle();
     await tester.dragFrom(
@@ -531,6 +613,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(player.volume, lessThan(100));
+    await tester.tap(find.byTooltip('退出全屏'));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('全屏路由切换音轨，打开面板时不超时，锁定后可解锁退出', (tester) async {
@@ -557,22 +641,27 @@ void main() {
     expect(find.byType(FullscreenInheritedWidget), findsNothing);
   });
 
-  testWidgets('桌面快捷键显示音量提示，锁定时不调音量，宽屏滑杆可用', (tester) async {
+  testWidgets('桌面快捷键显示音量提示，全屏锁定时拦截音量并支持 Esc 解锁退出，宽屏滑杆可用', (tester) async {
     final player = await _viewport(tester, const Size(1280, 800));
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
     expect(player.volume, 95);
     expect(find.text('音量 95%'), findsOneWidget);
+    await tester.tap(_key('player_volume'));
+    await tester.pumpAndSettle();
+    expect(player.volume, closeTo(50, 3));
+    final volBeforeLock = player.volume;
+    await tester.tap(find.byTooltip('全屏'));
+    await tester.pumpAndSettle();
     await tester.tap(_key('player_lock'));
     await tester.pumpAndSettle();
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
-    expect(player.volume, 95);
-    await tester.tap(_key('player_unlock'));
+    expect(player.volume, volBeforeLock);
+    // 全屏锁定时按 Esc 自动解锁并退出全屏。
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    await tester.tap(_key('player_volume'));
-    await tester.pumpAndSettle();
-    expect(player.volume, closeTo(50, 3));
+    expect(find.byType(FullscreenInheritedWidget), findsNothing);
   });
 
   testWidgets('全屏控件闲置淡出，轻触恢复，字幕选单保持可用', (tester) async {
@@ -593,6 +682,129 @@ void main() {
     await tester.pumpAndSettle();
     expect(_key('player_lock').hitTestable(), findsOneWidget);
     await tester.tap(find.byTooltip('退出全屏'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('P1-1：多音轨刚开播为 auto 时默认高亮 isDefault 轨（无默认则第 1 轨）', (tester) async {
+    final player = await _viewport(tester, _sizes[3]);
+    player.selectedAudioTrack = AudioTrack.auto();
+    player.notifyListeners();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('音轨'));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: _key('audio_track_1'),
+        matching: find.byIcon(Icons.done_rounded),
+      ),
+      findsOneWidget,
+    );
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('P1-3：系统返回退出全屏时自动解锁，再次进入全屏不残留锁定态', (tester) async {
+    await _viewport(tester, _sizes[3]);
+    await tester.tap(find.byTooltip('全屏'));
+    await tester.pumpAndSettle();
+    await tester.tap(_key('player_lock'));
+    await tester.pumpAndSettle();
+    expect(_key('player_unlock'), findsOneWidget);
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenInheritedWidget), findsNothing);
+
+    await tester.tap(find.byTooltip('全屏'));
+    await tester.pumpAndSettle();
+    expect(_key('player_lock'), findsOneWidget);
+    expect(_key('player_unlock'), findsNothing);
+    await tester.tap(find.byTooltip('退出全屏'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('桌面侧栏折叠状态与首页隐藏货架配置跨重启持久化', (tester) async {
+    await _home(tester, const Size(1280, 800), filled: true);
+    expect(tester.getSize(_key('desktop_sidebar')).width, greaterThan(150));
+    await tester.tap(_key('sidebar_toggle'));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(_key('desktop_sidebar')).width, 72);
+
+    // 模拟冷重启，确认侧栏折叠状态持久化生效。
+    final reloaded = AppSettingsController();
+    await reloaded.load();
+    addTearDown(reloaded.dispose);
+    expect(reloaded.sidebarCollapsed, isTrue);
+
+    await reloaded.setHomeShelfHidden('anime', true);
+    await reloaded.setHomeShelfHidden('invalid_channel', true);
+    expect(reloaded.hiddenHomeShelves, {'anime'});
+
+    final reloadedAgain = AppSettingsController();
+    await reloadedAgain.load();
+    addTearDown(reloadedAgain.dispose);
+    expect(reloadedAgain.isHomeShelfHidden('anime'), isTrue);
+    expect(reloadedAgain.isHomeShelfHidden('movies'), isFalse);
+  });
+
+  testWidgets('选集弹层支持多线路切换、非直链提示、正倒序切换与换源入口', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(720, 600);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    SharedPreferences.setMockInitialValues({
+      AppMeta.sourcesPrefsKey: jsonEncode([
+        {
+          'id': 's1',
+          'name': '主力源',
+          'type': 'standardJson',
+          'url': 'https://example.com/api1',
+          'createdAt': '2026-01-01T00:00:00Z',
+        },
+        {
+          'id': 's2',
+          'name': '备用源',
+          'type': 'standardJson',
+          'url': 'https://example.com/api2',
+          'createdAt': '2026-01-02T00:00:00Z',
+        },
+      ]),
+    });
+
+    await tester.pumpWidget(
+      DingXiaoBaoApp(
+        initialDisclaimerAccepted: true,
+        enableNativePlayer: false,
+        enableAutoUpdateCheck: false,
+        vodService: _MultiLineCatalogue(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 首页货架管理芯片可打开并隐藏指定频道货架
+    await tester.tap(_key('manage_home_shelves_chip'));
+    await tester.pumpAndSettle();
+    expect(_key('shelf_toggle_anime'), findsOneWidget);
+    await tester.tap(_key('shelf_toggle_anime'));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('频道货架（隐 1）'), findsOneWidget);
+
+    await tester.tap(find.text('立即观看').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+
+    // 含正倒序、换源按钮、多线路芯片，点击非直链线路给出明确提示
+    expect(_key('sheet_episode_reverse_toggle'), findsOneWidget);
+    expect(_key('sheet_switch_source_btn'), findsOneWidget);
+    expect(_key('sheet_line_chip_1'), findsOneWidget);
+    await tester.tap(_key('sheet_line_chip_1'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('非直链'), findsWidgets);
+    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
   });
 

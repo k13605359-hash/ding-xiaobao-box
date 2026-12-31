@@ -68,6 +68,7 @@ class _SeekStrip extends StatefulWidget {
 class _SeekStripState extends State<_SeekStrip> {
   double? _preview;
   int? _generation;
+  int _seekSeq = 0;
 
   @override
   Widget build(BuildContext context) {
@@ -112,19 +113,30 @@ class _SeekStripState extends State<_SeekStrip> {
               Duration(milliseconds: (duration * value).round()),
             ),
             onChangeStart: (_) {
+              _seekSeq++;
               _generation = player.playbackGeneration;
               widget.onDragging(true);
             },
             onChanged: enabled ? (v) => setState(() => _preview = v) : null,
             onChangeEnd: (v) {
-              setState(() => _preview = null);
               widget.onDragging(false);
-              if (_generation != player.playbackGeneration ||
-                  !player.hasActiveMedia) {
+              final gen = _generation;
+              final seq = ++_seekSeq;
+              if (gen != player.playbackGeneration || !player.hasActiveMedia) {
+                setState(() => _preview = null);
                 return;
               }
+              setState(() => _preview = v);
               final target = Duration(milliseconds: (duration * v).round());
-              unawaited(player.seekRelative(target - player.position));
+              unawaited(() async {
+                try {
+                  await player.seekRelative(target - player.position);
+                } finally {
+                  if (mounted && _seekSeq == seq) {
+                    setState(() => _preview = null);
+                  }
+                }
+              }());
             },
           ),
         );
@@ -207,6 +219,21 @@ class _TrackSheet extends StatelessWidget {
           builder: (context, _) {
             final stale = generation != player.playbackGeneration;
             final tracks = stale ? <AudioTrack>[] : player.audioTracks;
+            // media_kit 刚起播时 state.track.audio 为 'auto'，此时兜底高亮默认轨（或第 1 条）。
+            final rawSelectedId = player.selectedAudioTrack?.id;
+            final effectiveSelectedId =
+                (rawSelectedId != null &&
+                    rawSelectedId != 'auto' &&
+                    rawSelectedId != 'no' &&
+                    tracks.any((t) => t.id == rawSelectedId))
+                ? rawSelectedId
+                : (tracks.isEmpty
+                      ? null
+                      : (tracks
+                                .where((t) => t.isDefault == true)
+                                .firstOrNull ??
+                            tracks.first)
+                            .id);
             return ListView(
               shrinkWrap: true,
               primary: false,
@@ -231,8 +258,7 @@ class _TrackSheet extends StatelessWidget {
                 for (final track in tracks)
                   Builder(
                     builder: (context) {
-                      final selected =
-                          player.selectedAudioTrack?.id == track.id;
+                      final selected = effectiveSelectedId == track.id;
                       final title = label(track);
                       final details =
                           [

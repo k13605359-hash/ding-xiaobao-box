@@ -43,6 +43,8 @@ abstract final class AppMeta {
   static const String webDavConnectionsPrefsKey = 'webdav_connections_v1';
   static const String activeWebDavConnectionPrefsKey =
       'active_webdav_connection_v1';
+  static const String hiddenHomeShelvesPrefsKey = 'ui_hidden_home_shelves_v1';
+  static const String sidebarCollapsedPrefsKey = 'ui_sidebar_collapsed_v1';
 
   static const String repoOwner = 'k13605359-hash';
   static const String repoName = 'ding-xiaobao-box';

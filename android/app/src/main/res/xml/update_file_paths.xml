@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 仅授权分享应用私有缓存下 updates/ 目录内的官方更新包，严禁扩大至根存储或整目录。 -->
+    <cache-path
+        name="updates"
+        path="updates/" />
+</paths>

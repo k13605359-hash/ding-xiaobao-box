@@ -111,7 +111,23 @@ class _SettingsPageState extends State<SettingsPage> {
     ).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _prepareForUpdateExit() async {
+    await widget.playerController.stop();
+  }
+
   Future<void> _checkUpdatesNow() async {
+    final existing = widget.updateService.availableUpdate;
+    if (existing != null && widget.updateService.installState.isActive) {
+      await UpdateDialog.show(
+        context,
+        currentVersion: widget.updateService.currentVersion,
+        release: existing,
+        settingsController: widget.settingsController,
+        updateService: widget.updateService,
+        onBeforeAppExit: _prepareForUpdateExit,
+      );
+      return;
+    }
     final res = await widget.updateService.checkForUpdates(
       manual: true,
       settings: widget.settingsController,
@@ -125,6 +141,8 @@ class _SettingsPageState extends State<SettingsPage> {
         currentVersion: res.currentVersion,
         release: res.release!,
         settingsController: widget.settingsController,
+        updateService: widget.updateService,
+        onBeforeAppExit: _prepareForUpdateExit,
       );
       return;
     }
@@ -905,8 +923,18 @@ class _SettingsPageState extends State<SettingsPage> {
                                     : '版本更新检查',
                               ),
                               subtitle: Text(
-                                widget.updateService.lastStatusMessage ??
-                                    '当前版本 v${AppMeta.appVersion}',
+                                widget.updateService.installState.isActive
+                                    ? (widget
+                                              .updateService
+                                              .installState
+                                              .message ??
+                                          widget
+                                              .updateService
+                                              .installState
+                                              .errorMessage ??
+                                          '正在更新…')
+                                    : (widget.updateService.lastStatusMessage ??
+                                          '当前版本 v${AppMeta.appVersion}'),
                               ),
                               trailing: FilledButton.tonal(
                                 onPressed: widget.updateService.checking
@@ -915,7 +943,22 @@ class _SettingsPageState extends State<SettingsPage> {
                                 child: Text(
                                   widget.updateService.checking
                                       ? '检查中…'
-                                      : '检查更新',
+                                      : (widget
+                                                .updateService
+                                                .installState
+                                                .isBusy
+                                            ? '查看进度'
+                                            : (widget
+                                                      .updateService
+                                                      .installState
+                                                      .hasReadyPackage
+                                                  ? '安装更新'
+                                                  : (widget
+                                                                .updateService
+                                                                .availableUpdate !=
+                                                            null
+                                                        ? '立即更新'
+                                                        : '检查更新'))),
                                 ),
                               ),
                             ),
@@ -947,7 +990,7 @@ class _SettingsPageState extends State<SettingsPage> {
                               '1. 纯数据解析，无 JS/JAR 插件沙箱或 WebView 脚本执行。\n'
                               '2. 严格 http/https 白名单 + 内核协议收紧（禁 file://）+ ytdl=no + 播放与重连 Fail-Closed DNS 校验；局域网源开关：${settings.allowLanSources ? "已开启" : "已关闭（默认隔离）"}。\n'
                               '3. 接口、批量订阅与封面均走 SafeHttpClient（10 秒超时、最多 3 次逐跳校验重定向、体积上限），简介剥离全部 HTML/script。\n'
-                              '4. 最小权限（Android 仅 INTERNET，选图走系统 SAF 零额外存储权限）、零遥测、全部数据纯本地存储。\n'
+                              '4. 最小权限（Android 仅 INTERNET 与应用内安装更新所需的 REQUEST_INSTALL_PACKAGES，选文件走系统 SAF 零额外存储权限）、零遥测、全部数据纯本地存储。\n'
                               '5. 干净供应链：仅依赖 Flutter 官方插件与 media_kit，安装包由 GitHub Actions 从零编译。\n'
                               '6. 日志与报错自动脱敏 token / key / auth / pwd 及 URL 账号密码。',
                               style: theme.textTheme.bodySmall?.copyWith(

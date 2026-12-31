@@ -86,6 +86,8 @@ class AppSettingsController extends ChangeNotifier {
       SubtitleBgOpacityPreset.light;
   bool _compatibleDecodeMode = false;
   bool _touchGesturesEnabled = true;
+  Set<String> _hiddenHomeShelves = <String>{};
+  bool _sidebarCollapsed = false;
   bool _loaded = false;
 
   bool get allowLanSources => _allowLanSources;
@@ -122,6 +124,11 @@ class AppSettingsController extends ChangeNotifier {
       _subtitleBgOpacityPreset;
   bool get compatibleDecodeMode => _compatibleDecodeMode;
   bool get touchGesturesEnabled => _touchGesturesEnabled;
+  Set<String> get hiddenHomeShelves =>
+      Set<String>.unmodifiable(_hiddenHomeShelves);
+  bool isHomeShelfHidden(String channelName) =>
+      _hiddenHomeShelves.contains(channelName);
+  bool get sidebarCollapsed => _sidebarCollapsed;
 
   bool get loaded => _loaded;
 
@@ -169,6 +176,11 @@ class AppSettingsController extends ChangeNotifier {
         prefs.getBool(AppMeta.compatibleDecodeModePrefsKey) ?? false;
     _touchGesturesEnabled =
         prefs.getBool(AppMeta.touchGesturesEnabledPrefsKey) ?? true;
+    _hiddenHomeShelves = _sanitizeHiddenShelves(
+      prefs.getStringList(AppMeta.hiddenHomeShelvesPrefsKey),
+    );
+    _sidebarCollapsed =
+        prefs.getBool(AppMeta.sidebarCollapsedPrefsKey) ?? false;
 
     final savedIconPath = prefs.getString(AppMeta.customAppIconPathPrefsKey);
     _customAppIconPath = null;
@@ -536,6 +548,64 @@ class AppSettingsController extends ChangeNotifier {
     await prefs.setBool(AppMeta.compatibleDecodeModePrefsKey, enabled);
   }
 
+  static const Set<String> _validHomeShelfNames = {
+    'movies',
+    'series',
+    'variety',
+    'anime',
+  };
+
+  static Set<String> _sanitizeHiddenShelves(Iterable<String>? raw) {
+    if (raw == null) return <String>{};
+    return {
+      for (final item in raw)
+        if (_validHomeShelfNames.contains(item.trim())) item.trim(),
+    };
+  }
+
+  Future<void> setHomeShelfHidden(String channelName, bool hidden) async {
+    final clean = channelName.trim();
+    if (!_validHomeShelfNames.contains(clean)) return;
+    final next = Set<String>.from(_hiddenHomeShelves);
+    final changed = hidden ? next.add(clean) : next.remove(clean);
+    if (!changed) return;
+    _hiddenHomeShelves = next;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    if (next.isEmpty) {
+      await prefs.remove(AppMeta.hiddenHomeShelvesPrefsKey);
+    } else {
+      await prefs.setStringList(
+        AppMeta.hiddenHomeShelvesPrefsKey,
+        next.toList()..sort(),
+      );
+    }
+  }
+
+  Future<void> setHiddenHomeShelves(Iterable<String> names) async {
+    final next = _sanitizeHiddenShelves(names);
+    if (setEquals(_hiddenHomeShelves, next)) return;
+    _hiddenHomeShelves = next;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    if (next.isEmpty) {
+      await prefs.remove(AppMeta.hiddenHomeShelvesPrefsKey);
+    } else {
+      await prefs.setStringList(
+        AppMeta.hiddenHomeShelvesPrefsKey,
+        next.toList()..sort(),
+      );
+    }
+  }
+
+  Future<void> setSidebarCollapsed(bool collapsed) async {
+    if (_sidebarCollapsed == collapsed) return;
+    _sidebarCollapsed = collapsed;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppMeta.sidebarCollapsedPrefsKey, collapsed);
+  }
+
   Future<void> setTouchGesturesEnabled(bool enabled) async {
     if (_touchGesturesEnabled == enabled) return;
     _touchGesturesEnabled = enabled;
@@ -557,6 +627,9 @@ class AppSettingsController extends ChangeNotifier {
         'compatibleDecodeMode': _compatibleDecodeMode,
         'touchGesturesEnabled': _touchGesturesEnabled,
         'autoCheckUpdate': _autoCheckUpdate,
+        if (_hiddenHomeShelves.isNotEmpty)
+          'hiddenHomeShelves': _hiddenHomeShelves.toList()..sort(),
+        if (_sidebarCollapsed) 'sidebarCollapsed': _sidebarCollapsed,
         if (_customAppName.isNotEmpty) 'customAppName': _customAppName,
       };
 
@@ -604,6 +677,14 @@ class AppSettingsController extends ChangeNotifier {
     final autoUpdate = json['autoCheckUpdate'];
     if (autoUpdate is bool) {
       await setAutoCheckUpdate(autoUpdate);
+    }
+    final hiddenShelves = json['hiddenHomeShelves'];
+    if (hiddenShelves is List) {
+      await setHiddenHomeShelves(hiddenShelves.whereType<String>());
+    }
+    final collapsed = json['sidebarCollapsed'];
+    if (collapsed is bool) {
+      await setSidebarCollapsed(collapsed);
     }
     final brandName = json['customAppName'];
     if (brandName is String) {

@@ -88,8 +88,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
   // media_kit 全屏是另一条路由。普通/全屏共用状态，通过 controls 构建同一套画面控件。
   final _surface = ValueNotifier<int>(0);
   Timer? _hideTimer;
+  Timer? _lockHintTimer;
   bool _controlsVisible = true;
   bool _locked = false;
+  bool _lockHintVisible = false;
   bool _remaining = false;
   bool _draggingThumb = false;
   bool _menuOpen = false;
@@ -120,8 +122,36 @@ class _PlayerViewportState extends State<PlayerViewport> {
     _setControls(true);
   }
 
+  void _revealLockHint() {
+    _lockHintTimer?.cancel();
+    if (!_locked) return;
+    if (!_lockHintVisible) {
+      _lockHintVisible = true;
+      _repaintSurface();
+    }
+    _lockHintTimer = Timer(const Duration(milliseconds: 3500), () {
+      if (mounted && _locked) {
+        _lockHintVisible = false;
+        _repaintSurface();
+      }
+    });
+  }
+
+  void _unlockIfLocked() {
+    if (!_locked) return;
+    _lockHintTimer?.cancel();
+    _locked = false;
+    _lockHintVisible = false;
+    if (mounted) {
+      setState(() {});
+      _repaintSurface();
+      _setControls(true);
+    }
+  }
+
   void _toggleLock() {
     _hideTimer?.cancel();
+    _lockHintTimer?.cancel();
     _endTempSpeed(silent: true);
     _handleHorizontalDragCancel();
     _handleVerticalDragCancel();
@@ -129,9 +159,17 @@ class _PlayerViewportState extends State<PlayerViewport> {
     _draggingThumb = false;
     _lastTapAt = null;
     _lastDoubleTapAt = null;
-    setState(() => _locked = !_locked);
+    final nextLocked = !_locked;
+    setState(() {
+      _locked = nextLocked;
+      _lockHintVisible = nextLocked;
+    });
     _repaintSurface();
-    if (!_locked) _setControls(true);
+    if (nextLocked) {
+      _revealLockHint();
+    } else {
+      _setControls(true);
+    }
   }
 
   void _setMenuOpen(bool value) {
@@ -222,6 +260,11 @@ class _PlayerViewportState extends State<PlayerViewport> {
       if (_tempSpeedActive) {
         _endTempSpeed(silent: true);
       }
+      _unlockIfLocked();
+    } else if (_locked &&
+        !widget.playerController.hasActiveMedia &&
+        !widget.playerController.isOpening) {
+      _unlockIfLocked();
     }
   }
 
@@ -233,6 +276,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
       unawaited(widget.playerController.setRate(_rateBeforeTempSpeed));
     }
     _hideTimer?.cancel();
+    _lockHintTimer?.cancel();
     _surface.dispose();
     _osdTimer?.cancel();
     super.dispose();
@@ -287,8 +331,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
     }
   }
 
-  void _handleCanvasTapDown() {
-    widget.onRequestFocus?.call();
+  void _handleCanvasTapDown({required bool requestFocus}) {
+    if (requestFocus) {
+      widget.onRequestFocus?.call();
+    }
     final now = DateTime.now();
     if (_lastTapAt != null &&
         now.difference(_lastTapAt!) < const Duration(milliseconds: 320)) {
@@ -471,7 +517,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
 
   Future<void> _openSubtitleSheet([BuildContext? anchorContext]) async {
     final player = widget.playerController;
-    await showModalBottomSheet<void>(
+    final action = await showModalBottomSheet<String>(
       context: anchorContext ?? context,
       useRootNavigator: true,
       isScrollControlled: true,
@@ -560,10 +606,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                             ? null
                             : const Text('请先开始播放剧集后再加载外挂字幕'),
                         onTap: hasMedia
-                            ? () {
-                                Navigator.of(sheetContext).pop();
-                                unawaited(_loadRemoteSubtitle(anchorContext));
-                              }
+                            ? () => Navigator.of(sheetContext).pop('remote')
                             : null,
                       ),
                       ListTile(
@@ -575,10 +618,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                             ? null
                             : const Text('请先开始播放剧集后再加载外挂字幕'),
                         onTap: hasMedia
-                            ? () {
-                                Navigator.of(sheetContext).pop();
-                                unawaited(_loadLocalSubtitle(anchorContext));
-                              }
+                            ? () => Navigator.of(sheetContext).pop('local')
                             : null,
                       ),
                       Padding(
@@ -727,6 +767,20 @@ class _PlayerViewportState extends State<PlayerViewport> {
         );
       },
     );
+    if (!mounted || action == null) return;
+    if (anchorContext != null && !anchorContext.mounted) {
+      if (action == 'remote') {
+        await _loadRemoteSubtitle(null);
+      } else if (action == 'local') {
+        await _loadLocalSubtitle(null);
+      }
+      return;
+    }
+    if (action == 'remote') {
+      await _loadRemoteSubtitle(anchorContext);
+    } else if (action == 'local') {
+      await _loadLocalSubtitle(anchorContext);
+    }
   }
 
   bool _isSubtitleRequestStale(int reqSeq, int generation, String playingUrl) {
@@ -1300,9 +1354,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
     final player = widget.playerController;
     return Listener(
       behavior: HitTestBehavior.opaque,
-      onPointerDown: (_) {
-        if (!fullscreen) _handleCanvasTapDown();
-      },
+      onPointerDown: (_) => _handleCanvasTapDown(requestFocus: !fullscreen),
       onPointerSignal: (event) {
         if (event is PointerScrollEvent && player.hasActiveMedia) {
           GestureBinding.instance.pointerSignalResolver.register(event, (_) {
@@ -1491,9 +1543,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
                     _gestures(context, fullscreen)
                   else
                     GestureDetector(
+                      key: const ValueKey('player_locked_shield'),
                       behavior: HitTestBehavior.opaque,
                       onPanStart: (_) {},
-                      onTap: () {},
+                      onTap: _revealLockHint,
                     ),
                   if (player.hasPlaybackError && !player.isOpening)
                     IgnorePointer(
@@ -1644,7 +1697,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                         ],
                       ),
                     ),
-                  if (active || hasVideo || _locked)
+                  if (fullscreen && (active || hasVideo || _locked))
                     SafeArea(
                       top: false,
                       bottom: false,
@@ -1653,9 +1706,11 @@ class _PlayerViewportState extends State<PlayerViewport> {
                         child: Padding(
                           padding: const EdgeInsets.only(left: 6),
                           child: IgnorePointer(
-                            ignoring: !_locked && !visible,
+                            ignoring: _locked ? !_lockHintVisible : !visible,
                             child: AnimatedOpacity(
-                              opacity: _locked || visible ? 1 : 0,
+                              opacity: (_locked ? _lockHintVisible : visible)
+                                  ? 1
+                                  : 0,
                               duration: AppTheme.quick,
                               child: IconButton.filled(
                                 key: ValueKey(
@@ -1689,10 +1744,17 @@ class _PlayerViewportState extends State<PlayerViewport> {
             if (_locked) {
               return Focus(
                 autofocus: true,
-                onKeyEvent: (_, event) =>
-                    event.logicalKey == LogicalKeyboardKey.escape
-                    ? KeyEventResult.ignored
-                    : KeyEventResult.handled,
+                onKeyEvent: (_, event) {
+                  if (event.logicalKey == LogicalKeyboardKey.escape) {
+                    if (event is KeyDownEvent && fullscreen) {
+                      _unlockIfLocked();
+                      unawaited(exitFullscreen(context));
+                      return KeyEventResult.handled;
+                    }
+                    return KeyEventResult.ignored;
+                  }
+                  return KeyEventResult.handled;
+                },
                 child: layer,
               );
             }
@@ -1747,6 +1809,10 @@ class _PlayerViewportState extends State<PlayerViewport> {
                               key: widget.videoKey,
                               controller: videoController,
                               controls: _videoControls,
+                              onExitFullscreen: () async {
+                                _unlockIfLocked();
+                                await defaultExitNativeFullscreen();
+                              },
                               subtitleViewConfiguration:
                                   SubtitleViewConfiguration(
                                     visible: player.subtitlesEnabled,
@@ -1794,7 +1860,7 @@ class _PlayerViewportState extends State<PlayerViewport> {
                   ),
                 ),
               ),
-              if (!_locked) _buildFooter(context),
+              _buildFooter(context),
             ],
           ),
         );
@@ -1929,7 +1995,21 @@ class PlayerKeyboardScope extends StatelessWidget {
     final viewport = videoKey.currentContext
         ?.findAncestorStateOfType<_PlayerViewportState>();
     if (viewport != null) {
-      if (viewport._locked) return KeyEventResult.handled;
+      if (viewport._locked) {
+        final isPlayerKey = key == LogicalKeyboardKey.space ||
+            key == LogicalKeyboardKey.mediaPlayPause ||
+            key == LogicalKeyboardKey.arrowLeft ||
+            key == LogicalKeyboardKey.arrowRight ||
+            key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown ||
+            key == LogicalKeyboardKey.keyM ||
+            key == LogicalKeyboardKey.bracketLeft ||
+            key == LogicalKeyboardKey.bracketRight ||
+            key == LogicalKeyboardKey.keyF ||
+            key == LogicalKeyboardKey.keyN ||
+            key == LogicalKeyboardKey.keyP;
+        return isPlayerKey ? KeyEventResult.handled : KeyEventResult.ignored;
+      }
       // 页面获得焦点时沿用播放器内的快捷键与 OSD；编辑框、组合键、非全屏 Esc 不接管。
       final repeatable = {
         LogicalKeyboardKey.arrowLeft,

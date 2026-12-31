@@ -72,7 +72,7 @@ abstract final class AppButtons {
           (states) =>
               states.contains(WidgetState.focused) &&
                   !states.contains(WidgetState.disabled)
-              ? BorderSide(color: colors.onPrimary, width: 2)
+              ? BorderSide(color: colors.inverseSurface, width: 2)
               : BorderSide.none,
         ),
         shadowColor: WidgetStatePropertyAll(

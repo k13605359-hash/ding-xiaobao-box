@@ -15,6 +15,8 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\DingXiaoBaoBox
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
+CloseApplications=yes
+RestartApplications=no
 SetupIconFile=..\..\windows\runner\resources\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 OutputDir=..\..\dist\windows
@@ -40,3 +42,4 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall skipifnotsilent

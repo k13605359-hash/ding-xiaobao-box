@@ -100,6 +100,7 @@ class _BrowsePageState extends State<BrowsePage> {
 
   VideoSource? _loadedSource;
   bool? _loadedAllowLan;
+  Set<String> _loadedHiddenShelves = const {};
   String? _selectedTypeId;
   int _requestSeq = 0;
 
@@ -271,6 +272,13 @@ class _BrowsePageState extends State<BrowsePage> {
   void _syncWithActiveSource() {
     final active = _activeSource;
     final allowLan = widget.settingsController.allowLanSources;
+    final hiddenShelves = widget.settingsController.hiddenHomeShelves;
+    final shelvesVisibilityChanged =
+        hiddenShelves.length != _loadedHiddenShelves.length ||
+        !hiddenShelves.every(_loadedHiddenShelves.contains);
+    if (shelvesVisibilityChanged) {
+      _loadedHiddenShelves = Set<String>.unmodifiable(hiddenShelves);
+    }
     final lanRevoked = _loadedAllowLan == true && !allowLan;
     final validTags = widget.sourceRepository.allTags;
     final validSources = <String, VideoSource>{
@@ -388,8 +396,13 @@ class _BrowsePageState extends State<BrowsePage> {
       }
     } else if (reloadCrossAfterLanRevoked) {
       unawaited(_loadCrossSourceLatest(forceRefresh: true));
-    } else if (crossDirty && mounted) {
+    } else if ((crossDirty || shelvesVisibilityChanged) && mounted) {
       setState(() {});
+      if (shelvesVisibilityChanged &&
+          widget.activeChannel == BrowseChannel.home &&
+          _directory.hasStructuredChannels) {
+        _maybeLoadHomeShelves(active, _directory, forceRefresh: false);
+      }
     }
   }
 
@@ -613,26 +626,45 @@ class _BrowsePageState extends State<BrowsePage> {
     CategoryChannelDirectory directory, {
     required bool forceRefresh,
   }) {
+    final visibleShelves = directory.availableShelves
+        .where(
+          (g) => !widget.settingsController.isHomeShelfHidden(g.channel.name),
+        )
+        .toList();
+    if (visibleShelves.isEmpty) {
+      if (_shelvesLoading) setState(() => _shelvesLoading = false);
+      return;
+    }
+
     final cacheKey = _sourceCacheKey(
       source,
       widget.settingsController.allowLanSources,
     );
-    if (!forceRefresh &&
+    final allVisibleLoaded =
         _shelvesLoadedSourceKey == cacheKey &&
-        _channelShelves.isNotEmpty) {
+        visibleShelves.every((g) => _channelShelves.containsKey(g.channel));
+    if (!forceRefresh && allVisibleLoaded) {
       return;
     }
-    final shelves = directory.availableShelves;
-    if (shelves.isEmpty) return;
+
+    final toFetch = forceRefresh || _shelvesLoadedSourceKey != cacheKey
+        ? visibleShelves
+        : visibleShelves
+              .where((g) => !_channelShelves.containsKey(g.channel))
+              .toList();
+    if (toFetch.isEmpty) return;
 
     final shelfSeq = ++_shelfSeq;
+    final prevShelves = _shelvesLoadedSourceKey == cacheKey && !forceRefresh
+        ? Map<BrowseChannel, List<VodSummary>>.from(_channelShelves)
+        : <BrowseChannel, List<VodSummary>>{};
     _shelvesLoadedSourceKey = cacheKey;
     setState(() => _shelvesLoading = true);
 
     unawaited(() async {
-      final fetched = <BrowseChannel, List<VodSummary>>{};
+      final fetched = <BrowseChannel, List<VodSummary>>{...prevShelves};
       await Future.wait([
-        for (final group in shelves)
+        for (final group in toFetch)
           () async {
             final primaryCat = group.subCategories.first;
             try {
@@ -670,6 +702,83 @@ class _BrowsePageState extends State<BrowsePage> {
         _shelvesLoading = false;
       });
     }());
+  }
+
+  Future<void> _openShelfVisibilitySheet(VideoSource active) async {
+    final shelves = _directory.availableShelves;
+    if (shelves.isEmpty) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        child: ListenableBuilder(
+          listenable: widget.settingsController,
+          builder: (context, _) {
+            final hiddenCount = shelves
+                .where(
+                  (g) => widget.settingsController.isHomeShelfHidden(
+                    g.channel.name,
+                  ),
+                )
+                .length;
+            return SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: SectionHeading(
+                          Icons.view_agenda_outlined,
+                          '首页频道货架',
+                        ),
+                      ),
+                      if (hiddenCount > 0)
+                        TextButton(
+                          onPressed: () => unawaited(
+                            widget.settingsController.setHiddenHomeShelves(
+                              const [],
+                            ),
+                          ),
+                          child: const Text('全部显示'),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '关闭不常看的频道货架，可让首页更清爽（仍可从侧栏或顶栏进入对应频道）。',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final group in shelves)
+                    SwitchListTile(
+                      key: ValueKey('shelf_toggle_${group.channel.name}'),
+                      secondary: Icon(_channelIcon(group.channel)),
+                      title: Text(group.channel.shelfTitle),
+                      value: !widget.settingsController.isHomeShelfHidden(
+                        group.channel.name,
+                      ),
+                      onChanged: (shown) => unawaited(
+                        widget.settingsController.setHomeShelfHidden(
+                          group.channel.name,
+                          !shown,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    if (!mounted) return;
+    _maybeLoadHomeShelves(active, _directory, forceRefresh: false);
   }
 
   void _openDetail(
@@ -879,8 +988,18 @@ class _BrowsePageState extends State<BrowsePage> {
     );
   }
 
-  Widget _buildHomeExploreBar(ThemeData theme, ColorScheme colorScheme) {
+  Widget _buildHomeExploreBar(
+    ThemeData theme,
+    ColorScheme colorScheme,
+    VideoSource active,
+  ) {
     final tags = widget.sourceRepository.allTags;
+    final availableShelves = _directory.availableShelves;
+    final hiddenCount = availableShelves
+        .where(
+          (g) => widget.settingsController.isHomeShelfHidden(g.channel.name),
+        )
+        .length;
     return Padding(
       padding: const EdgeInsets.only(bottom: 14),
       child: Wrap(
@@ -904,6 +1023,15 @@ class _BrowsePageState extends State<BrowsePage> {
               unawaited(_loadCrossSourceLatest());
             },
           ),
+          if (!_crossSourceMode && availableShelves.isNotEmpty)
+            ActionChip(
+              key: const ValueKey('manage_home_shelves_chip'),
+              avatar: const Icon(Icons.view_agenda_outlined, size: 16),
+              label: Text(
+                hiddenCount > 0 ? '频道货架（隐 $hiddenCount）' : '频道货架',
+              ),
+              onPressed: () => unawaited(_openShelfVisibilitySheet(active)),
+            ),
           if (tags.isNotEmpty)
             FilterChip(
               label: const Text('全部标签'),
@@ -1474,6 +1602,12 @@ class _BrowsePageState extends State<BrowsePage> {
                 _errorMessage == null &&
                 _selectedTypeId == null
             ? _directory.availableShelves
+                  .where(
+                    (g) => !widget.settingsController.isHomeShelfHidden(
+                      g.channel.name,
+                    ),
+                  )
+                  .toList()
             : const <CategoryChannelGroup>[];
 
         return CustomScrollView(
@@ -1513,7 +1647,8 @@ class _BrowsePageState extends State<BrowsePage> {
                               _toggleFeaturedFavorite(active, item),
                         ),
                       ),
-                    if (isHome) _buildHomeExploreBar(theme, colorScheme),
+                    if (isHome)
+                      _buildHomeExploreBar(theme, colorScheme, active),
                     if (isHome && !_crossSourceMode && shelfGroups.isNotEmpty)
                       for (final group in shelfGroups)
                         if ((_channelShelves[group.channel] ?? const [])

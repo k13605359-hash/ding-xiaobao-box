@@ -1,5 +1,184 @@
 package com.dingxiaobao.ding_xiaobao_box
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
-class MainActivity : FlutterActivity()
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val UPDATER_CHANNEL = "com.dingxiaobao.ding_xiaobao_box/updater"
+        private const val UPDATES_DIR_NAME = "updates"
+        private const val MAX_UPDATE_BYTES = 200L * 1024L * 1024L
+    }
+
+    private val hashExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            UPDATER_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getUpdateCacheDir" -> {
+                    try {
+                        val dir = ensureUpdatesDir()
+                        result.success(dir.canonicalPath)
+                    } catch (e: Exception) {
+                        result.error("UPDATE_DIR_ERROR", e.message, null)
+                    }
+                }
+
+                "canRequestPackageInstalls" -> {
+                    result.success(canInstallPackages())
+                }
+
+                "openInstallPermissionSettings" -> {
+                    result.success(openUnknownSourcesSettings())
+                }
+
+                "computeSha256" -> {
+                    val rawPath = call.argument<String>("path")
+                    val trusted = resolveTrustedUpdateFile(rawPath, allowPart = true)
+                    if (trusted == null) {
+                        result.success(null)
+                        return@setMethodCallHandler
+                    }
+                    hashExecutor.execute {
+                        val digestHex = computeSha256Hex(trusted)
+                        runOnUiThread {
+                            try {
+                                result.success(digestHex)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+
+                "installApk" -> {
+                    val rawPath = call.argument<String>("path")
+                    val trusted = resolveTrustedUpdateFile(rawPath, allowPart = false)
+                    if (trusted == null) {
+                        result.error("INVALID_PATH", "更新包路径不合法或不在安全缓存目录内。", null)
+                        return@setMethodCallHandler
+                    }
+                    if (!canInstallPackages()) {
+                        result.success("permission_required")
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val authority = "$packageName.update_file_provider"
+                        val contentUri = FileProvider.getUriForFile(this, authority, trusted)
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(contentUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success("launched")
+                    } catch (e: Exception) {
+                        result.error("INSTALL_LAUNCH_FAILED", e.message, null)
+                    }
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        hashExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun ensureUpdatesDir(): File {
+        val dir = File(cacheDir, UPDATES_DIR_NAME)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun canInstallPackages(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    private fun openUnknownSourcesSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return true
+        }
+        return try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveTrustedUpdateFile(rawPath: String?, allowPart: Boolean): File? {
+        if (rawPath.isNullOrBlank() || rawPath.contains('\u0000')) {
+            return null
+        }
+        return try {
+            val root = ensureUpdatesDir().canonicalFile
+            val candidate = File(rawPath).canonicalFile
+            if (candidate.parentFile != root || !candidate.isFile) {
+                return null
+            }
+            val size = candidate.length()
+            if (size <= 0L || size > MAX_UPDATE_BYTES) {
+                return null
+            }
+            val lower = candidate.name.lowercase()
+            val validExt = lower.endsWith(".apk") || (allowPart && lower.endsWith(".apk.part"))
+            if (!validExt) {
+                return null
+            }
+            candidate
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun computeSha256Hex(file: File): String? {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            val bytes = digest.digest()
+            val sb = StringBuilder(bytes.size * 2)
+            for (b in bytes) {
+                sb.append(String.format("%02x", b.toInt() and 0xff))
+            }
+            sb.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

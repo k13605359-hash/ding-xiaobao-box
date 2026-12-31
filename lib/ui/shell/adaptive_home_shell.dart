@@ -118,7 +118,6 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   final MenuController _profileMenuController = MenuController();
 
   int _selectedIndex = _homeIndex;
-  bool _collapsed = false;
   final Set<int> _visitedTabs = <int>{_homeIndex};
   BrowseChannel _activeChannel = BrowseChannel.home;
   bool _autoUpdateTriggered = false;
@@ -181,6 +180,10 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
     unawaited(_runBackgroundUpdateCheck());
   }
 
+  Future<void> _prepareForUpdateExit() async {
+    await widget.playerController.stop();
+  }
+
   Future<void> _runBackgroundUpdateCheck() async {
     final res = await widget.updateService.checkForUpdates(
       manual: false,
@@ -194,10 +197,24 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
       currentVersion: res.currentVersion,
       release: res.release!,
       settingsController: widget.settingsController,
+      updateService: widget.updateService,
+      onBeforeAppExit: _prepareForUpdateExit,
     );
   }
 
   Future<void> _manualCheckUpdates() async {
+    final existing = widget.updateService.availableUpdate;
+    if (existing != null && widget.updateService.installState.isActive) {
+      await UpdateDialog.show(
+        context,
+        currentVersion: widget.updateService.currentVersion,
+        release: existing,
+        settingsController: widget.settingsController,
+        updateService: widget.updateService,
+        onBeforeAppExit: _prepareForUpdateExit,
+      );
+      return;
+    }
     final res = await widget.updateService.checkForUpdates(
       manual: true,
       settings: widget.settingsController,
@@ -211,6 +228,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
         currentVersion: res.currentVersion,
         release: res.release!,
         settingsController: widget.settingsController,
+        updateService: widget.updateService,
+        onBeforeAppExit: _prepareForUpdateExit,
       );
       return;
     }
@@ -219,6 +238,22 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
         context,
       ).showSnackBar(SnackBar(content: Text(res.message)));
     }
+  }
+
+  String _updateActionLabel() {
+    final service = widget.updateService;
+    if (service.checking) return '正在检查更新…';
+    final st = service.installState;
+    if (st.stage == UpdateInstallStage.downloading) {
+      final pct = st.progress != null ? ' ${(st.progress! * 100).round()}%' : '';
+      return '正在下载更新$pct…';
+    }
+    if (st.stage == UpdateInstallStage.verifying) return '正在校验安装包…';
+    if (st.hasReadyPackage) return '更新已就绪，点击安装';
+    if (service.availableUpdate != null) {
+      return '发现新版本 v${service.availableUpdate!.version}';
+    }
+    return '检查更新';
   }
 
   @override
@@ -579,11 +614,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
                             : null,
                       ),
                       title: Text(
-                        widget.updateService.checking
-                            ? '正在检查更新…'
-                            : (widget.updateService.availableUpdate != null
-                                  ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
-                                  : '检查更新'),
+                        _updateActionLabel(),
                         style: widget.updateService.availableUpdate != null
                             ? TextStyle(
                                 color: colorScheme.primary,
@@ -869,11 +900,7 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
               ? null
               : () => unawaited(_manualCheckUpdates()),
           child: Text(
-            widget.updateService.checking
-                ? '正在检查更新…'
-                : (widget.updateService.availableUpdate != null
-                      ? '发现新版本 v${widget.updateService.availableUpdate!.version}'
-                      : '检查更新'),
+            _updateActionLabel(),
             style: widget.updateService.availableUpdate != null
                 ? TextStyle(
                     color: colorScheme.primary,
@@ -963,7 +990,8 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final width = _collapsed
+    final collapsed = widget.settingsController.sidebarCollapsed;
+    final width = collapsed
         ? 72.0
         : compact
         ? 168.0
@@ -1178,10 +1206,16 @@ class _AdaptiveHomeShellState extends State<AdaptiveHomeShell> {
           children: [
             IconButton(
               key: const ValueKey('sidebar_toggle'),
-              tooltip: _collapsed ? '展开侧栏' : '收起侧栏',
-              onPressed: () => setState(() => _collapsed = !_collapsed),
+              tooltip: widget.settingsController.sidebarCollapsed
+                  ? '展开侧栏'
+                  : '收起侧栏',
+              onPressed: () => unawaited(
+                widget.settingsController.setSidebarCollapsed(
+                  !widget.settingsController.sidebarCollapsed,
+                ),
+              ),
               icon: AnimatedRotation(
-                turns: _collapsed ? .5 : 0,
+                turns: widget.settingsController.sidebarCollapsed ? .5 : 0,
                 duration: AppTheme.transition,
                 curve: AppTheme.curve,
                 child: const Icon(Icons.menu_open_rounded),

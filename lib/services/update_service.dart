@@ -7,7 +7,9 @@ import 'package:flutter/foundation.dart';
 import '../core/constants/app_meta.dart';
 import '../core/network/safe_http_client.dart';
 import '../core/security/html_sanitizer.dart';
+import '../core/security/log_sanitizer.dart';
 import 'settings_service.dart';
+import 'update_installer.dart';
 
 /// 更新检查结果分类。
 enum UpdateCheckStatus {
@@ -15,6 +17,58 @@ enum UpdateCheckStatus {
   updateAvailable,
   privateOrUnavailable,
   error,
+}
+
+/// 应用内下载与安装状态阶段。
+enum UpdateInstallStage {
+  idle,
+  downloading,
+  verifying,
+  readyToInstall,
+  installing,
+  permissionRequired,
+  failed,
+}
+
+/// 应用内下载与安装实时状态快照。
+class UpdateInstallState {
+  const UpdateInstallState({
+    this.stage = UpdateInstallStage.idle,
+    this.targetVersion,
+    this.receivedBytes = 0,
+    this.totalBytes = -1,
+    this.downloadedFilePath,
+    this.message,
+    this.errorMessage,
+  });
+
+  static const UpdateInstallState idle = UpdateInstallState();
+
+  final UpdateInstallStage stage;
+  final String? targetVersion;
+  final int receivedBytes;
+  final int totalBytes;
+  final String? downloadedFilePath;
+  final String? message;
+  final String? errorMessage;
+
+  bool get isBusy =>
+      stage == UpdateInstallStage.downloading ||
+      stage == UpdateInstallStage.verifying;
+
+  bool get isActive => stage != UpdateInstallStage.idle;
+
+  bool get hasReadyPackage =>
+      downloadedFilePath != null &&
+      (stage == UpdateInstallStage.readyToInstall ||
+          stage == UpdateInstallStage.permissionRequired);
+
+  /// 0.0–1.0 下载进度；未知总大小时返回 null（UI 展示不定进度条）。
+  double? get progress {
+    if (stage != UpdateInstallStage.downloading) return null;
+    if (totalBytes <= 0) return null;
+    return (receivedBytes / totalBytes).clamp(0.0, 1.0);
+  }
 }
 
 /// 经严格校验的官方 GitHub Release 新版本信息。
@@ -28,6 +82,9 @@ class UpdateReleaseInfo {
     this.publishedAt,
     this.recommendedAssetName,
     this.recommendedAssetUrl,
+    this.recommendedAssetSize,
+    this.recommendedAssetSha256,
+    this.checksumAssetUrl,
   });
 
   final String version;
@@ -38,6 +95,9 @@ class UpdateReleaseInfo {
   final DateTime? publishedAt;
   final String? recommendedAssetName;
   final String? recommendedAssetUrl;
+  final int? recommendedAssetSize;
+  final String? recommendedAssetSha256;
+  final String? checksumAssetUrl;
 }
 
 /// 单次检查更新结果。
@@ -59,18 +119,21 @@ class UpdateCheckResult {
   final bool shouldPrompt;
 }
 
-/// 轻量安全的应用更新检查服务（零新增依赖、零遥测）：
+/// 轻量安全的应用更新检查与自更新服务（零新增依赖、零遥测）：
 /// - 仅向固定官方 GitHub Releases 最新版本 API 发起只读 HTTPS GET（`allowLan: false`）；
 /// - 严格校验返回的 `html_url` 与安装包链接仅指向本仓库 `github.com/k13605359-hash/ding-xiaobao-box/releases`；
+/// - 支持 Windows / Android 应用内流式下载、官方 SHA-256 强制核验与一键重启/调起系统安装；
 /// - 后台自动检查带 12 小时冷却节流，且静默忽略离线或私有仓库 404 错误，绝不打扰日常观影。
 class UpdateService extends ChangeNotifier {
   UpdateService({
     SafeHttpClient? httpClient,
+    UpdateInstaller? installer,
     this.currentVersion = AppMeta.appVersion,
     this.apiUrl = AppMeta.latestReleaseApiUrl,
     DateTime Function()? clock,
     String? preferredAssetSuffixOverride,
   })  : _httpClient = httpClient ?? SafeHttpClient(),
+        _installer = installer ?? UpdateInstaller(),
         _clock = clock ?? DateTime.now,
         _preferredAssetSuffixOverride = preferredAssetSuffixOverride;
 
@@ -83,18 +146,51 @@ class UpdateService extends ChangeNotifier {
   );
 
   final SafeHttpClient _httpClient;
+  final UpdateInstaller _installer;
   final String currentVersion;
   final String apiUrl;
   final DateTime Function() _clock;
   final String? _preferredAssetSuffixOverride;
 
   bool _checking = false;
+  bool _installing = false;
+  bool _disposed = false;
+  int _downloadGeneration = 0;
+  UpdateCancelToken? _activeCancelToken;
+  VerifiedUpdatePackage? _verifiedPackage;
   UpdateReleaseInfo? _availableUpdate;
   String? _lastStatusMessage;
+  UpdateInstallState _installState = UpdateInstallState.idle;
 
   bool get checking => _checking;
   UpdateReleaseInfo? get availableUpdate => _availableUpdate;
   String? get lastStatusMessage => _lastStatusMessage;
+  UpdateInstallState get installState => _installState;
+  UpdatePlatform get platform => _installer.currentPlatform;
+  bool get supportsInAppUpdate => _installer.supportsInAppUpdate;
+
+  /// 当前设备与该发行版本是否满足应用内一键下载安装条件。
+  bool canInAppUpdate(UpdateReleaseInfo release) {
+    if (!supportsInAppUpdate) return false;
+    if (sanitizeAssetDownloadUrl(release.recommendedAssetUrl) == null) {
+      return false;
+    }
+    return UpdateInstaller.sanitizeAssetFileName(
+          release.recommendedAssetName,
+          platform: _installer.currentPlatform,
+        ) !=
+        null;
+  }
+
+  /// 格式化字节数为人类可读字符串（如 `24.6 MB`）。
+  static String formatBytes(int bytes) {
+    if (bytes < 0) return '未知大小';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
 
   /// 根据当前真实硬件 ABI 匹配对应安装包后缀（无法识别时返回 null，仅提示前往发布页）。
   static String? preferredAssetSuffixForAbi(Abi abi) {
@@ -283,7 +379,7 @@ class UpdateService extends ChangeNotifier {
     }
 
     _checking = true;
-    notifyListeners();
+    _safeNotify();
 
     try {
       final response = await _httpClient.getText(
@@ -303,6 +399,7 @@ class UpdateService extends ChangeNotifier {
 
       if (parsed == null) {
         _availableUpdate = null;
+        _invalidateStalePackageIfIdle(null);
         _lastStatusMessage = '当前已是最新版本（v$currentVersion）。';
         return UpdateCheckResult(
           status: UpdateCheckStatus.upToDate,
@@ -313,6 +410,7 @@ class UpdateService extends ChangeNotifier {
 
       if (compareVersions(parsed.version, currentVersion) > 0) {
         _availableUpdate = parsed;
+        _invalidateStalePackageIfIdle(parsed.version);
         _lastStatusMessage = '发现新版本 v${parsed.version}（当前 v$currentVersion）。';
         final ignored = settings?.ignoredUpdateVersion ?? '';
         final shouldPrompt = manual || ignored != parsed.version;
@@ -326,6 +424,7 @@ class UpdateService extends ChangeNotifier {
       }
 
       _availableUpdate = null;
+      _invalidateStalePackageIfIdle(null);
       _lastStatusMessage = '当前已是最新版本（v$currentVersion）。';
       return UpdateCheckResult(
         status: UpdateCheckStatus.upToDate,
@@ -367,8 +466,321 @@ class UpdateService extends ChangeNotifier {
       );
     } finally {
       _checking = false;
+      _safeNotify();
+    }
+  }
+
+  /// 一键应用内下载 → 官方 SHA-256 强制核验 → 自动启动安装（Windows 静默覆盖重启 / Android 调起系统安装器）。
+  Future<bool> startInAppUpdate({
+    UpdateReleaseInfo? release,
+    Future<void> Function()? onBeforeAppExit,
+  }) async {
+    if (_disposed || _installState.isBusy || _installing) {
+      return false;
+    }
+    final target = release ?? _availableUpdate;
+    if (target == null || !canInAppUpdate(target)) {
+      _setInstallState(
+        UpdateInstallState(
+          stage: UpdateInstallStage.failed,
+          targetVersion: target?.version,
+          errorMessage: '当前设备暂不支持应用内自动安装，请改用浏览器下载。',
+        ),
+      );
+      return false;
+    }
+
+    // 若同版本已校验安装包仍在本地就绪，直接进入安装，避免重复下载。
+    final existing = _verifiedPackage;
+    if (existing != null &&
+        existing.version == target.version &&
+        existing.fileName == target.recommendedAssetName &&
+        existing.platform == _installer.currentPlatform) {
+      return installReadyUpdate(onBeforeAppExit: onBeforeAppExit);
+    }
+
+    final gen = ++_downloadGeneration;
+    final cancelToken = UpdateCancelToken();
+    _activeCancelToken = cancelToken;
+
+    _setInstallState(
+      UpdateInstallState(
+        stage: UpdateInstallStage.downloading,
+        targetVersion: target.version,
+        receivedBytes: 0,
+        totalBytes: target.recommendedAssetSize ?? -1,
+        message: '正在准备下载官方安装包…',
+      ),
+    );
+
+    try {
+      final expectedSha = await _resolveExpectedSha256(target);
+      if (_disposed || cancelToken.isCancelled || gen != _downloadGeneration) {
+        return false;
+      }
+      if (expectedSha == null) {
+        _setInstallState(
+          UpdateInstallState(
+            stage: UpdateInstallStage.failed,
+            targetVersion: target.version,
+            errorMessage:
+                '未获取到官方 SHA-256 校验值，出于安全已中止自动安装，请前往官方发布页核验下载。',
+          ),
+        );
+        return false;
+      }
+
+      final verified = await _installer.downloadAndVerify(
+        release: target,
+        expectedSha256: expectedSha,
+        cancelToken: cancelToken,
+        onProgress: (received, total) {
+          if (_disposed ||
+              cancelToken.isCancelled ||
+              gen != _downloadGeneration) {
+            return;
+          }
+          _setInstallState(
+            UpdateInstallState(
+              stage: UpdateInstallStage.downloading,
+              targetVersion: target.version,
+              receivedBytes: received,
+              totalBytes: total,
+              message: total > 0
+                  ? '正在下载 ${formatBytes(received)} / ${formatBytes(total)}'
+                  : '正在下载 ${formatBytes(received)}…',
+            ),
+          );
+        },
+        onVerifying: () {
+          if (_disposed ||
+              cancelToken.isCancelled ||
+              gen != _downloadGeneration) {
+            return;
+          }
+          _setInstallState(
+            UpdateInstallState(
+              stage: UpdateInstallStage.verifying,
+              targetVersion: target.version,
+              receivedBytes: target.recommendedAssetSize ?? 0,
+              totalBytes: target.recommendedAssetSize ?? -1,
+              message: '正在校验官方安装包完整性（体积 / 文件头 / SHA-256）…',
+            ),
+          );
+        },
+      );
+
+      if (_disposed || cancelToken.isCancelled || gen != _downloadGeneration) {
+        return false;
+      }
+
+      _verifiedPackage = verified;
+      _activeCancelToken = null;
+      _setInstallState(
+        UpdateInstallState(
+          stage: UpdateInstallStage.readyToInstall,
+          targetVersion: verified.version,
+          receivedBytes: verified.fileSize,
+          totalBytes: verified.fileSize,
+          downloadedFilePath: verified.filePath,
+          message: '官方安装包校验通过，正在启动安装…',
+        ),
+      );
+      return installReadyUpdate(onBeforeAppExit: onBeforeAppExit);
+    } on UpdateInstallException catch (e) {
+      if (_activeCancelToken == cancelToken) {
+        _activeCancelToken = null;
+      }
+      if (_disposed || gen != _downloadGeneration) return false;
+      if (e.cancelled || cancelToken.isCancelled) {
+        _setInstallState(UpdateInstallState.idle);
+        return false;
+      }
+      _setInstallState(
+        UpdateInstallState(
+          stage: UpdateInstallStage.failed,
+          targetVersion: target.version,
+          errorMessage: e.message,
+        ),
+      );
+      return false;
+    } catch (e) {
+      if (_activeCancelToken == cancelToken) {
+        _activeCancelToken = null;
+      }
+      if (_disposed || gen != _downloadGeneration) return false;
+      if (cancelToken.isCancelled) {
+        _setInstallState(UpdateInstallState.idle);
+        return false;
+      }
+      _setInstallState(
+        UpdateInstallState(
+          stage: UpdateInstallStage.failed,
+          targetVersion: target.version,
+          errorMessage: '更新下载失败：${LogSanitizer.sanitize(e.toString())}',
+        ),
+      );
+      return false;
+    }
+  }
+
+  /// 对已下载校验的更新包执行安装（拉起前再次复验防篡改）。
+  Future<bool> installReadyUpdate({
+    Future<void> Function()? onBeforeAppExit,
+  }) async {
+    if (_disposed || _installing) return false;
+    final pkg = _verifiedPackage;
+    if (pkg == null) return false;
+
+    _installing = true;
+    _setInstallState(
+      UpdateInstallState(
+        stage: UpdateInstallStage.installing,
+        targetVersion: pkg.version,
+        receivedBytes: pkg.fileSize,
+        totalBytes: pkg.fileSize,
+        downloadedFilePath: pkg.filePath,
+        message: pkg.platform == UpdatePlatform.windows
+            ? '正在复验并启动安装程序，完成后将自动重启…'
+            : '正在复验并调起系统安装器…',
+      ),
+    );
+
+    try {
+      final result = await _installer.installVerifiedPackage(
+        pkg,
+        onBeforeAppExit: onBeforeAppExit,
+      );
+      if (_disposed) return result == UpdateLaunchResult.launched;
+
+      if (result == UpdateLaunchResult.permissionRequired) {
+        _setInstallState(
+          UpdateInstallState(
+            stage: UpdateInstallStage.permissionRequired,
+            targetVersion: pkg.version,
+            receivedBytes: pkg.fileSize,
+            totalBytes: pkg.fileSize,
+            downloadedFilePath: pkg.filePath,
+            message:
+                '请先在系统设置中允许「${AppMeta.appName}」安装应用更新，开启后返回本页点击「继续安装」。',
+          ),
+        );
+        return false;
+      }
+
+      _setInstallState(
+        UpdateInstallState(
+          stage: UpdateInstallStage.installing,
+          targetVersion: pkg.version,
+          receivedBytes: pkg.fileSize,
+          totalBytes: pkg.fileSize,
+          downloadedFilePath: pkg.filePath,
+          message: pkg.platform == UpdatePlatform.windows
+              ? '官方安装程序已启动，软件即将自动关闭并重启升级…'
+              : '已调起 Android 系统安装器，请按系统提示完成更新。',
+        ),
+      );
+      return true;
+    } on UpdateInstallException catch (e) {
+      if (_disposed) return false;
+      if (e.message.contains('复验失败')) {
+        _verifiedPackage = null;
+      }
+      _setInstallState(
+        UpdateInstallState(
+          stage: UpdateInstallStage.failed,
+          targetVersion: pkg.version,
+          downloadedFilePath: _verifiedPackage?.filePath,
+          errorMessage: e.message,
+        ),
+      );
+      return false;
+    } catch (e) {
+      if (_disposed) return false;
+      _setInstallState(
+        UpdateInstallState(
+          stage: UpdateInstallStage.failed,
+          targetVersion: pkg.version,
+          downloadedFilePath: _verifiedPackage?.filePath,
+          errorMessage: '启动安装失败：${LogSanitizer.sanitize(e.toString())}',
+        ),
+      );
+      return false;
+    } finally {
+      _installing = false;
+    }
+  }
+
+  /// 取消进行中的更新下载并重置安装状态。
+  void cancelInAppUpdate() {
+    _downloadGeneration += 1;
+    final token = _activeCancelToken;
+    _activeCancelToken = null;
+    token?.cancel();
+    if (_installState.stage == UpdateInstallStage.downloading ||
+        _installState.stage == UpdateInstallStage.verifying ||
+        _installState.stage == UpdateInstallStage.failed) {
+      _setInstallState(UpdateInstallState.idle);
+    }
+  }
+
+  /// Android 打开「允许安装未知应用」系统设置页。
+  Future<bool> openAndroidInstallPermissionSettings() {
+    return _installer.openAndroidInstallPermissionSettings();
+  }
+
+  Future<String?> _resolveExpectedSha256(UpdateReleaseInfo release) async {
+    final direct = release.recommendedAssetSha256?.trim().toLowerCase();
+    if (UpdateInstaller.isValidSha256Hex(direct)) {
+      return direct;
+    }
+    final checksumUrl = sanitizeAssetDownloadUrl(release.checksumAssetUrl);
+    final targetName = release.recommendedAssetName;
+    if (checksumUrl == null || targetName == null || targetName.isEmpty) {
+      return null;
+    }
+    try {
+      final response = await _httpClient.getText(
+        checksumUrl,
+        allowLan: false,
+        timeout: requestTimeout,
+      );
+      if (!UpdateInstaller.isTrustedAssetRedirectUri(response.finalUri)) {
+        return null;
+      }
+      return UpdateInstaller.parseSha256SumsText(response.body, targetName);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _invalidateStalePackageIfIdle(String? latestVersion) {
+    if (_installState.isBusy || _installing) return;
+    if (_verifiedPackage != null &&
+        (latestVersion == null || _verifiedPackage!.version != latestVersion)) {
+      _verifiedPackage = null;
+      _installState = UpdateInstallState.idle;
+    }
+  }
+
+  void _setInstallState(UpdateInstallState next) {
+    _installState = next;
+    _safeNotify();
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
       notifyListeners();
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _downloadGeneration += 1;
+    _activeCancelToken?.cancel();
+    _activeCancelToken = null;
+    super.dispose();
   }
 
   UpdateReleaseInfo? _parseLatestRelease(String rawBody) {
@@ -399,9 +811,12 @@ class UpdateService extends ChangeNotifier {
 
     String? assetName;
     String? assetUrl;
+    int? assetSize;
+    String? assetSha256;
+    String? checksumAssetUrl;
     final preferredSuffix = _preferredAssetSuffix;
     final rawAssets = map['assets'];
-    if (preferredSuffix != null && rawAssets is List) {
+    if (rawAssets is List) {
       for (final entry in rawAssets) {
         if (entry is! Map) continue;
         final name = entry['name']?.toString().trim() ?? '';
@@ -410,10 +825,21 @@ class UpdateService extends ChangeNotifier {
             sanitizeAssetDownloadUrl(entry['browser_download_url']?.toString());
         if (name.isEmpty || url == null) continue;
 
-        if (lower.endsWith(preferredSuffix)) {
+        if (lower == 'sha256sums.txt') {
+          checksumAssetUrl ??= url;
+        }
+        if (assetUrl == null &&
+            preferredSuffix != null &&
+            lower.endsWith(preferredSuffix)) {
           assetName = name;
           assetUrl = url;
-          break;
+          final rawSize = entry['size'];
+          if (rawSize is int && rawSize > 0) {
+            assetSize = rawSize;
+          }
+          assetSha256 = UpdateInstaller.parseGithubAssetDigest(
+            entry['digest']?.toString(),
+          );
         }
       }
     }
@@ -427,6 +853,9 @@ class UpdateService extends ChangeNotifier {
       publishedAt: publishedAt,
       recommendedAssetName: assetName,
       recommendedAssetUrl: assetUrl,
+      recommendedAssetSize: assetSize,
+      recommendedAssetSha256: assetSha256,
+      checksumAssetUrl: checksumAssetUrl,
     );
   }
 }
